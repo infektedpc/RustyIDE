@@ -1,0 +1,16 @@
+[package]
+name = "rustide-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Project, form, highlighting, codegen, tasks and breakpoint models for RustyIDE (no GUI deps)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# v5 tree schema + codegen (Milestone 1). No GUI deps in this crate.
+ron = "0.8"
+syn = { version = "2", features = ["full", "visit-mut", "extra-traits"] }
+quote = "1"
+proc-macro2 = "1"
+prettyplease = "0.2"

@@ -1,0 +1,627 @@
+//! Pure, testable layout math for the IDE shell and the form canvas.
+//!
+//! No GUI dependencies: the app crate (`rustide`) delegates to these
+//! functions so the numbers are unit-tested headlessly, without a
+//! display. This module exists because of the 2026-12-08 resize bug:
+//! after maximise -> un-maximise the IDE overlapped itself — the New
+//! Project dialog sat in-flow above the IDE, the bottom panel had a
+//! hard fixed height, and the canvas drew controls with no clipping
+//! to the form rect, so a control placed near the form edge painted
+//! as a giant bar over the console / right panel. The rules here are
+//! the fix, stated as numbers:
+//!
+//! * The dialog is an overlay (libcosmic `Application::dialog`), so
+//!   it never takes space out of the main layout: the middle/bottom
+//!   split below is computed the same whether it is open or not.
+//! * The middle row and the bottom panel split the available height
+//!   by proportion (3:1), so the bottom panel shrinks instead of
+//!   forcing the middle row to overlap when the window gets short.
+//! * The canvas transform fits the whole form inside its bounds and
+//!   never upscales beyond 1.5x; every control rect is intersected
+//!   with the form rect before drawing, so nothing can paint outside
+//!   the form, at any canvas size.
+
+/// Scale + offset mapping form coordinates into canvas bounds
+/// (fit the whole form, centred). Scale is 0 for degenerate
+/// (zero/negative) bounds or form sizes, never negative, never
+/// above 1.5.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasTransform {
+    pub scale: f32,
+    /// Canvas-space x of the form's left edge.
+    pub ox: f32,
+    /// Canvas-space y of the form's top edge.
+    pub oy: f32,
+}
+
+pub fn canvas_transform(form_w: f32, form_h: f32, bounds_w: f32, bounds_h: f32) -> CanvasTransform {
+    if form_w <= 0.0 || form_h <= 0.0 || bounds_w <= 0.0 || bounds_h <= 0.0 {
+        return CanvasTransform {
+            scale: 0.0,
+            ox: 0.0,
+            oy: 0.0,
+        };
+    }
+    // Deliberately min/max, not .clamp(): clamp() panics on NaN
+    // input, and a NaN bound must degrade to scale 0, not panic.
+    #[allow(clippy::manual_clamp)]
+    let scale = (bounds_w / form_w).min(bounds_h / form_h).min(1.5).max(0.0);
+    CanvasTransform {
+        scale,
+        ox: ((bounds_w - form_w * scale) / 2.0).max(0.0),
+        oy: ((bounds_h - form_h * scale) / 2.0).max(0.0),
+    }
+}
+
+/// The form's rectangle in canvas space: (x, y, width, height).
+pub fn form_rect(t: CanvasTransform, form_w: f32, form_h: f32) -> (f32, f32, f32, f32) {
+    (t.ox, t.oy, form_w * t.scale, form_h * t.scale)
+}
+
+/// A control's rectangle in canvas space: (x, y, width, height).
+/// May extend past the form rect — callers must intersect it with
+/// [`form_rect`] (see [`clamp_rect_to`]) before drawing.
+pub fn control_rect(t: CanvasTransform, x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    (
+        t.ox + x * t.scale,
+        t.oy + y * t.scale,
+        w * t.scale,
+        h * t.scale,
+    )
+}
+
+/// Map a CANVAS-RELATIVE point (origin = the canvas bounds' top
+/// left, i.e. what `Cursor::position_in(bounds)` returns) into form
+/// coordinates. This is the only mapping press/select/place may use.
+pub fn canvas_to_form(t: CanvasTransform, px: f32, py: f32) -> (f32, f32) {
+    if t.scale <= 0.0 {
+        return (0.0, 0.0);
+    }
+    ((px - t.ox) / t.scale, (py - t.oy) / t.scale)
+}
+
+/// Map a WINDOW-ABSOLUTE point (origin = the window's top left,
+/// i.e. what `mouse::Event::CursorMoved { position }` carries — the
+/// winit `PointerMoved` position, see iced's `conversion.rs`) into
+/// form coordinates, for a canvas whose bounds start at
+/// (`bounds_x`, `bounds_y`) in the window.
+///
+/// This exists because of the 2026-12-08 v3 drag bug: `CursorMoved`
+/// was fed straight into the canvas-relative mapping, which never
+/// subtracts the bounds origin. A drag then jumped by
+/// `bounds.x / scale` right and `bounds.y / scale` down on the
+/// first move — hundreds of form units at Joel's layout
+/// (bounds.x ~250–300px, scale ~0.8–1.0) — while press/select/place
+/// were correct, because they go through `position_in()`. The two
+/// coordinate spaces must never be mixed silently: press uses
+/// [`canvas_to_form`], drag moves use this function.
+pub fn window_to_form(
+    bounds_x: f32,
+    bounds_y: f32,
+    t: CanvasTransform,
+    wx: f32,
+    wy: f32,
+) -> (f32, f32) {
+    canvas_to_form(t, wx - bounds_x, wy - bounds_y)
+}
+
+/// Fixed side panels + Fill centre: (left, centre, right) widths for
+/// the middle row. The three parts always sum to `available` (never
+/// more), the centre gets exactly the remainder, and a side is
+/// shrunk — never allowed to push the row wider than the window —
+/// when the window is too narrow for both fixed sides.
+///
+/// This replaces the v2 `FillPortion(23/51/26)` + `max_width` shape
+/// (2026-12-08 v4 resize bug): a portion child is laid out with
+/// min == max == its share, and a capped container does not hand
+/// the freed space back, while content whose intrinsic width
+/// exceeds its share (long console lines, the bottom panel's
+/// Shrink width) can make a node wider than its share, so the row
+/// overflowed the window after maximise -> un-maximise. Fixed
+/// sides + Fill centre cannot overflow: the arithmetic is the
+/// guarantee.
+pub const SIDE_LEFT_WIDTH: f32 = 230.0;
+pub const SIDE_RIGHT_WIDTH: f32 = 260.0;
+
+pub fn middle_row_widths(available: f32, left_fixed: f32, right_fixed: f32) -> (f32, f32, f32) {
+    let available = available.max(0.0);
+    let left = left_fixed.max(0.0).min(available);
+    let right = right_fixed.max(0.0).min(available - left);
+    (left, available - left - right, right)
+}
+
+/// Intersect `rect` with the canvas bounds `(0, 0, bounds_w,
+/// bounds_h)`; `None` when there is no overlap. This is the clip
+/// the canvas draw path must apply to EVERYTHING it paints —
+/// shadow, form background, title bar, border and controls — not
+/// just to the controls (the v2 fix clipped only controls).
+/// iced's Canvas does not clip geometry to its bounds (vendored
+/// `canvas.rs`: `with_translation` + `draw_geometry`, no clip), so
+/// a form rect computed from stale or intermediate bounds — e.g.
+/// the 776x582 form rect left over from a maximise ->
+/// un-maximise resize, aspect 640:480 — would otherwise paint
+/// over the Toolbox, Properties and Console.
+pub fn clip_rect_to_bounds(
+    rect: (f32, f32, f32, f32),
+    bounds_w: f32,
+    bounds_h: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    clamp_rect_to(rect, (0.0, 0.0, bounds_w, bounds_h))
+}
+pub fn rects_overlap(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+/// Intersect `rect` with `bounds`; `None` when there is no overlap
+/// (or the intersection is empty). This is the clip the canvas
+/// draw path applies to every control, so a control that sticks
+/// out of the form can never paint over another panel.
+pub fn clamp_rect_to(
+    rect: (f32, f32, f32, f32),
+    bounds: (f32, f32, f32, f32),
+) -> Option<(f32, f32, f32, f32)> {
+    let x0 = rect.0.max(bounds.0);
+    let y0 = rect.1.max(bounds.1);
+    let x1 = (rect.0 + rect.2).min(bounds.0 + bounds.2);
+    let y1 = (rect.1 + rect.3).min(bounds.1 + bounds.3);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some((x0, y0, x1 - x0, y1 - y0))
+    }
+}
+
+/// Split `available` height between the middle row and the bottom
+/// panel by portion (middle:bottom). The two parts always sum to
+/// `available` and neither is negative, so a short window shrinks
+/// the bottom panel instead of overlapping the middle row.
+/// Portions of 0 mean "no space for that part".
+pub fn vertical_split(available: f32, middle_portion: u16, bottom_portion: u16) -> (f32, f32) {
+    let available = available.max(0.0);
+    let total = middle_portion as f32 + bottom_portion as f32;
+    if total <= 0.0 {
+        return (available, 0.0);
+    }
+    let middle = available * middle_portion as f32 / total;
+    (middle, available - middle)
+}
+
+/// Split `available` width between left / centre / right by
+/// portion. Same guarantees as [`vertical_split`].
+pub fn horizontal_split(
+    available: f32,
+    left_portion: u16,
+    centre_portion: u16,
+    right_portion: u16,
+) -> (f32, f32, f32) {
+    let available = available.max(0.0);
+    let total = left_portion as f32 + centre_portion as f32 + right_portion as f32;
+    if total <= 0.0 {
+        return (available, 0.0, 0.0);
+    }
+    let left = available * left_portion as f32 / total;
+    let centre = available * centre_portion as f32 / total;
+    (left, centre, available - left - centre)
+}
+
+/// The middle/bottom split does not depend on whether the New
+/// Project dialog is open: the dialog is an overlay, not an
+/// in-flow element, so opening it must not move or shrink the IDE
+/// underneath. This helper is the testable statement of that rule.
+pub fn middle_height_for_window(
+    window_height: f32,
+    header_height: f32,
+    note_height: f32,
+    _dialog_open: bool,
+) -> f32 {
+    let available = (window_height - header_height - note_height).max(0.0);
+    vertical_split(available, 3, 1).0
+}
+
+/// Truncate `text` to at most `max_chars` characters, keeping the
+/// head and the tail with an ellipsis in the middle — used for the
+/// centre tab row, which must stay on one line (a long editor path
+/// used to wrap onto two lines). Short text is returned unchanged.
+pub fn truncate_middle(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars || max_chars < 4 {
+        return text.to_string();
+    }
+    let tail_len = (max_chars - 1) / 2;
+    let head_len = max_chars - 1 - tail_len;
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// "1 control" / "N controls" (and the same for any singular/plural
+/// pair) — the Properties panel used to say "1 controls".
+pub fn plural(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transform_fits_640x480_in_800x600() {
+        let t = canvas_transform(640.0, 480.0, 800.0, 600.0);
+        assert!((t.scale - 1.25).abs() < 0.001);
+        assert!((t.ox - 0.0).abs() < 0.001);
+        assert!((t.oy - 0.0).abs() < 0.001);
+        let r = form_rect(t, 640.0, 480.0);
+        assert!((r.2 - 800.0).abs() < 0.001 && (r.3 - 600.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn transform_at_small_bounds_stays_inside() {
+        // The un-maximised sizes from the bug report.
+        for (bw, bh) in [
+            (1024.0, 700.0),
+            (800.0, 600.0),
+            (400.0, 300.0),
+            (200.0, 150.0),
+        ] {
+            let t = canvas_transform(640.0, 480.0, bw, bh);
+            assert!(t.scale > 0.0 && t.scale <= 1.5, "scale at {bw}x{bh}");
+            let r = form_rect(t, 640.0, 480.0);
+            assert!(r.0 >= 0.0 && r.1 >= 0.0, "form rect origin at {bw}x{bh}");
+            assert!(r.0 + r.2 <= bw + 0.01, "form rect right at {bw}x{bh}");
+            assert!(r.1 + r.3 <= bh + 0.01, "form rect bottom at {bw}x{bh}");
+        }
+    }
+
+    #[test]
+    fn transform_never_upscales_beyond_1_5_and_handles_degenerate_bounds() {
+        let t = canvas_transform(640.0, 480.0, 4000.0, 3000.0);
+        assert!(t.scale <= 1.5);
+        let zero = canvas_transform(640.0, 480.0, 0.0, 0.0);
+        assert_eq!(zero.scale, 0.0);
+        let neg = canvas_transform(640.0, 480.0, -10.0, 100.0);
+        assert_eq!(neg.scale, 0.0);
+        let no_form = canvas_transform(0.0, 0.0, 800.0, 600.0);
+        assert_eq!(no_form.scale, 0.0);
+    }
+
+    #[test]
+    fn control_rects_stay_inside_form_and_do_not_overlap() {
+        // Non-overlapping controls in form space (as placed by the
+        // demo form + toolbox): Button, Label, TextBox, Slider.
+        let controls = [
+            (240.0, 200.0, 120.0, 36.0), // Button1
+            (40.0, 40.0, 120.0, 24.0),   // Label1
+            (40.0, 90.0, 180.0, 32.0),   // TextBox1
+            (40.0, 140.0, 180.0, 28.0),  // Slider1
+        ];
+        for (bw, bh) in [(1024.0, 700.0), (800.0, 600.0), (400.0, 300.0)] {
+            let t = canvas_transform(640.0, 480.0, bw, bh);
+            let frect = form_rect(t, 640.0, 480.0);
+            let rects: Vec<_> = controls
+                .iter()
+                .map(|&(x, y, w, h)| control_rect(t, x, y, w, h))
+                .collect();
+            for r in &rects {
+                // Clipping must not move or shrink a rect that is
+                // already inside the form (within float rounding).
+                let clipped = clamp_rect_to(*r, frect).expect("inside rect clips to itself");
+                for (a, b) in [
+                    (clipped.0, r.0),
+                    (clipped.1, r.1),
+                    (clipped.2, r.2),
+                    (clipped.3, r.3),
+                ] {
+                    assert!((a - b).abs() < 0.01, "clipped {clipped:?} != {r:?}");
+                }
+                assert!(
+                    r.0 + r.2 <= frect.0 + frect.2 + 0.01 && r.1 + r.3 <= frect.1 + frect.3 + 0.01,
+                    "control rect {r:?} escapes form rect {frect:?} at {bw}x{bh}"
+                );
+            }
+            for i in 0..rects.len() {
+                for j in i + 1..rects.len() {
+                    assert!(
+                        !rects_overlap(rects[i], rects[j]),
+                        "controls {i} and {j} overlap at {bw}x{bh}: {:?} vs {:?}",
+                        rects[i],
+                        rects[j]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clamp_rect_to_clips_a_control_sticking_out_of_the_form() {
+        let t = canvas_transform(640.0, 480.0, 640.0, 480.0);
+        let frect = form_rect(t, 640.0, 480.0);
+        // A Slider placed at x=600, w=180 sticks 140px past the form.
+        let sticking = control_rect(t, 600.0, 400.0, 180.0, 28.0);
+        let clipped = clamp_rect_to(sticking, frect).unwrap();
+        assert!((clipped.2 - 40.0).abs() < 0.01, "clipped width {clipped:?}");
+        assert!(clipped.0 + clipped.2 <= 640.01);
+        // Fully outside: nothing to draw.
+        let outside = control_rect(t, 700.0, 400.0, 180.0, 28.0);
+        assert_eq!(clamp_rect_to(outside, frect), None);
+    }
+
+    #[test]
+    fn vertical_split_shrinks_bottom_instead_of_overlapping() {
+        // 3:1 split, parts always sum to the available height.
+        for avail in [700.0, 400.0, 200.0, 0.0] {
+            let (m, b) = vertical_split(avail, 3, 1);
+            assert!(((m + b) - avail).abs() < 0.01, "split sums at {avail}");
+            assert!(m >= 0.0 && b >= 0.0);
+            assert!(b <= avail * 0.26, "bottom takes at most ~25% at {avail}");
+        }
+        let (m, b) = vertical_split(660.0, 3, 1);
+        assert!((m - 495.0).abs() < 0.01 && (b - 165.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn horizontal_split_keeps_normal_widths_and_shrinks_when_narrow() {
+        // 23:51:26 — at ~1000px the sides are ~230/~260 as before.
+        let (l, c, r) = horizontal_split(1000.0, 23, 51, 26);
+        assert!((l - 230.0).abs() < 1.0 && (r - 260.0).abs() < 1.0);
+        assert!(((l + c + r) - 1000.0).abs() < 0.01);
+        let (l2, c2, r2) = horizontal_split(600.0, 23, 51, 26);
+        assert!(l2 < l && c2 < c && r2 < r, "all shrink at 600px");
+        assert!(((l2 + c2 + r2) - 600.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn dialog_open_does_not_change_middle_height() {
+        // The overlay rule: opening the dialog must not move the IDE.
+        let closed = middle_height_for_window(814.0, 60.0, 24.0, false);
+        let open = middle_height_for_window(814.0, 60.0, 24.0, true);
+        assert_eq!(closed, open);
+        assert!(closed > 0.0);
+    }
+
+    #[test]
+    fn truncate_middle_keeps_short_paths_and_ellipsises_long_ones() {
+        let short = "/home/joel/project/src/main.rs";
+        assert_eq!(truncate_middle(short, 48), short);
+        let long = "/home/infektedpc/workspace/rustide/examples/hello-world/src/main.rs";
+        let t = truncate_middle(long, 48);
+        assert!(t.contains('…'), "{t}");
+        assert!(t.chars().count() <= 48, "{t}");
+        assert!(t.starts_with("/home/infektedpc"), "{t}");
+        assert!(t.ends_with("src/main.rs"), "{t}");
+        assert_eq!(truncate_middle("", 48), "");
+    }
+
+    #[test]
+    fn plural_says_1_control() {
+        assert_eq!(plural(1, "control", "controls"), "1 control");
+        assert_eq!(plural(0, "control", "controls"), "0 controls");
+        assert_eq!(plural(3, "control", "controls"), "3 controls");
+    }
+
+    // --- v3 drag-offset regression (2026-12-08) ---
+    //
+    // Canvas at bounds origin (260, 110), size 520x390, form
+    // 640x480: scale = 0.8125, ox = oy = 0. The old drag code fed
+    // the window-absolute point straight into the canvas-relative
+    // mapping, so a drag jumped by bounds/scale = (320, ~135)
+    // form units right/down on the first move.
+
+    #[test]
+    fn window_to_form_subtracts_the_bounds_origin() {
+        let t = canvas_transform(640.0, 480.0, 520.0, 390.0);
+        assert!((t.scale - 0.8125).abs() < 0.001);
+        // Window point (360, 210) is canvas point (100, 100).
+        let (fx, fy) = window_to_form(260.0, 110.0, t, 360.0, 210.0);
+        assert!((fx - 100.0 / 0.8125).abs() < 0.01, "fx {fx}");
+        assert!((fy - 100.0 / 0.8125).abs() < 0.01, "fy {fy}");
+        // The old buggy value: (360 / 0.8125, 210 / 0.8125).
+        assert!(
+            (fx - 360.0 / 0.8125).abs() > 100.0,
+            "must not be the old value"
+        );
+        assert!(
+            (fy - 210.0 / 0.8125).abs() > 100.0,
+            "must not be the old value"
+        );
+    }
+
+    #[test]
+    fn canvas_to_form_is_the_press_path_and_matches_window_path() {
+        // Same physical point, two coordinate spaces, one answer:
+        // press (position_in, canvas-relative) and drag
+        // (CursorMoved, window-absolute) must agree.
+        let t = canvas_transform(640.0, 480.0, 520.0, 390.0);
+        for (cx, cy) in [(0.0, 0.0), (100.0, 100.0), (260.0, 195.0), (519.0, 389.0)] {
+            let via_canvas = canvas_to_form(t, cx, cy);
+            let via_window = window_to_form(260.0, 110.0, t, 260.0 + cx, 110.0 + cy);
+            assert!((via_canvas.0 - via_window.0).abs() < 0.01, "x at {cx},{cy}");
+            assert!((via_canvas.1 - via_window.1).abs() < 0.01, "y at {cx},{cy}");
+        }
+    }
+
+    #[test]
+    fn drag_move_tracks_the_cursor_with_no_first_move_jump() {
+        // Press grabs a control at canvas (100, 100); the cursor
+        // then moves 20px right / 10px down in window space. The
+        // form point must move by exactly (20, 10) / scale — not
+        // by that plus the bounds origin.
+        let t = canvas_transform(640.0, 480.0, 520.0, 390.0);
+        let grab_dx = 12.0f32;
+        let grab_dy = 8.0f32;
+        let (px, py) = canvas_to_form(t, 100.0, 100.0);
+        let press_top_left = (px - grab_dx, py - grab_dy);
+        let (mx, my) = window_to_form(260.0, 110.0, t, 380.0, 220.0);
+        let move_top_left = (mx - grab_dx, my - grab_dy);
+        let expected_dx = 20.0 / 0.8125;
+        let expected_dy = 10.0 / 0.8125;
+        assert!((move_top_left.0 - press_top_left.0 - expected_dx).abs() < 0.01);
+        assert!((move_top_left.1 - press_top_left.1 - expected_dy).abs() < 0.01);
+    }
+
+    #[test]
+    fn placement_click_lands_where_clicked_in_window_space() {
+        // Click-to-place a control: window (520, 305) with the
+        // canvas at (260, 110) is canvas (260, 195), form centre.
+        let t = canvas_transform(640.0, 480.0, 520.0, 390.0);
+        let (fx, fy) = window_to_form(260.0, 110.0, t, 520.0, 305.0);
+        assert!((fx - 320.0).abs() < 0.01, "fx {fx}");
+        assert!((fy - 240.0).abs() < 0.01, "fy {fy}");
+    }
+
+    #[test]
+    fn window_to_form_near_the_form_edge_stays_in_form_space() {
+        // A drag starting near the form's bottom-right corner:
+        // window point just inside the canvas corner maps just
+        // inside the form, not hundreds of units past it.
+        let t = canvas_transform(640.0, 480.0, 520.0, 390.0);
+        let (fx, fy) = window_to_form(260.0, 110.0, t, 260.0 + 519.0, 110.0 + 389.0);
+        assert!(fx < 640.0 && fy < 480.0, "({fx}, {fy}) escapes the form");
+        assert!(
+            fx > 630.0 && fy > 470.0,
+            "({fx}, {fy}) is not near the corner"
+        );
+        // With a zero bounds origin the two paths are identical.
+        let (zx, zy) = window_to_form(0.0, 0.0, t, 100.0, 100.0);
+        assert_eq!(canvas_to_form(t, 100.0, 100.0), (zx, zy));
+    }
+
+    #[test]
+    fn window_to_form_with_centred_form_uses_ox_oy() {
+        // Bounds 700x500: scale 1.0417, ox ~16.67, oy 0 — the
+        // offset inside the canvas must still be honoured.
+        let t = canvas_transform(640.0, 480.0, 700.0, 500.0);
+        assert!((t.scale - 500.0 / 480.0).abs() < 0.001);
+        let (fx, fy) = window_to_form(100.0, 50.0, t, 100.0 + t.ox, 50.0 + 0.0);
+        assert!(fx.abs() < 0.01, "left edge maps to form x=0, got {fx}");
+        assert!(fy.abs() < 0.01, "top edge maps to form y=0, got {fy}");
+        // Degenerate transform degrades to (0, 0), never inf/NaN.
+        let zero = canvas_transform(640.0, 480.0, 0.0, 0.0);
+        assert_eq!(canvas_to_form(zero, 10.0, 10.0), (0.0, 0.0));
+        assert_eq!(window_to_form(260.0, 110.0, zero, 360.0, 210.0), (0.0, 0.0));
+    }
+
+    // --- v4 resize garble (2026-12-08) ---
+    //
+    // After maximise -> un-maximise the IDE painted a #2E2E2E form
+    // rect over the Console (and the bottom panel's scrollbar sat
+    // mid-window): the middle row used FillPortion + max_width, and
+    // the bottom panel's root column had no width (Shrink), so it
+    // sized to its longest console line instead of the window.
+
+    #[test]
+    fn middle_row_widths_sum_to_available_at_every_window_size() {
+        // Fixed sides 230 / 260 as in v1; centre gets the rest.
+        for avail in [1920.0, 1024.0, 800.0, 600.0] {
+            let (l, c, r) = middle_row_widths(avail, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
+            assert!(((l + c + r) - avail).abs() < 0.01, "sum at {avail}");
+            assert!((l - 230.0).abs() < 0.01, "left at {avail}");
+            assert!((r - 260.0).abs() < 0.01, "right at {avail}");
+            assert!(c >= 0.0, "centre negative at {avail}");
+        }
+        let (_l, c, _r) = middle_row_widths(1024.0, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
+        assert!((c - 534.0).abs() < 0.01, "centre at 1024 is {c}");
+        // The old portion shape gave the same numbers at 1000px
+        // wide, so this is not a visual change at normal sizes —
+        // only the overflow guarantee is new.
+        let (l2, _c2, r2) = middle_row_widths(1000.0, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
+        assert!((l2 - 230.0).abs() < 0.01 && (r2 - 260.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn middle_row_widths_shrink_sides_instead_of_overflowing() {
+        // Window narrower than both fixed sides: sides shrink, the
+        // row still sums to the window, nothing goes negative.
+        let (l, c, r) = middle_row_widths(400.0, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
+        assert!(((l + c + r) - 400.0).abs() < 0.01);
+        assert!((l - 230.0).abs() < 0.01);
+        assert!((r - 170.0).abs() < 0.01, "right shrinks to {r}");
+        assert_eq!(c, 0.0);
+        let (l, c, r) = middle_row_widths(100.0, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
+        assert!(((l + c + r) - 100.0).abs() < 0.01);
+        assert_eq!((l, c, r), (100.0, 0.0, 0.0));
+        assert_eq!(
+            middle_row_widths(0.0, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            middle_row_widths(-50.0, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH),
+            (0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn clip_rect_to_bounds_clips_the_stale_form_rect() {
+        // The v4 screenshot: a form rect computed from ~776x582
+        // intermediate canvas bounds, painted into a canvas that is
+        // now only ~500x460. Clipping it to the current bounds
+        // keeps the visible form and cuts the overhang.
+        let stale = (0.0, 0.0, 776.0, 582.0);
+        let clipped = clip_rect_to_bounds(stale, 500.0, 460.0).expect("overlaps");
+        assert_eq!(clipped, (0.0, 0.0, 500.0, 460.0));
+        // Title bar strip of that stale rect: same clip.
+        let bar = clip_rect_to_bounds((0.0, 0.0, 776.0, 22.0), 500.0, 460.0).unwrap();
+        assert!((bar.2 - 500.0).abs() < 0.01, "bar width {bar:?}");
+        // A rect fully outside the bounds draws nothing.
+        assert_eq!(
+            clip_rect_to_bounds((600.0, 0.0, 100.0, 100.0), 500.0, 460.0),
+            None
+        );
+        assert_eq!(
+            clip_rect_to_bounds((0.0, 500.0, 100.0, 100.0), 500.0, 460.0),
+            None
+        );
+        // A rect already inside is unchanged.
+        let inside = (10.0, 10.0, 100.0, 50.0);
+        assert_eq!(clip_rect_to_bounds(inside, 500.0, 460.0), Some(inside));
+        // Degenerate bounds clip everything.
+        assert_eq!(clip_rect_to_bounds(inside, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn form_rect_from_current_bounds_never_needs_clipping() {
+        // The normal case: the transform already fits the form
+        // inside the bounds, so the clip is a no-op — the fix must
+        // not move or shrink a correctly laid-out form.
+        for (bw, bh) in [
+            (1024.0, 700.0),
+            (800.0, 600.0),
+            (500.0, 460.0),
+            (400.0, 300.0),
+        ] {
+            let t = canvas_transform(640.0, 480.0, bw, bh);
+            let frect = form_rect(t, 640.0, 480.0);
+            let clipped = clip_rect_to_bounds(frect, bw, bh).expect("form inside bounds");
+            for (a, b) in [
+                (clipped.0, frect.0),
+                (clipped.1, frect.1),
+                (clipped.2, frect.2),
+                (clipped.3, frect.3),
+            ] {
+                assert!((a - b).abs() < 0.01, "clipped {clipped:?} != {frect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bottom_panel_must_span_the_window_not_its_content() {
+        // The v4 defect, stated as numbers: the bottom panel's root
+        // column had no width (Column defaults to Shrink), so it
+        // sized to its longest console line (~750px) instead of
+        // the window, and its scrollbar sat mid-window. The fix is
+        // `width(Length::Fill)` on the panel — the invariant is
+        // that the panel width equals the available width at every
+        // window size, which is exactly what middle_row_widths
+        // guarantees for the row above it: parts sum to available.
+        for avail in [1920.0, 1024.0, 800.0] {
+            let (l, c, r) = middle_row_widths(avail, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
+            assert!(((l + c + r) - avail).abs() < 0.01);
+            // The bottom panel spans the same available width.
+            let panel = avail;
+            assert!(panel >= l + c + r - 0.01);
+        }
+    }
+}

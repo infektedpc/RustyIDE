@@ -1,0 +1,315 @@
+//! Project model: a RustyIDE project is a real Cargo project on disk
+//! with an extra `forms/` directory holding `.form.json` files.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::form::Form;
+
+/// What kind of project the New Project dialog can create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectKind {
+    Graphical,
+    Console,
+    Library,
+}
+
+impl ProjectKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProjectKind::Graphical => "Graphical Application",
+            ProjectKind::Console => "Console Application",
+            ProjectKind::Library => "Library",
+        }
+    }
+
+    pub fn all() -> [ProjectKind; 3] {
+        [
+            ProjectKind::Graphical,
+            ProjectKind::Console,
+            ProjectKind::Library,
+        ]
+    }
+}
+
+/// An open project.
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub name: String,
+    pub kind: ProjectKind,
+    pub path: PathBuf,
+}
+
+impl Project {
+    pub fn new(name: impl Into<String>, kind: ProjectKind, path: impl Into<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            path: path.into(),
+        }
+    }
+
+    pub fn cargo_toml_path(&self) -> PathBuf {
+        self.path.join("Cargo.toml")
+    }
+
+    pub fn main_rs_path(&self) -> PathBuf {
+        self.path.join("src").join("main.rs")
+    }
+
+    pub fn forms_dir(&self) -> PathBuf {
+        self.path.join("forms")
+    }
+
+    pub fn form_path(&self, form_name: &str) -> PathBuf {
+        self.forms_dir().join(format!("{form_name}.form.json"))
+    }
+
+    /// Collect the files the Project Browser shows, in display order:
+    /// Cargo.toml first, then src/, then forms/, then the rest.
+    pub fn tree_files(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let manifest = self.cargo_toml_path();
+        if manifest.exists() {
+            files.push(manifest);
+        }
+        for dir in ["src", "forms"] {
+            let d = self.path.join(dir);
+            if d.is_dir() {
+                let mut entries: Vec<PathBuf> = fs::read_dir(&d)
+                    .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+                    .unwrap_or_default();
+                entries.sort();
+                files.extend(entries.into_iter().filter(|p| p.is_file()));
+            }
+        }
+        // Anything else at the top level (README.md etc.).
+        if let Ok(rd) = fs::read_dir(&self.path) {
+            let mut rest: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.file_name().map(|n| n != "Cargo.toml").unwrap_or(true))
+                .collect();
+            rest.sort();
+            files.extend(rest);
+        }
+        files
+    }
+}
+
+/// Cargo.toml content for a new project.
+pub fn cargo_toml_content(name: &str, kind: ProjectKind) -> String {
+    let package_name = crate_name(name);
+    match kind {
+        ProjectKind::Library => format!(
+            "[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n"
+        ),
+        _ => format!(
+            "[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n"
+        ),
+    }
+}
+
+/// The `src/main.rs` template. Graphical projects get the HelloWorld
+/// form event stub; console projects get a plain hello.
+pub fn main_rs_template(name: &str, kind: ProjectKind) -> String {
+    match kind {
+        ProjectKind::Library => format!(
+            "//! {name} — library crate created by RustyIDE.\n\n/// Adds one to `n`.\npub fn add_one(n: i32) -> i32 {{\n    n + 1\n}}\n"
+        ),
+        ProjectKind::Console => format!(
+            "//! {name} — console application created by RustyIDE.\n\nfn main() {{\n    println!(\"Hello from {name}!\");\n}}\n"
+        ),
+        ProjectKind::Graphical => format!(
+            "//! {name} — graphical application created by RustyIDE.\n//!\n//! Form FMain is defined in `forms/FMain.form.json`.\n//! Double-click a control in the designer to add its event handler here.\n\nfn main() {{\n    println!(\"Hello from {name}!\");\n    println!(\"Form FMain: Button1 says Hello.\");\n}}\n\n/// Button1 clicked — the HelloWorld event (FMain.Button1).\nfn button1_click() {{\n    println!(\"Hello!\");\n}}\n"
+        ),
+    }
+}
+
+/// The HelloWorld demo form: FMain with one Button, Text "Hello".
+pub fn hello_world_form() -> Form {
+    let mut form = Form::new("FMain", 640, 480);
+    let button = form.add_control(crate::form::ControlKind::Button, 240, 200);
+    // `add_control` returns a shared ref; set the text via the stored control.
+    let id = button.id.clone();
+    if let Some(c) = form.control_mut(&id) {
+        c.text = "Hello".to_string();
+        c.name = "Button1".to_string();
+    }
+    form
+}
+
+fn crate_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch == '-' || ch == '_' || ch == ' ' {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() {
+        "rustide-project".to_string()
+    } else {
+        out
+    }
+}
+
+/// Create a real on-disk Cargo project at `location/name`, with
+/// `src/main.rs` and — for graphical projects — `forms/FMain.form.json`
+/// (the HelloWorld form). Errors instead of overwriting a non-empty dir.
+pub fn scaffold_project(name: &str, kind: ProjectKind, location: &Path) -> Result<Project, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("project name must not be empty".to_string());
+    }
+    let dir = location.join(crate_name(name));
+    if dir.exists()
+        && fs::read_dir(&dir)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false)
+    {
+        return Err(format!(
+            "directory {} already exists and is not empty",
+            dir.display()
+        ));
+    }
+    fs::create_dir_all(dir.join("src")).map_err(|e| format!("cannot create src/: {e}"))?;
+    fs::write(dir.join("Cargo.toml"), cargo_toml_content(name, kind))
+        .map_err(|e| format!("cannot write Cargo.toml: {e}"))?;
+    match kind {
+        ProjectKind::Library => {
+            fs::write(dir.join("src").join("lib.rs"), main_rs_template(name, kind))
+                .map_err(|e| format!("cannot write src/lib.rs: {e}"))?;
+        }
+        _ => {
+            fs::write(
+                dir.join("src").join("main.rs"),
+                main_rs_template(name, kind),
+            )
+            .map_err(|e| format!("cannot write src/main.rs: {e}"))?;
+        }
+    }
+    if kind == ProjectKind::Graphical {
+        fs::create_dir_all(dir.join("forms")).map_err(|e| format!("cannot create forms/: {e}"))?;
+        let form = hello_world_form();
+        fs::write(
+            dir.join("forms").join("FMain.form.json"),
+            form.to_json()
+                .map_err(|e| format!("cannot serialise form: {e}"))?,
+        )
+        .map_err(|e| format!("cannot write FMain.form.json: {e}"))?;
+    }
+    fs::write(
+        dir.join("README.md"),
+        format!("# {name}\n\nCreated by RustyIDE.\n"),
+    )
+    .map_err(|e| format!("cannot write README.md: {e}"))?;
+    Ok(Project::new(name, kind, dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustide-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn scaffold_graphical_creates_everything() {
+        let base = temp_dir("graphical");
+        let project = scaffold_project("HelloWorld", ProjectKind::Graphical, &base).unwrap();
+        assert!(project.cargo_toml_path().exists());
+        assert!(project.main_rs_path().exists());
+        assert!(project.form_path("FMain").exists());
+        let form =
+            Form::from_json(&fs::read_to_string(project.form_path("FMain")).unwrap()).unwrap();
+        assert_eq!(form.name, "FMain");
+        assert_eq!(form.controls.len(), 1);
+        assert_eq!(form.controls[0].text, "Hello");
+        assert_eq!(form.controls[0].name, "Button1");
+        let main = fs::read_to_string(project.main_rs_path()).unwrap();
+        assert!(main.contains("button1_click"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scaffold_console_has_no_forms_dir() {
+        let base = temp_dir("console");
+        let project = scaffold_project("CliTool", ProjectKind::Console, &base).unwrap();
+        assert!(project.main_rs_path().exists());
+        assert!(!project.forms_dir().exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scaffold_library_writes_lib_rs() {
+        let base = temp_dir("library");
+        let project = scaffold_project("MyLib", ProjectKind::Library, &base).unwrap();
+        assert!(project.path.join("src").join("lib.rs").exists());
+        assert!(!project.main_rs_path().exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scaffold_refuses_non_empty_dir() {
+        let base = temp_dir("nonempty");
+        let dir = base.join("taken");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("x.txt"), "x").unwrap();
+        assert!(scaffold_project("Taken", ProjectKind::Console, &base).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scaffold_refuses_empty_name() {
+        let base = temp_dir("emptyname");
+        assert!(scaffold_project("   ", ProjectKind::Console, &base).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn crate_name_normalises() {
+        assert_eq!(crate_name("My Cool App"), "my-cool-app");
+        assert_eq!(crate_name("HelloWorld"), "helloworld");
+        assert_eq!(crate_name("!!!"), "rustide-project");
+    }
+
+    #[test]
+    fn tree_files_lists_manifest_src_forms() {
+        let base = temp_dir("tree");
+        let project = scaffold_project("TreeApp", ProjectKind::Graphical, &base).unwrap();
+        let files = project.tree_files();
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert!(names.contains(&"Cargo.toml".to_string()));
+        assert!(names.contains(&"main.rs".to_string()));
+        assert!(names.contains(&"FMain.form.json".to_string()));
+        assert!(names.contains(&"README.md".to_string()));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hello_world_form_shape() {
+        let form = hello_world_form();
+        assert_eq!(form.width, 640);
+        assert_eq!(form.height, 480);
+        assert_eq!(form.controls[0].kind, crate::form::ControlKind::Button);
+    }
+
+    #[test]
+    fn kind_labels() {
+        assert_eq!(ProjectKind::Graphical.label(), "Graphical Application");
+        assert_eq!(ProjectKind::Console.label(), "Console Application");
+        assert_eq!(ProjectKind::Library.label(), "Library");
+        assert_eq!(ProjectKind::all().len(), 3);
+    }
+}

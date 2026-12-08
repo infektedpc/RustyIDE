@@ -1,0 +1,14 @@
+[workspace]
+members = ["crates/rustide-core", "crates/rustide"]
+# The HelloWorld demo is a standalone project the IDE opens, not a
+# workspace member (otherwise cargo would treat it as one).
+exclude = ["examples/hello-world"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[profile.dev]
+# libcosmic is heavy; keep debug builds usable.
