@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 /// One line of captured output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputLine {
@@ -24,6 +27,14 @@ pub enum OutputLine {
 /// so [`Running::kill`] can kill it while the waiter polls `try_wait`.
 pub struct Running {
     child: Arc<Mutex<Child>>,
+    /// OS pid of the child. On Unix the child is spawned as its own
+    /// process-group leader (`process_group(0)`), so the pid is also
+    /// the process-group id — `kill` can signal the whole tree
+    /// (cargo + rustc + the user's app binary) instead of only the
+    /// `cargo` process itself (spec section 12). v1's `kill` only
+    /// SIGKILLed the cargo child, which could leave the user's app
+    /// window running as an orphan after Stop.
+    pid: u32,
     stdout_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
     waiter_thread: Option<JoinHandle<()>>,
@@ -40,15 +51,35 @@ impl Running {
         args: &[&str],
         cwd: &std::path::Path,
     ) -> Result<(Self, Receiver<OutputLine>), String> {
+        Self::spawn_env(program, args, cwd, &[])
+    }
+
+    /// Like [`Self::spawn`], but with extra environment variables
+    /// for the child. The IDE passes `RUST_BACKTRACE=1` (so runtime
+    /// panics include clean file/line frames) and
+    /// `CARGO_TERM_COLOR=never` (so raw ANSI escapes do not clutter
+    /// the console) when it runs cargo (spec section 12).
+    pub fn spawn_env(
+        program: &str,
+        args: &[&str],
+        cwd: &std::path::Path,
+        envs: &[(&str, &str)],
+    ) -> Result<(Self, Receiver<OutputLine>), String> {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(cwd)
+            .envs(envs.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null());
+        // Own process group (Unix): the child becomes its group
+        // leader, so `kill` can signal the whole tree with killpg.
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("cannot run {program}: {e}"))?;
+        let pid = child.id();
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
         let (tx, rx): (Sender<OutputLine>, Receiver<OutputLine>) = channel();
@@ -106,6 +137,7 @@ impl Running {
         Ok((
             Self {
                 child: shared,
+                pid,
                 stdout_thread: Some(stdout_thread),
                 stderr_thread: Some(stderr_thread),
                 waiter_thread: Some(waiter_thread),
@@ -114,13 +146,32 @@ impl Running {
         ))
     }
 
+    /// OS pid of the child (also its process-group id on Unix).
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     /// Is the child still running?
     pub fn is_running(&self) -> bool {
         matches!(self.child.lock().unwrap().try_wait(), Ok(None))
     }
 
-    /// Kill the child (SIGKILL) and join the pump/waiter threads.
+    /// Kill the whole process tree and join the pump/waiter
+    /// threads. On Unix this SIGTERMs the child's process group
+    /// first (`killpg`) — cargo's grandchildren (rustc, the user's
+    /// app binary) die with it — then SIGKILLs the child itself
+    /// and reaps it, as before. A group that is already gone is
+    /// not an error.
     pub fn kill(&mut self) {
+        #[cfg(unix)]
+        if self.pid > 0 {
+            unsafe {
+                libc::killpg(self.pid as libc::pid_t, libc::SIGTERM);
+            }
+            // Give the group a moment to die on SIGTERM before
+            // the SIGKILL below; the waiter still reports Exited.
+            thread::sleep(Duration::from_millis(100));
+        }
         {
             let mut guard = self.child.lock().unwrap();
             let _ = guard.kill();
@@ -221,6 +272,47 @@ mod tests {
         let lines = collect(rx, Duration::from_secs(5));
         // Kill ends the process; exit is reported (code None on signal).
         assert!(lines.iter().any(|l| matches!(l, OutputLine::Exited(_))));
+    }
+
+    #[test]
+    fn env_vars_reach_the_child() {
+        let (_run, rx) = Running::spawn_env(
+            "sh",
+            &["-c", "echo $RUSTIDE_TEST_FOO"],
+            std::env::temp_dir().as_path(),
+            &[("RUSTIDE_TEST_FOO", "bar42")],
+        )
+        .unwrap();
+        let lines = collect(rx, Duration::from_secs(5));
+        assert!(lines.contains(&OutputLine::Stdout("bar42".to_string())));
+    }
+
+    /// Stop must kill the whole process tree, not just the direct
+    /// child: `sh -c 'sleep … & wait'` leaves a grandchild `sleep`
+    /// in the child's process group, and v1's kill (SIGKILL on
+    /// the child only) left it running as an orphan.
+    #[test]
+    #[cfg(unix)]
+    fn kill_kills_the_whole_process_group() {
+        let (mut run, _rx) = Running::spawn(
+            "sh",
+            &["-c", "sleep 10 & wait"],
+            std::env::temp_dir().as_path(),
+        )
+        .unwrap();
+        let pid = run.pid();
+        assert!(pid > 0);
+        // The group exists while the shell + grandchild run.
+        assert_eq!(unsafe { libc::killpg(pid as libc::pid_t, 0) }, 0);
+        run.kill();
+        assert!(!run.is_running());
+        // The whole group is gone: killpg(0) now fails with ESRCH.
+        let rc = unsafe { libc::killpg(pid as libc::pid_t, 0) };
+        assert_ne!(rc, 0, "process group must be gone after kill");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 
     #[test]

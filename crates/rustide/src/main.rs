@@ -1,4 +1,6 @@
 mod app;
+mod flex;
+mod lsp;
 
 fn main() -> cosmic::iced::Result {
     cosmic::app::run::<app::App>(

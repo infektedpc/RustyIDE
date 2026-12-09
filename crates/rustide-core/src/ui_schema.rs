@@ -59,6 +59,69 @@ impl FormSchema {
     }
 }
 
+impl FormSchema {
+    /// Find a node anywhere in the tree by id (used by the Flex
+    /// inspector in the app crate; spec section 18 notes this API
+    /// was assumed but not defined — here it is).
+    pub fn find_node(&self, id: &str) -> Option<&WidgetNode> {
+        self.root.find(id)
+    }
+
+    /// Mutable version of [`Self::find_node`] (history edits).
+    pub fn find_node_mut(&mut self, id: &str) -> Option<&mut WidgetNode> {
+        self.root.find_mut(id)
+    }
+}
+
+impl WidgetNode {
+    /// Find a node in this subtree by id (self included).
+    pub fn find(&self, id: &str) -> Option<&WidgetNode> {
+        if self.id == id {
+            return Some(self);
+        }
+        match &self.kind {
+            WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } => {
+                children.iter().find_map(|c| c.find(id))
+            }
+            _ => None,
+        }
+    }
+
+    /// Mutable version of [`Self::find`].
+    pub fn find_mut(&mut self, id: &str) -> Option<&mut WidgetNode> {
+        if self.id == id {
+            return Some(self);
+        }
+        match &mut self.kind {
+            WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } => {
+                children.iter_mut().find_map(|c| c.find_mut(id))
+            }
+            _ => None,
+        }
+    }
+
+    /// Number of nodes in this subtree, self included.
+    pub fn count_nodes(&self) -> usize {
+        match &self.kind {
+            WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } => {
+                1 + children.iter().map(WidgetNode::count_nodes).sum::<usize>()
+            }
+            _ => 1,
+        }
+    }
+
+    /// All node ids in this subtree, depth-first, self first.
+    pub fn collect_ids(&self) -> Vec<String> {
+        let mut ids = vec![self.id.clone()];
+        if let WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } = &self.kind {
+            for child in children {
+                ids.extend(child.collect_ids());
+            }
+        }
+        ids
+    }
+}
+
 impl Default for FormSchema {
     fn default() -> Self {
         Self::default_empty()
@@ -283,5 +346,21 @@ mod tests {
         assert_eq!(schema.root.layout.padding, 16);
         assert_eq!(schema.root.layout.width, SizeRule::Fill);
         assert_eq!(schema.root.layout.height, SizeRule::Fill);
+    }
+
+    #[test]
+    fn find_node_and_count_nodes_walk_the_tree() {
+        let schema = nested_schema();
+        // root_column > row1 > btn_ok: 3 nodes.
+        assert_eq!(schema.root.count_nodes(), 3);
+        assert_eq!(
+            schema.root.collect_ids(),
+            vec!["root_column", "row1", "btn_ok"]
+        );
+        assert_eq!(schema.find_node("btn_ok").unwrap().id, "btn_ok");
+        assert_eq!(schema.find_node("row1").unwrap().id, "row1");
+        assert_eq!(schema.find_node("root_column").unwrap().id, "root_column");
+        assert!(schema.find_node("nope").is_none());
+        assert!(schema.root.find("btn_ok").is_some());
     }
 }

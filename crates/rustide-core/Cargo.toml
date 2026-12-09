@@ -12,5 +12,12 @@ serde_json = "1"
 ron = "0.8"
 syn = { version = "2", features = ["full", "visit-mut", "extra-traits"] }
 quote = "1"
-proc-macro2 = "1"
+# span-locations: the AST injector (Milestone 4) splices the
+# formatted match back into the original source at the match
+# expression's byte range.
+proc-macro2 = { version = "1", features = ["span-locations"] }
 prettyplease = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+# killpg for process-group termination in the runner (Milestone 4).
+libc = "0.2"

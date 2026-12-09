@@ -222,9 +222,18 @@ mod tests {
 //     generated file still parses. Schema ids must be valid Rust
 //     identifiers; validating them is a later milestone's job.
 //   - The generated file is only proven *syntactically* valid here
-//     (`syn::parse_str` in tests). Compiling it against the real
-//     libcosmic API (e.g. the exact `toggler` constructor shape) is
-//     a later milestone's verification, not M1's.
+//     (`syn::parse_str` in tests). It is NOT compiled against the
+//     real libcosmic API in this crate (rustide-core has no GUI
+//     deps, so it cannot). What M3 did upgrade: the emitted builder
+//     calls are now the exact paths the app crate itself calls in
+//     `flex.rs` — `widget::column(vec![...])` / `widget::row(...)`,
+//     `widget::toggler(bool).label(...)` — after M2 found the M1
+//     emission used `column::with_children` and a two-argument
+//     `toggler(label, bool)`, neither of which exists in pinned
+//     libcosmic rev ecc5fe4. Remaining unverified surface: the
+//     exact `text_input` / `button` / `toggler` method chains and
+//     the `.into()` conversions in `view()` — compiling a generated
+//     file is a later milestone's verification, not M3's.
 // =====================================================================
 
 /// Generate the `*.ui.rs` module for a form schema: the state struct,
@@ -376,7 +385,7 @@ fn emit_widget_tokens(node: &WidgetNode, msg_ident: &syn::Ident) -> TokenStream 
                 })
                 .collect();
             quote! {
-                widget::column::with_children(vec![
+                widget::column(vec![
                     #(#child_tokens),*
                 ])
                 .spacing(#spacing)
@@ -394,7 +403,7 @@ fn emit_widget_tokens(node: &WidgetNode, msg_ident: &syn::Ident) -> TokenStream 
                 })
                 .collect();
             quote! {
-                widget::row::with_children(vec![
+                widget::row(vec![
                     #(#child_tokens),*
                 ])
                 .spacing(#spacing)
@@ -465,10 +474,10 @@ fn emit_widget_tokens(node: &WidgetNode, msg_ident: &syn::Ident) -> TokenStream 
                 quote! {}
             };
             quote! {
-                widget::toggler(#label, self.#field_ident)
+                widget::toggler(self.#field_ident)
+                    .label(#label)
                     #toggle_chain
                     .width(#width)
-                    .height(#height)
             }
         }
         WidgetKind::Custom {
@@ -565,6 +574,117 @@ mod ui_codegen_tests {
     fn login_codegen_parses_as_rust() {
         let out = generate_ui_file(&login_schema());
         syn::parse_str::<syn::File>(&out).expect("generated UI file must parse");
+    }
+
+    #[test]
+    fn codegen_uses_real_libcosmic_builders_not_with_children() {
+        // M2 finding: `widget::column::with_children` does not exist
+        // in pinned libcosmic rev ecc5fe4 — the working form is
+        // `widget::column(vec![...])`, the same call flex.rs makes.
+        // M3 also fixed the two-argument toggler: the real call is
+        // `widget::toggler(bool).label(...)`.
+        let out = generate_ui_file(&login_schema());
+        // prettyplease reflows long calls across lines
+        // (`widget::column(\n vec![...`), so compare
+        // whitespace-free.
+        let compact: String = out.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            !compact.contains("with_children"),
+            "must not emit with_children:\n{out}"
+        );
+        assert!(
+            compact.contains("widget::column(vec!"),
+            "column builder missing:\n{out}"
+        );
+        let mixed = generate_ui_file(&mixed_schema_for_builder_test());
+        let mixed_compact: String = mixed.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            !mixed_compact.contains("with_children"),
+            "row must not emit with_children:\n{mixed}"
+        );
+        assert!(
+            mixed_compact.contains("widget::row(vec!"),
+            "row builder missing:\n{mixed}"
+        );
+        assert!(
+            mixed_compact.contains("widget::toggler(self.enabled)"),
+            "toggler takes the bool state only:\n{mixed}"
+        );
+        assert!(
+            mixed_compact.contains(".label(\"Enabled\")"),
+            "toggler label must be a .label() call:\n{mixed}"
+        );
+        assert!(
+            !mixed_compact.contains("toggler(\"Enabled\""),
+            "two-argument toggler must be gone:\n{mixed}"
+        );
+    }
+
+    /// The nested Row/Toggler/Text schema used by the builder test
+    /// (extracted so both the parse test and the builder test share
+    /// it without duplicating the whole tree).
+    fn mixed_schema_for_builder_test() -> FormSchema {
+        FormSchema {
+            struct_name: "MixedForm".to_string(),
+            message_enum_name: "MixedFormMessage".to_string(),
+            kind: FormKind::ModalDialog,
+            title: "Mixed".to_string(),
+            root: WidgetNode {
+                id: "root_column".to_string(),
+                kind: WidgetKind::Column {
+                    spacing: 8,
+                    children: vec![
+                        WidgetNode {
+                            id: "title".to_string(),
+                            kind: WidgetKind::Text {
+                                content: "Hello".to_string(),
+                                size: Some(20),
+                            },
+                            layout: LayoutProps {
+                                width: SizeRule::Fill,
+                                // Fixed length is exercised here, on
+                                // Text (which has a height setter).
+                                // The Toggler below cannot carry one:
+                                // this libcosmic's Toggler has no
+                                // `.height()` method, so codegen drops
+                                // a Toggler's height.
+                                height: SizeRule::Fixed(24.0),
+                                padding: 0,
+                            },
+                        },
+                        WidgetNode {
+                            id: "row1".to_string(),
+                            kind: WidgetKind::Row {
+                                spacing: 4,
+                                children: vec![WidgetNode {
+                                    id: "tog".to_string(),
+                                    kind: WidgetKind::Toggler {
+                                        label: "Enabled".to_string(),
+                                        state_field: "enabled".to_string(),
+                                        on_toggle: Some("EnabledToggled".to_string()),
+                                    },
+                                    layout: LayoutProps {
+                                        width: SizeRule::FillPortion(1),
+                                        height: SizeRule::Shrink,
+                                        padding: 0,
+                                    },
+                                }],
+                            },
+                            layout: LayoutProps {
+                                width: SizeRule::Fill,
+                                height: SizeRule::Shrink,
+                                padding: 0,
+                            },
+                        },
+                    ],
+                },
+                layout: LayoutProps {
+                    width: SizeRule::Fill,
+                    height: SizeRule::Fill,
+                    padding: 16,
+                },
+            },
+        }
     }
 
     #[test]
@@ -667,61 +787,7 @@ mod ui_codegen_tests {
 
     #[test]
     fn nested_row_toggler_and_text_parse_as_rust() {
-        let schema = FormSchema {
-            struct_name: "MixedForm".to_string(),
-            message_enum_name: "MixedFormMessage".to_string(),
-            kind: FormKind::ModalDialog,
-            title: "Mixed".to_string(),
-            root: WidgetNode {
-                id: "root_column".to_string(),
-                kind: WidgetKind::Column {
-                    spacing: 8,
-                    children: vec![
-                        WidgetNode {
-                            id: "title".to_string(),
-                            kind: WidgetKind::Text {
-                                content: "Hello".to_string(),
-                                size: Some(20),
-                            },
-                            layout: LayoutProps {
-                                width: SizeRule::Fill,
-                                height: SizeRule::Shrink,
-                                padding: 0,
-                            },
-                        },
-                        WidgetNode {
-                            id: "row1".to_string(),
-                            kind: WidgetKind::Row {
-                                spacing: 4,
-                                children: vec![WidgetNode {
-                                    id: "tog".to_string(),
-                                    kind: WidgetKind::Toggler {
-                                        label: "Enabled".to_string(),
-                                        state_field: "enabled".to_string(),
-                                        on_toggle: Some("EnabledToggled".to_string()),
-                                    },
-                                    layout: LayoutProps {
-                                        width: SizeRule::FillPortion(1),
-                                        height: SizeRule::Fixed(32.0),
-                                        padding: 0,
-                                    },
-                                }],
-                            },
-                            layout: LayoutProps {
-                                width: SizeRule::Fill,
-                                height: SizeRule::Shrink,
-                                padding: 0,
-                            },
-                        },
-                    ],
-                },
-                layout: LayoutProps {
-                    width: SizeRule::Fill,
-                    height: SizeRule::Fill,
-                    padding: 16,
-                },
-            },
-        };
+        let schema = mixed_schema_for_builder_test();
         let out = generate_ui_file(&schema);
         syn::parse_str::<syn::File>(&out).expect("mixed tree must generate valid Rust");
         assert!(
@@ -737,7 +803,7 @@ mod ui_codegen_tests {
             "FillPortion missing:\n{out}"
         );
         assert!(
-            out.contains("Length::Fixed(32"),
+            out.contains("Length::Fixed(24"),
             "Fixed length missing:\n{out}"
         );
     }

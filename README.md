@@ -69,8 +69,21 @@ Every visible button is wired — there are no decorative controls:
   sketch of the form into the console. Hidden controls (Visible off) do not paint on the canvas.
 - Code tab: "Add breakpoint at cursor line" toggles a breakpoint at the
   cursor; Breakpoints tab Remove buttons remove them.
-- Bottom: Console / Tasks / Breakpoints tabs switch panels; Clear console
-  clears the console.
+- Bottom: Console / Tasks / Breakpoints / Diagnostics tabs switch panels;
+  Clear console clears the console; "Errors only" hides plain
+  stdout/system lines and shows only stderr/panic rows. Console rows
+  with a parsed file:line:col (panics, `cargo -->` diagnostics) get a
+  jump button that opens that file at that line in the Code tab. A
+  panic in Run output auto-switches the bottom panel to Console.
+- Flex canvas (v5): double-click a Button / TextInput / Toggler to
+  auto-assign its event binding (e.g. `BtnSignInPressed`), inject the
+  handler arm into the project's user logic file, and jump the code
+  editor to the new arm's `todo!()`. Run flushes pending form changes
+  and saves the editor first; Stop kills the whole cargo process
+  group (`killpg`), not just the cargo child.
+- Diagnostics tab (v5 M4): rust-analyzer diagnostics, each with an
+  Open button that jumps to the file:line. When rust-analyzer is not
+  installed the tab says so and the IDE works without it.
 
 ## What is NOT built yet
 
@@ -78,9 +91,11 @@ Every visible button is wired — there are no decorative controls:
   step/continue/watches yet (that needs a real debug adapter).
 - **Profiler, package builder, translation, DB manager, icon editor,
   Git panel, online help** — Gambas has all of these; RustyIDE v1 does not.
-- **Autocomplete engine** — the code editor is a plain multiline editor
-  with no completion list yet; the core crate has a real Rust lexer
-  (`rustide-core::highlight_rust`) ready to drive highlighting later.
+- **Autocomplete engine** — the rust-analyzer LSP client exists (v5 M4:
+  `crates/rustide/src/lsp.rs`, diagnostics live in the Diagnostics tab,
+  `didChange`/`didChangeWatchedFiles` after `.ui.rs` regeneration), but
+  the completion trigger on `.` / `::` is not wired yet, and the code
+  editor has no completion list.
 - **Layout sketch is a sketch** — `form_to_rust_code` generates commented
   libcosmic widget lines for the form; it is not a complete program and
   the output says so.
@@ -91,7 +106,7 @@ Every visible button is wired — there are no decorative controls:
 scripts/run-gate.sh   # cargo test + clippy + fmt --check
 ```
 
-Gate: `cargo test --workspace` (90 tests: 81 in rustide-core + 9 GUI smoke tests in rustide),
+Gate: `cargo test --workspace` (148 tests: 124 in rustide-core + 24 in rustide),
 `cargo clippy --workspace --all-targets`, `cargo fmt --check`,
 `cargo check --workspace`, and a debug build of the `rustide` binary.
 

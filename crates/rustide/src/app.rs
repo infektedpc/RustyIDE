@@ -5,13 +5,14 @@
 //! * left — Project Browser (real files of the open project)
 //! * centre — Design | Code tabs
 //! * right — Toolbox + Properties for the selected control
-//! * bottom — Console | Tasks | Breakpoints
+//! * bottom — Console | Tasks | Breakpoints | Diagnostics
 //!
 //! The GUI cannot run in the sandbox (no Wayland compositor); it is
 //! verified by build / test / clippy / fmt plus the headless core
 //! tests. Every visible control is wired to a real action (see the
 //! audit in README.md); nothing is a decorative button.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -25,14 +26,23 @@ use cosmic::{Application, Element};
 
 use rustide_core::breakpoints::Breakpoints;
 use rustide_core::codegen;
+use rustide_core::console::{classify_stderr_line, classify_stdout_line, ConsoleLine, LogLevel};
 use rustide_core::form::{Control, ControlKind, Form};
+use rustide_core::history::{read_property, CommandHistory, EditCommand, PropertyValue};
 use rustide_core::layout::{
     canvas_to_form, canvas_transform, clamp_rect_to, clip_rect_to_bounds, control_rect, form_rect,
     plural, truncate_middle, window_to_form, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
 };
 use rustide_core::project::{scaffold_project, Project, ProjectKind};
 use rustide_core::run::{OutputLine, Running};
-use rustide_core::{scan_tasks, TaskItem};
+use rustide_core::sync_form_to_disk;
+use rustide_core::ui_schema::{FormSchema, WidgetKind};
+use rustide_core::{ensure_handler_exists, scan_tasks, user_logic_template, TaskItem};
+
+use crate::flex::{
+    flex_design_view, flex_inspector_view, login_demo_schema, FlexMode, FlexSchemaChoice,
+};
+use crate::lsp::{LspDiagnostic, LspEvent, LspStatus};
 
 // Joel's Pluto palette, used for the form canvas and accents.
 const BASE_GREY: &str = "#2E2E2E";
@@ -41,8 +51,50 @@ const GLOW_TRAIL: &str = "#A1C0EB";
 const HIGHLIGHT_PURPLE: &str = "#CF7DFF";
 
 const CONSOLE_SCROLL_ID: &str = "console-scroll";
-/// Keep only the tail of the console so the text widget stays cheap.
-const CONSOLE_CAP_CHARS: usize = 20000;
+/// Keep only the tail of the console (structured lines) so the
+/// bottom panel stays cheap. Panic/diagnostic rows keep their
+/// parsed file:line:col so they stay clickable.
+const CONSOLE_CAP_LINES: usize = 500;
+/// Cap on rust-analyzer diagnostics shown in the Diagnostics tab.
+const LSP_DIAGNOSTICS_CAP: usize = 200;
+
+/// `PascalCase` struct name -> `snake_case` file stem
+/// (`"LoginForm"` -> `"login_form"`, `"MainForm"` ->
+/// `"main_form"`). Used for the flex form's on-disk file names.
+fn struct_to_snake(name: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in name.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Widget id (`"btn_sign_in"`, `"username_input"`) -> the
+/// `PascalCase` event-variant stem used when a double-click
+/// auto-assigns an event binding (`"BtnSignInPressed"`,
+/// `"UsernameInputChanged"`). Splits on `_`/`-`, capitalises
+/// each segment.
+fn pascal_case(id: &str) -> String {
+    let mut out = String::new();
+    for part in id.split(['_', '-']) {
+        if part.is_empty() {
+            continue;
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    out
+}
 
 /// Parse `#RRGGBB` (or `#RGB`) into an iced colour; falls back to white.
 fn hex_color(hex: &str) -> Color {
@@ -78,6 +130,9 @@ pub enum BottomTab {
     Console,
     Tasks,
     Breakpoints,
+    /// rust-analyzer diagnostics (Milestone 4). Empty + a
+    /// "not found" note when rust-analyzer is not installed.
+    Diagnostics,
 }
 
 #[derive(Debug, Clone)]
@@ -124,11 +179,36 @@ pub enum Message {
     PropBgChanged(String),
     PropVisibleToggled(bool),
     PropEnabledToggled(bool),
+    // Flex canvas (v5 Milestone 2): click-to-select and live
+    // inspector edits on the in-memory FormSchema. Milestone 3
+    // routes those edits through CommandHistory and debounced
+    // disk sync (FlexUndo / FlexRedo / the 150 ms flush).
+    FlexModeSelected(FlexMode),
+    FlexSchemaSelected(FlexSchemaChoice),
+    FlexSelect(String),
+    FlexLabelChanged(String),
+    FlexPaddingChanged(String),
+    FlexUndo,
+    FlexRedo,
     // Code editor.
     EditorAction(EditorAction),
     AddBreakpoint,
     RemoveBreakpoint(usize),
     ClearConsole,
+    /// Show only Stdout-excluded (error/panic) lines in the console.
+    ConsoleErrorsOnlyToggled(bool),
+    /// Jump to a file:line:col from a clickable console or
+    /// diagnostics row (Milestone 4). Line/col are 1-based.
+    JumpToLocation {
+        file: PathBuf,
+        line: usize,
+        col: usize,
+    },
+    /// The rust-analyzer client connected; carries the files it
+    /// didOpen at startup (Milestone 4).
+    LspStarted(Vec<PathBuf>),
+    /// The rust-analyzer client failed to start (Milestone 4).
+    LspFailed(String),
 }
 
 // ---------------------------------------------------------------------
@@ -479,20 +559,58 @@ pub struct App {
     tree: Vec<PathBuf>,
     centre_tab: CentreTab,
     bottom_tab: BottomTab,
-    // Form designer.
+    // Form designer (v4 absolute canvas).
     form: Option<Form>,
     form_path: Option<PathBuf>,
     form_dirty: bool,
     selected_control: Option<String>,
     toolbox_pending: Option<ControlKind>,
+    // Flex-tree designer (v5 Milestone 2). Separate state from
+    // the v4 form above: switching modes never loses either side.
+    flex_mode: FlexMode,
+    flex_schema: FormSchema,
+    flex_schema_choice: FlexSchemaChoice,
+    flex_selected: Option<String>,
+    flex_text_values: HashMap<String, String>,
+    flex_toggle_values: HashMap<String, bool>,
+    // Flex undo/redo + debounced codegen (v5 Milestone 3).
+    // History is for the flex FormSchema only — the v4 absolute
+    // form model has no history and is untouched.
+    flex_history: CommandHistory,
+    flex_codegen_dirty: bool,
+    flex_codegen_due: Option<Instant>,
+    /// Last flex-canvas click (time + widget id) for the
+    /// double-click detector (Milestone 4): the spec says
+    /// timestamp check in state, not an iced double-click API.
+    flex_last_click: Option<(Instant, String)>,
     // Code editor.
     editor: EditorContent,
     editor_path: Option<PathBuf>,
     editor_dirty: bool,
     // Bottom panels.
-    console: String,
+    /// Structured console lines (Milestone 4): stdout, stderr,
+    /// panics and system messages, with parsed file:line:col
+    /// locations on panic/diagnostic rows so they are clickable.
+    /// Replaces the old single `String` console.
+    console_lines: Vec<ConsoleLine>,
+    /// Console filter: hide plain Stdout/System lines, show only
+    /// Stderr/Panic rows (Milestone 4).
+    console_errors_only: bool,
     tasks: Vec<(String, TaskItem)>,
     breakpoints: Breakpoints,
+    /// rust-analyzer diagnostics (Milestone 4), newest last.
+    lsp_diagnostics: Vec<LspDiagnostic>,
+    /// rust-analyzer client state (Milestone 4). `lsp_events`
+    /// is the std channel the background reader task sends
+    /// `LspEvent`s on; `lsp_outbound` is the tokio channel the
+    /// IDE sends JSON-RPC notifications through.
+    lsp_status: LspStatus,
+    lsp_outbound: Option<tokio::sync::mpsc::Sender<String>>,
+    lsp_events: Option<Receiver<LspEvent>>,
+    /// Files the LSP client has didOpen'd (so later didChange
+    /// calls are valid), and the doc version counter for them.
+    lsp_opened: HashSet<PathBuf>,
+    lsp_doc_version: i32,
     // Running process (cargo run / cargo check).
     running: Option<Running>,
     run_rx: Option<Receiver<OutputLine>>,
@@ -513,18 +631,356 @@ use cosmic::iced::font;
 use cosmic::iced::Subscription;
 
 impl App {
+    /// Append a system line to the console (Milestone 4: the
+    /// console is structured [`ConsoleLine`]s now, not one big
+    /// string; multi-line input is split into one line each).
     fn log(&mut self, line: impl Into<String>) {
-        self.console.push_str(&line.into());
-        self.console.push('\n');
-        if self.console.len() > CONSOLE_CAP_CHARS {
-            let cut = self.console.len() - CONSOLE_CAP_CHARS;
-            self.console = self.console[cut..].to_string();
+        for part in line.into().split('\n') {
+            if part.is_empty() {
+                continue;
+            }
+            self.console_lines.push(ConsoleLine::system(part));
+        }
+        self.cap_console();
+    }
+
+    /// Keep only the tail of the console so the bottom panel
+    /// stays cheap.
+    fn cap_console(&mut self) {
+        if self.console_lines.len() > CONSOLE_CAP_LINES {
+            let cut = self.console_lines.len() - CONSOLE_CAP_LINES;
+            self.console_lines.drain(..cut);
+        }
+    }
+
+    // --- Flex undo/redo + debounced codegen (v5 Milestone 3) ---
+
+    /// Where the active flex form syncs to disk: the open
+    /// project's `forms/<snake>.form.ron` + `src/<snake>.ui.rs`,
+    /// where `<snake>` is the schema's struct name in snake_case
+    /// (`LoginForm` -> `login_form`). None when no project is
+    /// open — flex edits then stay in memory only.
+    fn flex_sync_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        let project = self.project.as_ref()?;
+        let stem = struct_to_snake(&self.flex_schema.struct_name);
+        Some((
+            project.forms_dir().join(format!("{stem}.form.ron")),
+            project.path.join("src").join(format!("{stem}.ui.rs")),
+        ))
+    }
+
+    /// Mark the flex schema dirty and (re)arm the 150 ms
+    /// debounced flush (spec section 9). The canvas re-renders
+    /// immediately — disk is only written when the timer fires.
+    fn flex_mark_dirty(&mut self) {
+        self.flex_codegen_dirty = true;
+        self.flex_codegen_due = Some(Instant::now() + Duration::from_millis(150));
+    }
+
+    /// Write the pending flex form to disk, if any. Called from
+    /// the Poll tick when the debounce timer has fired, and
+    /// before switching flex schemas (so edits are not lost).
+    /// A failed or project-less flush logs to the console and
+    /// clears the dirty flag either way — the in-memory schema
+    /// is the source of truth, the disk copy is a sync target.
+    fn flex_flush_codegen(&mut self) {
+        if !self.flex_codegen_dirty {
+            self.flex_codegen_due = None;
+            return;
+        }
+        self.flex_codegen_dirty = false;
+        self.flex_codegen_due = None;
+        match self.flex_sync_paths() {
+            Some((ron_path, ui_path)) => {
+                match sync_form_to_disk(&self.flex_schema, &ron_path, &ui_path) {
+                    Ok(()) => {
+                        self.log(format!(
+                            "Flex saved: {} + {}",
+                            ron_path.display(),
+                            ui_path.display()
+                        ));
+                        // Tell rust-analyzer the generated file
+                        // changed (Milestone 4) so autocomplete
+                        // sees new Message variants / ui fields.
+                        self.lsp_notify_watched(&[ron_path, ui_path]);
+                    }
+                    Err(e) => self.log(format!("Flex save failed: {e}")),
+                }
+            }
+            None => self.log("Flex: no project open — edits kept in memory only."),
+        }
+    }
+
+    /// Apply one inspector edit to the flex schema through
+    /// [`CommandHistory`] (so it is undoable and merges with
+    /// consecutive edits on the same property), then arm the
+    /// debounced flush. No-op when nothing is selected or the
+    /// node has no such property.
+    fn flex_edit_property(&mut self, id: &str, new_value: PropertyValue) {
+        let Some(node) = self.flex_schema.find_node(id) else {
+            return;
+        };
+        let Some(old_value) = read_property(node, &new_value) else {
+            return;
+        };
+        self.flex_history.push_and_apply(
+            &mut self.flex_schema.root,
+            EditCommand::UpdateProperty {
+                widget_id: id.to_string(),
+                old_value,
+                new_value,
+            },
+        );
+        self.flex_mark_dirty();
+    }
+
+    // --- Milestone 4: double-click -> handler injection ---
+
+    /// Double-click a widget in the Flex canvas: make sure the
+    /// widget has an event binding in the FormSchema (auto-assign
+    /// one, e.g. `BtnSignInPressed`, when it has none — undoable,
+    /// through the same history as inspector edits), flush the
+    /// generated `.ui.rs` immediately, inject the handler arm
+    /// into the open project's user logic file, and jump the
+    /// code editor to the new arm's `todo!()` line.
+    ///
+    /// Only Button / TextInput / Toggler have events; other
+    /// widgets get a console note and nothing else. When no
+    /// project is open there is no user logic file to write, so
+    /// the binding is still set in the in-memory schema and the
+    /// console says so — nothing destructive happens.
+    fn flex_double_click(&mut self, id: &str) {
+        let Some(node) = self.flex_schema.find_node(id).cloned() else {
+            return;
+        };
+        let (variant, has_payload, prop_value) = match &node.kind {
+            WidgetKind::Button { on_press, .. } => {
+                let v = on_press
+                    .clone()
+                    .unwrap_or_else(|| format!("{}Pressed", pascal_case(id)));
+                (v.clone(), false, PropertyValue::OnPressEvent(Some(v)))
+            }
+            WidgetKind::TextInput { on_input, .. } => {
+                let v = on_input
+                    .clone()
+                    .unwrap_or_else(|| format!("{}Changed", pascal_case(id)));
+                (v.clone(), true, PropertyValue::OnInputEvent(Some(v)))
+            }
+            WidgetKind::Toggler { on_toggle, .. } => {
+                let v = on_toggle
+                    .clone()
+                    .unwrap_or_else(|| format!("{}Toggled", pascal_case(id)));
+                (v.clone(), true, PropertyValue::OnToggleEvent(Some(v)))
+            }
+            _ => {
+                self.log(format!(
+                    "{id} has no event — double-click works on Button, TextInput and Toggler."
+                ));
+                return;
+            }
+        };
+        // Ensure the binding exists in the schema (undoable).
+        self.flex_edit_property(id, prop_value);
+        // Flush the .ui.rs now so the generated file is current
+        // before the handler is injected.
+        self.flex_mark_dirty();
+        self.flex_flush_codegen();
+
+        // User logic file: src/<snake>.rs under the open project.
+        let Some(project) = self.project.clone() else {
+            self.log(
+                "Double-click: no project open — the event binding is set in the flex form; \
+                 open a project to write its handler.",
+            );
+            return;
+        };
+        let stem = struct_to_snake(&self.flex_schema.struct_name);
+        let logic_path = project.path.join("src").join(format!("{stem}.rs"));
+        let source = match fs::read_to_string(&logic_path) {
+            Ok(s) => s,
+            Err(_) => {
+                // No user logic file yet: scaffold one from the
+                // template (same shape as `scaffold.rs` emits).
+                let template = user_logic_template(
+                    &self.flex_schema.struct_name,
+                    &self.flex_schema.message_enum_name,
+                );
+                match fs::write(&logic_path, &template) {
+                    Ok(()) => {
+                        self.log(format!("Created {}", logic_path.display()));
+                        template
+                    }
+                    Err(e) => {
+                        self.log(format!("Cannot create {}: {e}", logic_path.display()));
+                        return;
+                    }
+                }
+            }
+        };
+        match ensure_handler_exists(
+            &source,
+            &self.flex_schema.message_enum_name,
+            &variant,
+            has_payload,
+        ) {
+            Ok((new_source, target_line)) => {
+                if new_source != source {
+                    if let Err(e) = fs::write(&logic_path, &new_source) {
+                        self.log(format!("Cannot write {}: {e}", logic_path.display()));
+                        return;
+                    }
+                    self.log(format!(
+                        "Added handler {variant} to {}",
+                        logic_path.display()
+                    ));
+                }
+                self.load_code_file(&logic_path);
+                // Cursor on the injected arm's todo!() line
+                // (0-based target_line from the injector).
+                self.editor.move_to(cosmic::widget::text_editor::Cursor {
+                    position: cosmic::widget::text_editor::Position {
+                        line: target_line,
+                        column: 0,
+                    },
+                    selection: None,
+                });
+                self.centre_tab = CentreTab::Code;
+                // The logic file changed on disk: open it for the
+                // LSP client if it was not already, then tell it
+                // the contents changed.
+                self.lsp_notify_watched(std::slice::from_ref(&logic_path));
+                self.lsp_notify_did_change(&logic_path);
+            }
+            Err(e) => self.log(format!("Could not inject handler {variant}: {e}")),
+        }
+    }
+
+    // --- Milestone 4: rust-analyzer LSP client wiring ---
+
+    /// Start the rust-analyzer client for the open project, if
+    /// it has not been started yet. Returns the task that drives
+    /// the async spawn — the caller must return it from
+    /// `update()`. Degrades gracefully when rust-analyzer is
+    /// not installed: one console line, status `NotFound`, and
+    /// the IDE keeps working.
+    fn lsp_start(&mut self) -> Task<Message> {
+        if !matches!(self.lsp_status, LspStatus::NotStarted) {
+            return Task::none();
+        }
+        let Some(project) = self.project.clone() else {
+            return Task::none();
+        };
+        if crate::lsp::find_rust_analyzer().is_none() {
+            self.lsp_status = LspStatus::NotFound;
+            self.log(
+                "rust-analyzer not found — install it (e.g. `rustup component add rust-analyzer`) \
+                 for autocomplete and diagnostics. The IDE works without it.",
+            );
+            return Task::none();
+        }
+        self.lsp_status = LspStatus::Starting;
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<LspEvent>();
+        self.lsp_events = Some(ev_rx);
+        self.lsp_outbound = Some(out_tx.clone());
+        let root = project.path.clone();
+        cosmic::task::future(async move {
+            match crate::lsp::start_lsp(root, ev_tx, out_tx, out_rx).await {
+                Ok(opened) => Message::LspStarted(opened),
+                Err(e) => Message::LspFailed(e),
+            }
+        })
+    }
+
+    /// Send one JSON-RPC body to rust-analyzer, if the client
+    /// runs. Best effort: a full channel drops the message.
+    fn lsp_send(&self, body: String) {
+        if let Some(tx) = &self.lsp_outbound {
+            let _ = tx.try_send(body);
+        }
+    }
+
+    /// Notify rust-analyzer that `paths` changed on disk
+    /// (`workspace/didChangeWatchedFiles`). Rust files the client
+    /// has not opened yet are didOpen'd first, so a later
+    /// didChange for them is valid.
+    fn lsp_notify_watched(&mut self, paths: &[PathBuf]) {
+        if self.lsp_outbound.is_none() {
+            return;
+        }
+        self.lsp_send(crate::lsp::notification_json(
+            "workspace/didChangeWatchedFiles",
+            crate::lsp::did_change_watched_files_params(paths),
+        ));
+        for path in paths {
+            if path.extension().is_some_and(|e| e == "rs") && !self.lsp_opened.contains(path) {
+                if let Ok(text) = fs::read_to_string(path) {
+                    self.lsp_send(crate::lsp::notification_json(
+                        "textDocument/didOpen",
+                        crate::lsp::did_open_params(&crate::lsp::file_uri(path), &text),
+                    ));
+                    self.lsp_opened.insert(path.clone());
+                }
+            }
+        }
+    }
+
+    /// Notify rust-analyzer that a file the client opened has new
+    /// contents (`textDocument/didChange`, full-document sync).
+    /// No-op when the client is not running or the file was
+    /// never opened.
+    fn lsp_notify_did_change(&mut self, path: &std::path::Path) {
+        if self.lsp_outbound.is_none() || !self.lsp_opened.contains(path) {
+            return;
+        }
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        self.lsp_doc_version += 1;
+        let version = self.lsp_doc_version;
+        self.lsp_send(crate::lsp::notification_json(
+            "textDocument/didChange",
+            crate::lsp::did_change_params(&crate::lsp::file_uri(path), version, &text),
+        ));
+    }
+
+    /// Drain LSP events (diagnostics, child exit) from the
+    /// background reader task. Called on the Poll tick, like
+    /// `drain_run` — the channel borrow ends before logging.
+    fn drain_lsp_events(&mut self) {
+        let mut events: Vec<LspEvent> = Vec::new();
+        if let Some(rx) = &self.lsp_events {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                LspEvent::Diagnostic(d) => {
+                    self.lsp_diagnostics.push(d);
+                    if self.lsp_diagnostics.len() > LSP_DIAGNOSTICS_CAP {
+                        let cut = self.lsp_diagnostics.len() - LSP_DIAGNOSTICS_CAP;
+                        self.lsp_diagnostics.drain(..cut);
+                    }
+                }
+                LspEvent::Exited(code) => {
+                    self.lsp_status = LspStatus::Failed(format!(
+                        "rust-analyzer exited (code {})",
+                        code.map(|c| c.to_string())
+                            .unwrap_or_else(|| "signal".to_string())
+                    ));
+                    self.log("rust-analyzer exited — diagnostics are no longer updated.");
+                }
+            }
         }
     }
 
     /// Open a project directory: rebuild the tree, load breakpoints,
-    /// open the first form (if any) and src/main.rs (if any).
-    fn open_project(&mut self, path: PathBuf) {
+    /// open the first form (if any) and src/main.rs (if any), and
+    /// start the rust-analyzer client for it (Milestone 4).
+    /// Returns the task driving the async LSP spawn — callers
+    /// must return it from `update()`.
+    fn open_project(&mut self, path: PathBuf) -> Task<Message> {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -569,6 +1025,17 @@ impl App {
         self.rescan_tasks();
         self.log(format!("Opened project {}", path.display()));
         self.note = format!("Project: {}", path.display());
+        // (Re)start the rust-analyzer client for this project
+        // (Milestone 4). The previous client, if any, shuts down
+        // on its own: replacing `lsp_outbound` drops the old
+        // sender, the writer task exits, stdin closes, and the
+        // old child exits on EOF. Clear per-project LSP state so
+        // the new client's LspStarted message rebuilds it.
+        self.lsp_status = LspStatus::NotStarted;
+        self.lsp_diagnostics.clear();
+        self.lsp_opened.clear();
+        self.lsp_doc_version = 0;
+        self.lsp_start()
     }
 
     fn load_form(&mut self, path: &PathBuf) {
@@ -651,7 +1118,11 @@ impl App {
     }
 
     /// Spawn `cargo <args...>` in the project dir, streaming output
-    /// into the console. Returns false when there is nothing to run.
+    /// into the console. Flushes pending flex form changes and
+    /// saves the editor first, so Run builds the code on screen,
+    /// and runs cargo with `RUST_BACKTRACE=1` /
+    /// `CARGO_TERM_COLOR=never` (Milestone 4, spec section 12).
+    /// Returns false when there is nothing to run.
     fn spawn_cargo(&mut self, args: &[&str], label: &str) -> bool {
         let Some(project_path) = self.project.as_ref().map(|p| p.path.clone()) else {
             self.log("No project open — create or open a project first.");
@@ -661,12 +1132,23 @@ impl App {
             self.log("A process is already running — Stop it first.");
             return false;
         }
+        // Flush the flex form (debounced .form.ron / .ui.rs) and
+        // save the editor so cargo builds what is on screen.
+        self.flex_flush_codegen();
+        if self.editor_dirty {
+            self.save_code();
+        }
         self.log(format!(
             "$ cargo {}  (in {})",
             args.join(" "),
             project_path.display()
         ));
-        match Running::spawn("cargo", args, &project_path) {
+        match Running::spawn_env(
+            "cargo",
+            args,
+            &project_path,
+            &[("RUST_BACKTRACE", "1"), ("CARGO_TERM_COLOR", "never")],
+        ) {
             Ok((running, rx)) => {
                 self.running = Some(running);
                 self.run_rx = Some(rx);
@@ -691,23 +1173,42 @@ impl App {
         }
         let mut console_grew = false;
         let mut finished = false;
+        let mut saw_panic = false;
         let run_label = self.run_label.clone();
         for line in lines {
             match line {
-                OutputLine::Stdout(l) | OutputLine::Stderr(l) => {
-                    self.log(l);
+                // Milestone 4: classify each line so panics and
+                // diagnostics keep their file:line:col location
+                // (clickable rows) and a panic auto-expands the
+                // console.
+                OutputLine::Stdout(l) => {
+                    self.console_lines.push(classify_stdout_line(&l));
+                    console_grew = true;
+                }
+                OutputLine::Stderr(l) => {
+                    let parsed = classify_stderr_line(&l);
+                    if parsed.level == LogLevel::Panic {
+                        saw_panic = true;
+                    }
+                    self.console_lines.push(parsed);
                     console_grew = true;
                 }
                 OutputLine::Exited(code) => {
-                    self.log(format!(
+                    self.console_lines.push(ConsoleLine::system(format!(
                         "— {run_label} finished (exit {}) —",
                         code.map(|c| c.to_string())
                             .unwrap_or_else(|| "signal".to_string())
-                    ));
+                    )));
                     console_grew = true;
                     finished = true;
                 }
             }
+        }
+        self.cap_console();
+        if saw_panic {
+            // A panic in the run output: show the console tab so
+            // the user sees the clickable panic row at once.
+            self.bottom_tab = BottomTab::Console;
         }
         if finished {
             self.running = None;
@@ -822,12 +1323,29 @@ impl Application for App {
             form_dirty: false,
             selected_control: None,
             toolbox_pending: None,
+            flex_mode: FlexMode::Absolute,
+            flex_schema: FormSchema::default_empty(),
+            flex_schema_choice: FlexSchemaChoice::Empty,
+            flex_selected: Some("root_column".to_string()),
+            flex_text_values: HashMap::new(),
+            flex_toggle_values: HashMap::new(),
+            flex_history: CommandHistory::new(),
+            flex_codegen_dirty: false,
+            flex_codegen_due: None,
+            flex_last_click: None,
             editor: EditorContent::new(),
             editor_path: None,
             editor_dirty: false,
-            console: String::new(),
+            console_lines: Vec::new(),
+            console_errors_only: false,
             tasks: Vec::new(),
             breakpoints: Breakpoints::new(),
+            lsp_diagnostics: Vec::new(),
+            lsp_status: LspStatus::NotStarted,
+            lsp_outbound: None,
+            lsp_events: None,
+            lsp_opened: HashSet::new(),
+            lsp_doc_version: 0,
             running: None,
             run_rx: None,
             run_label: String::new(),
@@ -857,14 +1375,18 @@ impl Application for App {
                 Err(e) => app.log(format!("Demo project could not be created: {e}")),
             }
         }
-        if demo_dir.join("Cargo.toml").exists() {
-            app.open_project(demo_dir);
+        let lsp_task = if demo_dir.join("Cargo.toml").exists() {
+            app.open_project(demo_dir)
         } else {
             app.log("No project open. Use New Project or Open Folder.");
-        }
+            Task::none()
+        };
         (
             app,
-            Task::batch(vec![cosmic::command::set_theme(cosmic::Theme::dark())]),
+            Task::batch(vec![
+                cosmic::command::set_theme(cosmic::Theme::dark()),
+                lsp_task,
+            ]),
         )
     }
 
@@ -963,6 +1485,17 @@ impl Application for App {
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
             Message::Poll => {
+                // Debounced flex codegen: write the form to disk
+                // once the user has been quiet for 150 ms.
+                if self
+                    .flex_codegen_due
+                    .is_some_and(|due| due <= Instant::now())
+                {
+                    self.flex_flush_codegen();
+                }
+                // Drain rust-analyzer diagnostics / exit events
+                // (Milestone 4).
+                self.drain_lsp_events();
                 if self.drain_run() {
                     return cosmic::iced::widget::scrollable::snap_to(
                         WidgetId::new(CONSOLE_SCROLL_ID),
@@ -972,7 +1505,11 @@ impl Application for App {
                 Task::none()
             }
             Message::IcedEvent(ev) => {
-                if let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = *ev
+                if let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    ..
+                }) = *ev
                 {
                     match key {
                         keyboard::Key::Named(keyboard::key::Named::F5) => {
@@ -987,6 +1524,29 @@ impl Application for App {
                                     self.form_dirty = true;
                                     self.log(format!("Deleted control {id}."));
                                 }
+                            }
+                        }
+                        // Flex undo/redo (Milestone 3). Known limit:
+                        // this listener sees the keystroke even when
+                        // a text input has focus — the full
+                        // focus-aware routing (spec section 15,
+                        // `listen_with` + event status) is a later
+                        // milestone. The Undo/Redo buttons are the
+                        // safe path while typing in the inspector.
+                        keyboard::Key::Character(c)
+                            if modifiers.command()
+                                && self.centre_tab == CentreTab::Design
+                                && self.flex_mode == FlexMode::Flex =>
+                        {
+                            let changed = if c.as_str() == "z" && !modifiers.shift() {
+                                self.flex_history.undo(&mut self.flex_schema.root)
+                            } else if c.as_str() == "z" || c.as_str() == "y" {
+                                self.flex_history.redo(&mut self.flex_schema.root)
+                            } else {
+                                false
+                            };
+                            if changed {
+                                self.flex_mark_dirty();
                             }
                         }
                         _ => {}
@@ -1036,11 +1596,13 @@ impl Application for App {
                         let path = project.path.clone();
                         self.show_new_dialog = false;
                         self.np_name.clear();
-                        self.open_project(path);
+                        self.open_project(path)
                     }
-                    Err(e) => self.log(format!("Cannot create project: {e}")),
+                    Err(e) => {
+                        self.log(format!("Cannot create project: {e}"));
+                        Task::none()
+                    }
                 }
-                Task::none()
             }
             Message::OpenFolderDialog => cosmic::task::future(async move {
                 use cosmic::dialog::file_chooser;
@@ -1061,9 +1623,10 @@ impl Application for App {
             }),
             Message::OpenFolderPicked(picked) => {
                 if let Some(path) = picked {
-                    self.open_project(PathBuf::from(path));
+                    self.open_project(PathBuf::from(path))
+                } else {
+                    Task::none()
                 }
-                Task::none()
             }
             Message::OpenFolderFailed(why) => {
                 self.log(format!(
@@ -1078,14 +1641,14 @@ impl Application for App {
             Message::OpenPathSubmit => {
                 let path = PathBuf::from(self.open_path.trim());
                 if path.join("Cargo.toml").exists() {
-                    self.open_project(path);
+                    self.open_project(path)
                 } else {
                     self.log(format!(
                         "{} has no Cargo.toml — not a Rust project.",
                         path.display()
                     ));
+                    Task::none()
                 }
-                Task::none()
             }
             Message::Save => {
                 self.save_form();
@@ -1186,6 +1749,70 @@ impl Application for App {
                         self.form_dirty = true;
                         self.log(format!("Deleted control {id}."));
                     }
+                }
+                Task::none()
+            }
+            Message::FlexModeSelected(mode) => {
+                self.flex_mode = mode;
+                Task::none()
+            }
+            Message::FlexSchemaSelected(choice) => {
+                // Flush any pending edits for the outgoing schema
+                // first, then switch: the history belongs to one
+                // tree, so it resets with the schema.
+                self.flex_flush_codegen();
+                self.flex_history = CommandHistory::new();
+                self.flex_schema_choice = choice;
+                self.flex_schema = match choice {
+                    FlexSchemaChoice::Empty => FormSchema::default_empty(),
+                    FlexSchemaChoice::LoginDemo => login_demo_schema(),
+                };
+                self.flex_selected = Some("root_column".to_string());
+                Task::none()
+            }
+            Message::FlexSelect(id) => {
+                // Double-click detection (Milestone 4, spec section
+                // 8): the spec says timestamp check in state —
+                // there is no iced double-click API to guess at.
+                // Same widget clicked again within 400 ms is a
+                // double-click: inject its event handler and jump
+                // to the code editor. A single click just selects.
+                let now = Instant::now();
+                let double = self.flex_last_click.as_ref().is_some_and(|(t, last_id)| {
+                    *last_id == id && t.elapsed() < Duration::from_millis(400)
+                });
+                self.flex_selected = Some(id.clone());
+                if double {
+                    self.flex_last_click = None;
+                    self.flex_double_click(&id);
+                } else {
+                    self.flex_last_click = Some((now, id));
+                }
+                Task::none()
+            }
+            Message::FlexLabelChanged(v) => {
+                if let Some(id) = self.flex_selected.clone() {
+                    self.flex_edit_property(&id, PropertyValue::Label(v));
+                }
+                Task::none()
+            }
+            Message::FlexPaddingChanged(v) => {
+                if let Ok(padding) = v.trim().parse::<u16>() {
+                    if let Some(id) = self.flex_selected.clone() {
+                        self.flex_edit_property(&id, PropertyValue::Padding(padding));
+                    }
+                }
+                Task::none()
+            }
+            Message::FlexUndo => {
+                if self.flex_history.undo(&mut self.flex_schema.root) {
+                    self.flex_mark_dirty();
+                }
+                Task::none()
+            }
+            Message::FlexRedo => {
+                if self.flex_history.redo(&mut self.flex_schema.root) {
+                    self.flex_mark_dirty();
                 }
                 Task::none()
             }
@@ -1306,7 +1933,52 @@ impl Application for App {
                 Task::none()
             }
             Message::ClearConsole => {
-                self.console.clear();
+                self.console_lines.clear();
+                Task::none()
+            }
+            Message::ConsoleErrorsOnlyToggled(v) => {
+                self.console_errors_only = v;
+                Task::none()
+            }
+            Message::JumpToLocation { file, line, col } => {
+                // Relative locations (rustc prints them relative
+                // to the project root) resolve against the open
+                // project; absolute paths are used as-is.
+                let path = if file.is_absolute() {
+                    file
+                } else {
+                    match &self.project {
+                        Some(p) => p.path.join(&file),
+                        None => file,
+                    }
+                };
+                if !path.exists() {
+                    self.log(format!("Cannot jump: {} does not exist", path.display()));
+                } else {
+                    self.load_code_file(&path);
+                    // load_code_file switches to the Code tab;
+                    // move the cursor onto the location (the
+                    // stored line/col are 1-based, the editor
+                    // cursor is 0-based).
+                    self.editor.move_to(cosmic::widget::text_editor::Cursor {
+                        position: cosmic::widget::text_editor::Position {
+                            line: line.saturating_sub(1),
+                            column: col.saturating_sub(1),
+                        },
+                        selection: None,
+                    });
+                }
+                Task::none()
+            }
+            Message::LspStarted(opened) => {
+                self.lsp_status = LspStatus::Running;
+                self.lsp_opened.extend(opened);
+                self.log("rust-analyzer connected — diagnostics and completions live.");
+                Task::none()
+            }
+            Message::LspFailed(e) => {
+                self.lsp_status = LspStatus::Failed(e.clone());
+                self.log(format!("rust-analyzer failed to start: {e}"));
                 Task::none()
             }
         }
@@ -1441,6 +2113,68 @@ impl Application for App {
 
 impl App {
     fn design_view(&self) -> Element<'_, Message> {
+        // Designer mode toggle: v4 absolute Canvas vs v5 flex
+        // tree preview. The active mode is marked with ✓, the
+        // same pattern as the Toolbox "✓ placing" marker.
+        let mut mode_items: Vec<Element<'_, Message>> = vec![
+            widget::button::standard(if self.flex_mode == FlexMode::Absolute {
+                "Absolute ✓"
+            } else {
+                "Absolute"
+            })
+            .on_press(Message::FlexModeSelected(FlexMode::Absolute))
+            .into(),
+            widget::button::standard(if self.flex_mode == FlexMode::Flex {
+                "Flex ✓"
+            } else {
+                "Flex"
+            })
+            .on_press(Message::FlexModeSelected(FlexMode::Flex))
+            .into(),
+            widget::text(if self.flex_mode == FlexMode::Flex {
+                "Flex preview — real libcosmic widgets from the .form.ron tree schema (v5 M2)"
+            } else {
+                "Absolute canvas — X/Y controls (v4)"
+            })
+            .into(),
+        ];
+        if self.flex_mode == FlexMode::Flex {
+            // Flex undo/redo (Milestone 3): disabled when the
+            // history has nothing to undo/redo, via on_press_maybe
+            // — never a button that looks real but does nothing.
+            mode_items.push(
+                widget::button::standard("Undo")
+                    .on_press_maybe(if self.flex_history.can_undo() {
+                        Some(Message::FlexUndo)
+                    } else {
+                        None
+                    })
+                    .into(),
+            );
+            mode_items.push(
+                widget::button::standard("Redo")
+                    .on_press_maybe(if self.flex_history.can_redo() {
+                        Some(Message::FlexRedo)
+                    } else {
+                        None
+                    })
+                    .into(),
+            );
+        }
+        let mode_row = widget::row(mode_items).spacing(8);
+        if self.flex_mode == FlexMode::Flex {
+            // The Flex canvas is a standalone view in flex.rs
+            // (GIMP-style panel-shell ready): App only passes it
+            // the state it renders.
+            return flex_design_view(
+                mode_row.into(),
+                self.flex_schema_choice,
+                &self.flex_schema,
+                self.flex_selected.as_deref(),
+                &self.flex_text_values,
+                &self.flex_toggle_values,
+            );
+        }
         let canvas: Element<'_, Message> = match &self.form {
             Some(form) => widget::Canvas::new(FormCanvasData {
                 form: form.clone(),
@@ -1452,7 +2186,7 @@ impl App {
             .into(),
             None => widget::text("No form open — open a .form.json from the Project Browser, or create a Graphical project.").into(),
         };
-        let mut items: Vec<Element<'_, Message>> = vec![canvas];
+        let mut items: Vec<Element<'_, Message>> = vec![mode_row.into(), canvas];
         if self.form.is_some() {
             // Buttons on one row, the "Placing …" hint on its own
             // line below: the hint used to sit in the same row and
@@ -1560,6 +2294,21 @@ impl App {
     }
 
     fn right_view(&self) -> Element<'_, Message> {
+        // Flex mode has its own inspector (v5 Milestone 2): the v4
+        // Toolbox arms absolute-canvas placement, which does not
+        // apply to the tree preview, so it is not shown here.
+        // The inspector is a standalone view in flex.rs
+        // (GIMP-style panel-shell ready): App only passes it the
+        // schema + selection and wraps it in the 260px panel.
+        if self.centre_tab == CentreTab::Design && self.flex_mode == FlexMode::Flex {
+            return widget::container(flex_inspector_view(
+                &self.flex_schema,
+                self.flex_selected.as_deref(),
+            ))
+            .width(Length::Fixed(SIDE_RIGHT_WIDTH))
+            .height(Length::Fill)
+            .into();
+        }
         let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading("Toolbox").into()];
         // Toolbox items are real buttons, not bare blue links: the
         // one being placed is marked selected (accent state).
@@ -1710,23 +2459,73 @@ impl App {
             widget::button::text(format!("Breakpoints ({})", self.breakpoints.len()))
                 .on_press(Message::BottomTabSelected(BottomTab::Breakpoints))
                 .into(),
+            widget::button::text(format!("Diagnostics ({})", self.lsp_diagnostics.len()))
+                .on_press(Message::BottomTabSelected(BottomTab::Diagnostics))
+                .into(),
             widget::button::text("Clear console")
                 .on_press(Message::ClearConsole)
                 .into(),
+            // Milestone 4: console filter — show only stderr /
+            // panic rows, hide plain stdout/system chatter.
+            widget::button::text(if self.console_errors_only {
+                "Errors only ✓"
+            } else {
+                "Errors only"
+            })
+            .on_press(Message::ConsoleErrorsOnlyToggled(!self.console_errors_only))
+            .into(),
         ])
         .spacing(8);
         let content: Element<'_, Message> = match self.bottom_tab {
             BottomTab::Console => {
-                let text = if self.console.is_empty() {
-                    "(console output from Build / Run appears here)".to_string()
+                // Milestone 4: structured lines. Rows with a
+                // parsed file:line:col get a jump button that
+                // opens that file at that line in the Code tab.
+                let visible: Vec<&ConsoleLine> = if self.console_errors_only {
+                    self.console_lines
+                        .iter()
+                        .filter(|l| matches!(l.level, LogLevel::Stderr | LogLevel::Panic))
+                        .collect()
                 } else {
-                    self.console.clone()
+                    self.console_lines.iter().collect()
                 };
-                widget::scrollable(widget::text(text).font(cosmic::iced::Font::MONOSPACE))
-                    .id(WidgetId::new(CONSOLE_SCROLL_ID))
-                    .height(Length::Fill)
-                    .width(Length::Fill)
-                    .into()
+                if visible.is_empty() {
+                    widget::text("(console output from Build / Run appears here)").into()
+                } else {
+                    let mut items: Vec<Element<'_, Message>> = Vec::new();
+                    for line in visible {
+                        let row: Element<'_, Message> = match &line.location {
+                            Some((file, l, c)) => {
+                                let (file, l, c) = (file.clone(), *l, *c);
+                                widget::row(vec![
+                                    widget::text(line.text.clone())
+                                        .font(cosmic::iced::Font::MONOSPACE)
+                                        .width(Length::Fill)
+                                        .into(),
+                                    widget::button::text(format!("{}:{}:{}", file.display(), l, c))
+                                        .on_press(Message::JumpToLocation {
+                                            file: file.clone(),
+                                            line: l,
+                                            col: c,
+                                        })
+                                        .into(),
+                                ])
+                                .spacing(8)
+                                .into()
+                            }
+                            None => widget::text(line.text.clone())
+                                .font(cosmic::iced::Font::MONOSPACE)
+                                .width(Length::Fill)
+                                .into(),
+                        };
+                        items.push(row);
+                    }
+                    widget::scrollable(widget::column(items).spacing(2))
+                        .id(WidgetId::new(CONSOLE_SCROLL_ID))
+                        .height(Length::Fill)
+                        .width(Length::Fill)
+                        .into()
+                }
             }
             BottomTab::Tasks => {
                 if self.tasks.is_empty() {
@@ -1779,6 +2578,71 @@ impl App {
                     .width(Length::Fill)
                     .into()
             }
+            BottomTab::Diagnostics => {
+                // Milestone 4: rust-analyzer publishDiagnostics.
+                // Each row jumps to its file:line:col in the
+                // Code tab. When rust-analyzer is not installed
+                // the status line says so instead of showing an
+                // empty list with no explanation.
+                let status = match &self.lsp_status {
+                    LspStatus::NotStarted => {
+                        "rust-analyzer: not started (open a project first)."
+                    }
+                    LspStatus::Starting => "rust-analyzer: starting…",
+                    LspStatus::Running => "rust-analyzer: connected.",
+                    LspStatus::NotFound => {
+                        "rust-analyzer: not found — install it (e.g. `rustup component add rust-analyzer`) for autocomplete and diagnostics."
+                    }
+                    LspStatus::Failed(_) => {
+                        "rust-analyzer: failed to start — see the console."
+                    }
+                };
+                let mut items: Vec<Element<'_, Message>> = vec![widget::text(status).into()];
+                if self.lsp_diagnostics.is_empty() {
+                    if matches!(self.lsp_status, LspStatus::Running) {
+                        items.push(
+                            widget::text("No diagnostics — the open files are clean.").into(),
+                        );
+                    }
+                } else {
+                    for diag in &self.lsp_diagnostics {
+                        let severity = match diag.severity {
+                            1 => "error",
+                            2 => "warning",
+                            3 => "info",
+                            _ => "hint",
+                        };
+                        let (file, line, col) = (diag.file.clone(), diag.line, diag.col);
+                        items.push(
+                            widget::row(vec![
+                                widget::text(format!(
+                                    "{}:{}:{} [{}] {}",
+                                    file.display(),
+                                    line,
+                                    col,
+                                    severity,
+                                    diag.message
+                                ))
+                                .width(Length::Fill)
+                                .into(),
+                                widget::button::text("Open")
+                                    .on_press(Message::JumpToLocation {
+                                        file: file.clone(),
+                                        line,
+                                        col,
+                                    })
+                                    .into(),
+                            ])
+                            .spacing(8)
+                            .into(),
+                        );
+                    }
+                }
+                widget::scrollable(widget::column(items).spacing(4))
+                    .height(Length::Fill)
+                    .width(Length::Fill)
+                    .into()
+            }
         };
         // Bottom panel: a 1/4 share of the main column's height
         // (middle row takes 3/4), never a hard fixed height that
@@ -1801,6 +2665,24 @@ impl App {
 mod tests {
     use super::*;
     use rustide_core::form::ControlKind;
+
+    #[test]
+    fn struct_to_snake_for_flex_file_names() {
+        assert_eq!(struct_to_snake("MainForm"), "main_form");
+        assert_eq!(struct_to_snake("LoginForm"), "login_form");
+        assert_eq!(struct_to_snake("SettingsDialog"), "settings_dialog");
+        assert_eq!(struct_to_snake("A"), "a");
+    }
+
+    #[test]
+    fn pascal_case_for_auto_assigned_event_variants() {
+        assert_eq!(pascal_case("btn_sign_in"), "BtnSignIn");
+        assert_eq!(pascal_case("username_input"), "UsernameInput");
+        assert_eq!(pascal_case("remember-me"), "RememberMe");
+        assert_eq!(pascal_case("btn"), "Btn");
+        assert_eq!(pascal_case(""), "");
+        assert_eq!(pascal_case("_leading"), "Leading");
+    }
 
     #[test]
     fn hex_color_parses_palette() {
