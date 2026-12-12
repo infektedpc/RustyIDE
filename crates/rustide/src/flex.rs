@@ -62,16 +62,6 @@ use rustide_core::ui_schema::{
 
 use crate::app::Message;
 
-/// Which designer the Design tab shows. `Absolute` is the v4
-/// Canvas designer (X/Y controls, drag math Joel confirmed
-/// perfect) and stays the default; `Flex` is the new tree-schema
-/// preview canvas. Switching never touches the other mode's state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FlexMode {
-    Absolute,
-    Flex,
-}
-
 /// Which sample schema the Flex canvas renders (Milestone 2 has no
 /// `.form.ron` loading yet — that comes with the history/scaffold
 /// work in Milestone 3).
@@ -583,13 +573,12 @@ pub fn login_demo_schema() -> FormSchema {
 /// The Flex canvas view, as a standalone free function: it takes
 /// everything it renders as explicit parameters, so the later
 /// panel-shell milestone can host it in its own floating window.
-/// `mode_row` is the Absolute/Flex toggle built by the shell;
-/// the schema picker + preview live here. No drag-and-drop or
-/// toolbox placement — those are later milestones. Undo/redo +
-/// debounced codegen (Milestone 3) are wired by the shell in
-/// `app.rs`, not here.
+/// The schema picker + preview live here; the Absolute/Flex switch
+/// is the designer window's tab row (the shell in `app.rs`), not a
+/// mode row passed in. No drag-and-drop or toolbox placement —
+/// those are later milestones. Undo/redo + debounced codegen
+/// (Milestone 3) are wired by the shell in `app.rs`, not here.
 pub fn flex_design_view<'a>(
-    mode_row: Element<'a, Message>,
     schema_choice: FlexSchemaChoice,
     schema: &'a FormSchema,
     selected_id: Option<&'a str>,
@@ -622,7 +611,6 @@ pub fn flex_design_view<'a>(
     .spacing(8);
     let preview = render_flex_node(&schema.root, selected_id, text_values, toggle_values);
     widget::column(vec![
-        mode_row,
         schema_row.into(),
         widget::container(
             widget::scrollable(preview)

@@ -97,6 +97,34 @@ impl Project {
     }
 }
 
+/// The git branch checked out in `dir`, for the status bar (UI
+/// restyle round). Reads `.git/HEAD` directly — no git binary,
+/// no subprocess. `ref: refs/heads/<branch>` yields the branch
+/// name (slashes kept); a detached HEAD yields its short hash;
+/// no `.git` (or an unreadable HEAD) yields `None`, and the
+/// status bar simply shows no branch.
+pub fn git_branch(dir: &Path) -> Option<String> {
+    let head = fs::read_to_string(dir.join(".git").join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
+        if branch.is_empty() {
+            None
+        } else {
+            Some(branch.to_string())
+        }
+    } else if let Some(rest) = head.strip_prefix("ref: ") {
+        if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }
+    } else if head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(head[..7].to_string())
+    } else {
+        None
+    }
+}
+
 /// Cargo.toml content for a new project.
 pub fn cargo_toml_content(name: &str, kind: ProjectKind) -> String {
     let package_name = crate_name(name);
@@ -294,6 +322,29 @@ mod tests {
         assert!(names.contains(&"main.rs".to_string()));
         assert!(names.contains(&"FMain.form.json".to_string()));
         assert!(names.contains(&"README.md".to_string()));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_branch_reads_head() {
+        let base = temp_dir("branch");
+        let git = base.join(".git");
+        fs::create_dir_all(&git).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/feature/cool-thing\n").unwrap();
+        assert_eq!(git_branch(&base).as_deref(), Some("feature/cool-thing"));
+        fs::write(
+            git.join("HEAD"),
+            "abc1234def567890abcdef1234567890abcdef12\n",
+        )
+        .unwrap();
+        assert_eq!(git_branch(&base).as_deref(), Some("abc1234"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_branch_none_without_git() {
+        let base = temp_dir("nobranch");
+        assert_eq!(git_branch(&base), None);
         let _ = fs::remove_dir_all(&base);
     }
 

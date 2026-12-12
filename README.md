@@ -1,6 +1,6 @@
 # RustyIDE
 
-A Gambas-style **visual Rust IDE**, written in Rust with [libcosmic](https://github.com/pop-os/libcosmic) (Wayland only). v1.
+A Gambas-style **visual Rust IDE**, written in Rust with [libcosmic](https://github.com/pop-os/libcosmic) (Wayland only). v1, two-window layout since 2026-12-10 (Joel's interface mockup, Pluto colours).
 
 Gambas is a visual BASIC IDE: a project browser, a form designer with a
 toolbox and properties panel, a code editor, and a bottom panel with console,
@@ -9,19 +9,21 @@ tasks and breakpoints. RustyIDE copies that shape, adapted to Rust: forms are
 
 ## What Gambas maps to what
 
-| Gambas IDE | RustyIDE v1 |
+| Gambas IDE | RustyIDE |
 |---|---|
-| Menu + toolbar | Header bar: New Project, Open Folder, Save, Build, Run (F5), Stop |
-| Project Browser (Sources/Data tree) | Left panel: real files of the open project (`Cargo.toml`, `src/`, `forms/`, `README.md`) — click a `.rs` file to edit it, a `.form.json` to design it |
-| Form designer + Toolbox | Centre Design tab: dark canvas (`#2E2E2E`), controls drawn as coloured widgets; Toolbox on the right (Button, Label, TextBox, CheckBox, Slider, Panel) — click a toolbox item, then click the canvas to place it; drag a control to move it; Delete key / button removes it |
-| Properties panel (changed = bold) | Right panel: Name, Text, X, Y, W, H, Bg colour, Visible, Enabled — edits apply live; properties that differ from a fresh control's default are shown **bold** |
-| Double-click a control → its event | Double-click a control on the canvas → switches to the Code tab and inserts `fn button1_click()` into `src/main.rs` if missing, cursor on the stub |
-| Code editor + syntax highlighting | Centre Code tab: multiline editor (libcosmic `TextEditor`), line count + cursor line shown, Save writes the file, tasks rescanned on save |
+| Menu + toolbar | Header bar: RustyIDE, New Project, Open Folder, Save, Build, Run (F5, accent), Debug, Package, Stop, Designer — plus file tabs in the header centre (`main.rs`, `app.rs`, …) and `+` for a new file |
+| Project Browser (Sources/Data tree) | Left panel: real files of the open project, grouped by directory (`Cargo.toml`, `src/`, `forms/`) — click a `.rs` file to edit it, a `.form.json` to design it (opens the designer window); Outline below lists the open file's structs/fns — click one to jump the cursor there |
+| Form designer + Toolbox | **Designer window** (its own window, closes without quitting the IDE): form tabs in the title row, Toolbox on the left (Button, Label, TextBox, CheckBox, Slider, Panel), dotted-grid canvas in the centre, Properties on the right; Flex tab shows the v5 tree-schema preview with its own inspector; `+` creates a new form |
+| Properties panel (changed = bold) | Designer window, right panel: Name, Text, X, Y, W, H, Bg colour, Visible, Enabled — edits apply live; properties that differ from a fresh control's default are shown **bold** |
+| Double-click a control → its event | Double-click a control on the canvas → opens the code file and inserts the handler stub if missing, cursor on the stub |
+| Code editor + syntax highlighting | Main window: multiline editor (libcosmic `TextEditor`) with breadcrumbs (`src > main.rs > fn main`), line count + cursor line shown, Save writes the file, tasks rescanned on save; autocomplete panel under the editor (`.` / `::` trigger, Enter/click accepts) |
 | Tasks (TODO/FIXME) | Bottom Tasks tab: TODO / FIXME / NOTE from the open file, with file + line |
-| Console | Bottom Console tab: `cargo check` / `cargo run` output streamed live, monospace |
-| Breakpoints | Bottom Breakpoints tab: list + "Add breakpoint at cursor line" + Remove (stored in `rustide-breakpoints.json` in the project) |
+| Console | Bottom Terminal tab: `cargo check` / `cargo run` output streamed live, monospace |
+| Breakpoints | Bottom Breakpoints tab: list + "Add breakpoint at cursor line" + Remove (stored in `rustide-breakpoints.json` in the project); Debug tab runs the binary under gdb with step/continue/watches |
+| Problems | Bottom Problems tab: rust-analyzer diagnostics, click a row to jump to it; counts also in the status bar |
 | New Project dialog | In-app dialog: Graphical Application / Console Application / Library, name + location; creates a real Cargo project, Graphical ones get a HelloWorld form (FMain + Button "Hello") — as a **modal overlay** (libcosmic `Application::dialog`), never in-flow, so opening it cannot squeeze or overlap the IDE underneath |
 | Run with F5 | Header Run / F5 runs `cargo run` in the project dir on a background thread, streaming stdout/stderr; Stop kills it |
+| Status bar | Branch (from `.git/HEAD`), error/warning counts, rust-analyzer status, Ln/Col, UTF-8, language — dark bar, live bits in Pluto blue `#3E88FF` |
 
 ## Resize fix (2026-12-08, v1.1)
 
@@ -41,6 +43,40 @@ Libcosmic-native only, no new deps, same palette, 8px gaps everywhere:
 - Toolbox items are real standard buttons, not bare blue links; the one being placed says "✓ placing". "Delete selected", "Layout sketch → console" and "Add breakpoint at cursor line" are real buttons too. The code editor has 8px inner padding so text is not jammed against its border.
 - Properties: all inputs are the same (Fill) width; "Form FMain — 1 controls" is now "Form FMain — 1 control".
 - Console stays monospace; bottom tabs and the right panel cannot overlap it at any width (proportion layout above). Every visible control is still wired — see the audit below; the polish adds no decorative controls.
+
+## Two-window layout (2026-12-10, Joel's interface mockup)
+
+Two windows, one project — code in the main window, the designer in its own
+window beside it (libcosmic `multi-window`, same mechanism as
+rv64-emu-gui's display window). Each can be moved, resized, or closed on its
+own; closing the designer never quits the IDE (its window is opened with
+`exit_on_close_request: false`; the main window keeps the default, which
+exits on close). The designer opens at startup next to the code window;
+the Designer button (header, and the icon rail) raises it again if closed.
+
+- Main window: icon rail (Files / Source Control / Design / Run — bundled
+  SVG icons, Pluto's pattern, not system-theme lookups), Explorer tree
+  grouped by directory with the Outline below (the Source Control rail
+  button swaps it for the Git panel), breadcrumbs above the editor, bottom
+  panel Terminal | Tasks | Breakpoints | Problems | Debug, status bar
+  (branch + change count, diagnostics, rust-analyzer, Ln/Col).
+- Designer window: form tabs in the title row (one per opened `.form.json`,
+  Flex tab, `+` for a new form), Toolbox left, dotted-grid canvas centre,
+  Properties right, status bar with control count + sync state.
+- Pluto colours throughout: `#2E2E2E` base, `#FFFFFF`, `#3E88FF` accent,
+  `#A1C0EB` glow trail, `#CF7DFF` highlight. The mockup's orange is blue
+  here; the status bar is dark `#232323` with blue live bits, not a solid
+  blue bar.
+
+Not built (mockup shows them, the IDE does not fake them): File/Edit/View/
+Run/Help dropdown menus (the same actions are header buttons); minimap (the
+pinned text editor exposes no minimap); icon-rail Search / Extensions
+buttons (no search or extensions yet); an Output tab (no separate output channel — Terminal is the
+output); "Spaces: 4" (no indent setting to report). Keyboard shortcuts are
+routed per window: Delete and Ctrl+Z/Y only fire in the designer window
+(the event listener now carries the window id); F5/F10/F11 stay global.
+File tabs keep unsaved text when switching (undo history does not survive a
+switch — `EditorContent` is not cloneable).
 
 ## How to run (Joel's box)
 
@@ -84,18 +120,47 @@ Every visible button is wired — there are no decorative controls:
 - Diagnostics tab (v5 M4): rust-analyzer diagnostics, each with an
   Open button that jumps to the file:line. When rust-analyzer is not
   installed the tab says so and the IDE works without it.
+- Debugger (backlog round 2): Debug in the header builds the project
+  and runs the binary under gdb (`gdb --interpreter=dap`, DAP client
+  in `crates/rustide/src/dap.rs`). Breakpoints set before launch stop
+  execution; the Debug tab shows the call stack and the top frame's
+  locals, with Continue (F5), Step Over (F10), Step Into (F11),
+  Step Out (Shift+F11), Pause, Stop. Needs `gdb` installed
+  (`sudo apt install gdb`); without it the IDE says so and keeps
+  working. No conditional/data breakpoints, no disassembly, no
+  remote debugging.
+- Git panel (backlog round 3): the Source Control rail button swaps the
+  Explorer for branch, commit box, and Staged / Changes / Untracked lists
+  (status letters, rename shown as `new <- old`). `+`/`−` stage and
+  unstage per file, Stage all / Unstage all, clicking a file opens it in
+  the editor (a `.form.json` goes to the designer window). Commit commits
+  what is staged and stages nothing implicitly; nothing staged or an
+  empty message is refused in the panel. Backend shells out to the user's
+  `git` (porcelain v1 `-z` status; core `git.rs`), on a worker thread so
+  typing never waits; not a repo or no `git` installed is said plainly in
+  the panel. No push/pull, no diff view yet.
+- Package builder (backlog round 4): Package in the header runs
+  `cargo build --release` streamed to the Terminal, then assembles a
+  `.deb` on a worker thread — a failed build never packages a stale
+  binary. Name/version/description come from the project's
+  `Cargo.toml` (workspace-inherited values resolved from the parent
+  manifest; a missing description gets a plain generated line and
+  the console says so). The package holds the binary in `usr/bin/`,
+  a `.desktop` file in `usr/share/applications/` (with `Icon=` only
+  when the project really has an icon asset), and lands at
+  `dist/<package>_<version>_<arch>.deb`; the console shows the exact
+  path, size, and the `sudo dpkg -i` line. Built with
+  `dpkg-deb --build --root-owner-group` when installed, else the
+  `.deb` (ar + ustar) is written directly. Maintainer comes from
+  git config, else a clearly editable placeholder. No
+  AppImage/Flatpak/rustpack, no signing, no dependency detection.
 
 ## What is NOT built yet
 
-- **Debugger stepping** — breakpoints are listed and saved only; no
-  step/continue/watches yet (that needs a real debug adapter).
-- **Profiler, package builder, translation, DB manager, icon editor,
-  Git panel, online help** — Gambas has all of these; RustyIDE v1 does not.
-- **Autocomplete engine** — the rust-analyzer LSP client exists (v5 M4:
-  `crates/rustide/src/lsp.rs`, diagnostics live in the Diagnostics tab,
-  `didChange`/`didChangeWatchedFiles` after `.ui.rs` regeneration), but
-  the completion trigger on `.` / `::` is not wired yet, and the code
-  editor has no completion list.
+- **Profiler, translation, DB manager, icon editor,
+  online help** — Gambas has all of these; RustyIDE does not yet.
+  (Autocomplete, debugger stepping, the Git panel and the package
+  builder from this list are built — see the controls audit.)
 - **Layout sketch is a sketch** — `form_to_rust_code` generates commented
   libcosmic widget lines for the form; it is not a complete program and
   the output says so.
@@ -106,7 +171,11 @@ Every visible button is wired — there are no decorative controls:
 scripts/run-gate.sh   # cargo test + clippy + fmt --check
 ```
 
-Gate: `cargo test --workspace` (148 tests: 124 in rustide-core + 24 in rustide),
+Gate: `cargo test --workspace` (207 tests: 148 in rustide-core + 59 in rustide,
+plus 3 ignored live tests — run them explicitly with
+`cargo test -p rustide --bin rustide live_gdb_breakpoint_round_trip -- --ignored`,
+`cargo test -p rustide-core live_git_round_trip -- --ignored`, and
+`cargo test -p rustide-core live_package_round_trip -- --ignored`),
 `cargo clippy --workspace --all-targets`, `cargo fmt --check`,
 `cargo check --workspace`, and a debug build of the `rustide` binary.
 

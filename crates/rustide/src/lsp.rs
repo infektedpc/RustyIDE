@@ -20,11 +20,14 @@
 //! headless (framing round-trips, payload shapes, missing-binary
 //! handling); none of them spawn a real rust-analyzer.
 //!
-//! What is NOT here yet (spec section 8, stretch): triggering
-//! `textDocument/completion` on `.` / `::` keystrokes. The client
-//! can already send arbitrary requests through the outbound
-//! channel, so completion is a later-milestone wiring job, not a
-//! new client.
+//! `textDocument/completion` is wired in too (autocomplete
+//! round): the IDE sends a completion request when the user
+//! types `.` or `::` in the code editor, and the background
+//! reader routes the response (ids from
+//! [`COMPLETION_ID_BASE`]) back as an [`LspEvent::Completion`]
+//! for the completion panel. The trigger / filtering /
+//! insertion helpers live here as pure functions so they are
+//! unit-tested without a live server.
 
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -67,7 +70,68 @@ pub struct LspDiagnostic {
 #[derive(Debug, Clone)]
 pub enum LspEvent {
     Diagnostic(LspDiagnostic),
+    Completion {
+        /// Request id from [`COMPLETION_ID_BASE`] space, so the
+        /// IDE can match the reply to the keystroke that asked
+        /// for it and ignore stale replies.
+        id: u64,
+        items: Vec<CompletionItem>,
+    },
     Exited(Option<i32>),
+}
+
+/// Request ids for `textDocument/completion` start here.
+/// `initialize` uses id 1; completion ids live in their own
+/// range so the background reader can tell a completion
+/// *response* apart from the initialize response and from
+/// server-to-client requests (which carry a `method`).
+pub const COMPLETION_ID_BASE: u64 = 1000;
+
+/// One completion item, resolved to the text to insert.
+/// `insert_text` is chosen at parse time: `textEdit.newText`
+/// first, then `insertText`, then the bare `label`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItem {
+    pub label: String,
+    /// LSP `CompletionItemKind` (1 = Text, 2 = Method, 3 =
+    /// Function, 5 = Field, 6 = Variable, ...). `None` when
+    /// the server omits it.
+    pub kind: Option<u8>,
+    pub detail: Option<String>,
+    pub insert_text: String,
+}
+
+/// Display name for an LSP `CompletionItemKind` number.
+/// Unknown kinds (including 0 / absent) read as "Item".
+pub fn completion_kind_label(kind: u8) -> &'static str {
+    match kind {
+        1 => "Text",
+        2 => "Method",
+        3 => "Function",
+        4 => "Constructor",
+        5 => "Field",
+        6 => "Variable",
+        7 => "Class",
+        8 => "Interface",
+        9 => "Module",
+        10 => "Property",
+        11 => "Unit",
+        12 => "Value",
+        13 => "Enum",
+        14 => "Keyword",
+        15 => "Snippet",
+        16 => "Color",
+        17 => "File",
+        18 => "Reference",
+        19 => "Folder",
+        20 => "Enum Member",
+        21 => "Constant",
+        22 => "Struct",
+        23 => "Event",
+        24 => "Operator",
+        25 => "Type Parameter",
+        _ => "Item",
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -218,9 +282,188 @@ pub fn did_change_watched_files_params(paths: &[PathBuf]) -> Value {
     json!({ "changes": changes })
 }
 
-/// Parse a `textDocument/publishDiagnostics` `params` object into
-/// diagnostics (1-based line/column). Unknown shapes are skipped,
-/// never fatal — a malformed notification must not kill the IDE.
+/// `textDocument/completion` params for one cursor position.
+/// `line` / `character` are 0-based, `character` in UTF-16
+/// code units (see [`byte_col_to_utf16`]). `trigger_character`
+/// is `Some(".")` / `Some("::")` when the request was caused
+/// by typing that character (`triggerKind: 2`), `None` for an
+/// explicitly invoked completion.
+pub fn completion_params(
+    uri: &str,
+    line: usize,
+    character: usize,
+    trigger_character: Option<&str>,
+) -> Value {
+    let context = match trigger_character {
+        Some(t) => json!({ "triggerKind": 2, "triggerCharacter": t }),
+        None => json!({ "triggerKind": 1 }),
+    };
+    json!({
+        "textDocument": { "uri": uri },
+        "position": { "line": line, "character": character },
+        "context": context,
+    })
+}
+
+/// Parse one `CompletionItem` object. Items without a string
+/// `label` are skipped by the caller (they are unusable).
+fn parse_completion_item(item: &Value) -> Option<CompletionItem> {
+    let label = item.get("label")?.as_str()?.to_string();
+    let kind = item.get("kind").and_then(|k| k.as_u64()).map(|k| k as u8);
+    let detail = item
+        .get("detail")
+        .and_then(|d| d.as_str())
+        .map(|d| d.to_string());
+    // Prefer the server's exact replacement text, then its
+    // explicit insert text, then the label itself.
+    let insert_text = item
+        .get("textEdit")
+        .and_then(|t| t.get("newText"))
+        .and_then(|t| t.as_str())
+        .map(|t| t.to_string())
+        .or_else(|| {
+            item.get("insertText")
+                .and_then(|t| t.as_str())
+                .map(|t| t.to_string())
+        })
+        .unwrap_or_else(|| label.clone());
+    Some(CompletionItem {
+        label,
+        kind,
+        detail,
+        insert_text,
+    })
+}
+
+/// Parse a `textDocument/completion` *result* value into items.
+/// Accepts all three shapes a server may send: a bare array
+/// (`CompletionItem[]`), an object (`{ items: [...],
+/// isIncomplete: ... }`), and `null` (no completions). Unknown
+/// shapes yield an empty list, never a panic.
+pub fn parse_completion_result(result: &Value) -> Vec<CompletionItem> {
+    if let Some(items) = result.as_array() {
+        return items.iter().filter_map(parse_completion_item).collect();
+    }
+    if let Some(items) = result.get("items").and_then(|i| i.as_array()) {
+        return items.iter().filter_map(parse_completion_item).collect();
+    }
+    Vec::new()
+}
+
+/// The editor cursor column is a *byte* index into the line
+/// (cosmic-text `Cursor.index`: "first-byte-index of glyph at
+/// cursor"), but LSP positions count UTF-16 code units. Convert
+/// `byte_col` (clamped to a char boundary, and to the line
+/// length) into the UTF-16 count of the line text before it.
+/// Pure ASCII text is unchanged by the conversion.
+pub fn byte_col_to_utf16(line: &str, byte_col: usize) -> usize {
+    let byte_col = byte_col.min(line.len());
+    // Walk whole chars so a mid-char byte offset (which the
+    // editor never produces, but a caller might) still yields
+    // a defined answer instead of a panic.
+    let mut end = byte_col;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].encode_utf16().count()
+}
+
+/// What, if anything, should trigger a completion request for
+/// the text immediately before the cursor? `Some(".")` when
+/// the line ends with `.`, `Some("::")` when it ends with
+/// `::`, `None` otherwise — including a single `:` (the first
+/// colon of a path separator is not a trigger).
+pub fn completion_trigger(line_before_cursor: &str) -> Option<&'static str> {
+    if line_before_cursor.ends_with("::") {
+        Some("::")
+    } else if line_before_cursor.ends_with('.') {
+        Some(".")
+    } else {
+        None
+    }
+}
+
+/// The identifier fragment immediately before the cursor
+/// (`"self.ui.user"` -> `"user"`, `"self.ui."` -> `""`).
+/// Used to delete the typed prefix when accepting an item,
+/// and to filter the list as the user keeps typing.
+pub fn partial_word(line_before_cursor: &str) -> &str {
+    let bytes = line_before_cursor.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 {
+        let c = bytes[start - 1] as char;
+        if c.is_ascii_alphanumeric() || c == '_' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    &line_before_cursor[start..]
+}
+
+/// Client-side filter of a completion list by the partial word
+/// the user has typed (`"us"` keeps `"username"` and `"use"`,
+/// drops `"len"`). Case-sensitive prefix match, in server
+/// order — the server already ranked the items.
+pub fn filter_completions<'a>(
+    items: &'a [CompletionItem],
+    prefix: &str,
+) -> Vec<&'a CompletionItem> {
+    if prefix.is_empty() {
+        return items.iter().collect();
+    }
+    items
+        .iter()
+        .filter(|i| i.label.starts_with(prefix))
+        .collect()
+}
+
+/// What one incoming server message is, classified purely so
+/// the background reader can route it (and so the routing is
+/// unit-testable without a live server).
+#[derive(Debug, Clone)]
+pub enum Incoming {
+    /// `textDocument/publishDiagnostics` notification.
+    Diagnostics(Vec<LspDiagnostic>),
+    /// A response to one of our `textDocument/completion`
+    /// requests (id in [`COMPLETION_ID_BASE`] space).
+    CompletionResponse { id: u64, items: Vec<CompletionItem> },
+    /// A server-to-client request (has `method` + `id`): the
+    /// reader answers it with a null result.
+    ServerRequest { id: Value },
+    /// Anything else (the `initialize` response, a
+    /// notification we do not handle, garbage): ignore.
+    Ignored,
+}
+
+/// Classify one decoded JSON-RPC body from the server.
+pub fn classify_incoming(value: &Value) -> Incoming {
+    let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    if method == "textDocument/publishDiagnostics" {
+        let diags = value
+            .get("params")
+            .map(parse_publish_diagnostics)
+            .unwrap_or_default();
+        return Incoming::Diagnostics(diags);
+    }
+    if !method.is_empty() {
+        if let Some(id) = value.get("id") {
+            return Incoming::ServerRequest { id: id.clone() };
+        }
+        return Incoming::Ignored;
+    }
+    // No method: a response to one of our requests.
+    if let Some(id) = value.get("id").and_then(|i| i.as_u64()) {
+        if id >= COMPLETION_ID_BASE {
+            let items = value
+                .get("result")
+                .map(parse_completion_result)
+                .unwrap_or_default();
+            return Incoming::CompletionResponse { id, items };
+        }
+    }
+    Incoming::Ignored
+}
 pub fn parse_publish_diagnostics(params: &Value) -> Vec<LspDiagnostic> {
     let Some(uri) = params.get("uri").and_then(|u| u.as_str()) else {
         return Vec::new();
@@ -381,11 +624,17 @@ pub async fn start_lsp(
         }
     });
 
-    // Reader: parses frames, turns publishDiagnostics into
-    // events, and answers server-to-client requests we do not
-    // implement with a null result (e.g. `client/registerCapability`
-    // and `window/workDoneProgress/create`) instead of leaving
+    // Reader: parses frames and routes them with
+    // [`classify_incoming`]. Diagnostics become events,
+    // completion responses become events (matched to the
+    // keystroke that asked for them by id), and server-to-
+    // client requests we do not implement are answered with a
+    // null result (e.g. `client/registerCapability` and
+    // `window/workDoneProgress/create`) instead of leaving
     // the server waiting on a reply that never comes.
+    // Responses are never answered — the old code replied
+    // null to every message carrying an `id`, which would
+    // have answered our own completion responses.
     let ev_reader = event_tx.clone();
     let out_for_replies = out_tx.clone();
     tokio::spawn(async move {
@@ -401,25 +650,29 @@ pub async fn start_lsp(
                         let Ok(value) = serde_json::from_str::<Value>(&body) else {
                             continue;
                         };
-                        let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
-                        if method == "textDocument/publishDiagnostics" {
-                            if let Some(params) = value.get("params") {
-                                for diag in parse_publish_diagnostics(params) {
+                        match classify_incoming(&value) {
+                            Incoming::Diagnostics(diags) => {
+                                for diag in diags {
                                     if ev_reader.send(LspEvent::Diagnostic(diag)).is_err() {
                                         return;
                                     }
                                 }
                             }
-                        } else if let Some(id) = value.get("id") {
-                            // A server-to-client request: answer
-                            // with a null result.
-                            let reply = json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": null,
-                            })
-                            .to_string();
-                            let _ = out_for_replies.try_send(reply);
+                            Incoming::CompletionResponse { id, items } => {
+                                if ev_reader.send(LspEvent::Completion { id, items }).is_err() {
+                                    return;
+                                }
+                            }
+                            Incoming::ServerRequest { id } => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": null,
+                                })
+                                .to_string();
+                                let _ = out_for_replies.try_send(reply);
+                            }
+                            Incoming::Ignored => {}
                         }
                     }
                 }
@@ -615,5 +868,168 @@ mod tests {
         assert_eq!(files.len(), 2, "only src/**/*.rs: {files:?}");
         assert!(files.iter().all(|p| p.extension().unwrap() == "rs"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // --- Autocomplete round: completion request/response ---
+
+    #[test]
+    fn completion_params_shape() {
+        let v = completion_params("file:///p/src/main.rs", 4, 9, Some("."));
+        assert_eq!(v["textDocument"]["uri"], "file:///p/src/main.rs");
+        assert_eq!(v["position"]["line"], 4);
+        assert_eq!(v["position"]["character"], 9);
+        assert_eq!(v["context"]["triggerKind"], 2);
+        assert_eq!(v["context"]["triggerCharacter"], ".");
+        // No trigger character: invoked completion, kind 1.
+        let v2 = completion_params("file:///p/src/main.rs", 0, 0, None);
+        assert_eq!(v2["context"]["triggerKind"], 1);
+        assert!(v2["context"].get("triggerCharacter").is_none());
+    }
+
+    #[test]
+    fn parse_completion_result_accepts_all_shapes() {
+        // Bare array.
+        let arr = json!([
+            { "label": "username", "kind": 5, "detail": "String" },
+            { "label": "len", "kind": 2, "insertText": "len()" },
+        ]);
+        let items = parse_completion_result(&arr);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].label, "username");
+        assert_eq!(items[0].kind, Some(5));
+        assert_eq!(items[0].detail.as_deref(), Some("String"));
+        assert_eq!(items[0].insert_text, "username");
+        assert_eq!(items[1].insert_text, "len()");
+        // Object shape with textEdit preferred over insertText.
+        let obj = json!({
+            "isIncomplete": false,
+            "items": [
+                { "label": "foo", "kind": 3,
+                  "textEdit": { "newText": "foo($0)", "range": {} },
+                  "insertText": "foo" },
+                { "detail": "no label at all" },
+            ],
+        });
+        let items = parse_completion_result(&obj);
+        assert_eq!(items.len(), 1, "label-less items are skipped");
+        assert_eq!(items[0].insert_text, "foo($0)");
+        // Null and garbage: empty, never a panic.
+        assert!(parse_completion_result(&Value::Null).is_empty());
+        assert!(parse_completion_result(&json!({"nope": true})).is_empty());
+        assert!(parse_completion_result(&json!("garbage")).is_empty());
+    }
+
+    #[test]
+    fn completion_kind_labels() {
+        assert_eq!(completion_kind_label(2), "Method");
+        assert_eq!(completion_kind_label(3), "Function");
+        assert_eq!(completion_kind_label(5), "Field");
+        assert_eq!(completion_kind_label(6), "Variable");
+        assert_eq!(completion_kind_label(25), "Type Parameter");
+        assert_eq!(completion_kind_label(0), "Item");
+        assert_eq!(completion_kind_label(99), "Item");
+    }
+
+    #[test]
+    fn trigger_detection_fires_only_on_dot_and_double_colon() {
+        assert_eq!(completion_trigger("self.ui."), Some("."));
+        assert_eq!(completion_trigger("foo::"), Some("::"));
+        assert_eq!(completion_trigger("a::b::"), Some("::"));
+        assert_eq!(
+            completion_trigger("foo:"),
+            None,
+            "one colon is not a trigger"
+        );
+        assert_eq!(completion_trigger("self.ui"), None);
+        assert_eq!(completion_trigger(""), None);
+        assert_eq!(completion_trigger("let x = 1.;"), None, "dot must be last");
+    }
+
+    #[test]
+    fn partial_word_and_filtering() {
+        assert_eq!(partial_word("self.ui.user"), "user");
+        assert_eq!(partial_word("self.ui."), "");
+        assert_eq!(partial_word("foo::Bar"), "Bar");
+        assert_eq!(partial_word("x + y"), "y");
+        assert_eq!(partial_word(""), "");
+        let items = vec![
+            CompletionItem {
+                label: "username".into(),
+                kind: Some(5),
+                detail: None,
+                insert_text: "username".into(),
+            },
+            CompletionItem {
+                label: "use".into(),
+                kind: Some(14),
+                detail: None,
+                insert_text: "use".into(),
+            },
+            CompletionItem {
+                label: "len".into(),
+                kind: Some(2),
+                detail: None,
+                insert_text: "len".into(),
+            },
+        ];
+        assert_eq!(filter_completions(&items, "").len(), 3);
+        let kept: Vec<&str> = filter_completions(&items, "us")
+            .iter()
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(kept, vec!["username", "use"]);
+        assert!(filter_completions(&items, "zzz").is_empty());
+    }
+
+    #[test]
+    fn byte_col_to_utf16_counts_code_units_not_bytes() {
+        assert_eq!(byte_col_to_utf16("self.ui.", 8), 8);
+        // 'é' is 2 bytes but 1 UTF-16 unit.
+        let line = "héllo";
+        assert_eq!(byte_col_to_utf16(line, 3), 2, "h + é = 2 units, 3 bytes");
+        assert_eq!(byte_col_to_utf16(line, line.len()), 5);
+        // Emoji is 4 bytes, 2 UTF-16 units (surrogate pair).
+        let emoji = "a\u{1F600}b";
+        assert_eq!(byte_col_to_utf16(emoji, 5), 3, "a + emoji = 3 units");
+        // Clamped past the end, and mid-char offsets do not panic.
+        assert_eq!(byte_col_to_utf16("ab", 99), 2);
+        assert_eq!(
+            byte_col_to_utf16(line, 2),
+            1,
+            "mid-é byte offset rounds down"
+        );
+    }
+
+    #[test]
+    fn classify_incoming_routes_completion_responses() {
+        // A completion response: no method, id in completion range.
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": 1000,
+            "result": [{ "label": "foo", "kind": 3 }],
+        });
+        match classify_incoming(&resp) {
+            Incoming::CompletionResponse { id, items } => {
+                assert_eq!(id, 1000);
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].label, "foo");
+            }
+            other => panic!("expected CompletionResponse, got {other:?}"),
+        }
+        // The initialize response (id 1) is ignored, not answered.
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "result": { "capabilities": {} } });
+        assert!(matches!(classify_incoming(&init), Incoming::Ignored));
+        // A server-to-client request still gets routed for a null reply.
+        let req = json!({ "jsonrpc": "2.0", "id": "abc", "method": "client/registerCapability", "params": {} });
+        assert!(matches!(
+            classify_incoming(&req),
+            Incoming::ServerRequest { .. }
+        ));
+        // A completion response with a null result is an empty list.
+        let null_resp = json!({ "jsonrpc": "2.0", "id": 1001, "result": null });
+        match classify_incoming(&null_resp) {
+            Incoming::CompletionResponse { items, .. } => assert!(items.is_empty()),
+            other => panic!("expected CompletionResponse, got {other:?}"),
+        }
     }
 }

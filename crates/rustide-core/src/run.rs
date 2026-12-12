@@ -35,8 +35,10 @@ pub struct Running {
     /// SIGKILLed the cargo child, which could leave the user's app
     /// window running as an orphan after Stop.
     pid: u32,
-    stdout_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<()>>,
+    /// The waiter thread. It also owns the stdout/stderr pump
+    /// threads: on child exit it joins them (bounded — see
+    /// `spawn_env`) before reporting `Exited`, so the exit line
+    /// is really last and no output line is lost.
     waiter_thread: Option<JoinHandle<()>>,
 }
 
@@ -108,38 +110,54 @@ impl Running {
 
         let shared = Arc::new(Mutex::new(child));
         // Waiter: poll try_wait, then join the pumps (so no line is
-        // lost) and report the exit code last.
+        // lost) and report the exit code last. The pumps own the
+        // channel sends, so the waiter must own the pump threads:
+        // a fixed 50 ms sleep was not enough under load — the
+        // waiter could send `Exited` before a pump thread was
+        // even scheduled, and a reader that stops at `Exited`
+        // then lost the last stdout/stderr lines (flaky
+        // `echo_stdout_is_captured` under a parallel test run).
+        // The join is bounded (500 ms): a grandchild holding a
+        // pipe open must not stall the exit report forever.
         let waiter_child = Arc::clone(&shared);
         let tx_wait = tx.clone();
-        let waiter_thread = thread::spawn(move || loop {
-            let status = {
-                let mut guard = waiter_child.lock().unwrap();
-                guard.try_wait().ok().flatten()
-            };
-            match status {
-                Some(status) => {
-                    // Give the pump threads a moment to flush the
-                    // last lines (the pipes close on exit, so they
-                    // finish fast); then report the exit last.
-                    thread::sleep(Duration::from_millis(50));
-                    let _ = tx_wait.send(OutputLine::Exited(status.code()));
-                    break;
+        let waiter_thread = thread::spawn(move || {
+            let mut stdout_thread = Some(stdout_thread);
+            let mut stderr_thread = Some(stderr_thread);
+            loop {
+                let status = {
+                    let mut guard = waiter_child.lock().unwrap();
+                    guard.try_wait().ok().flatten()
+                };
+                match status {
+                    Some(status) => {
+                        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                        while !stdout_thread.as_ref().is_some_and(|t| t.is_finished())
+                            || !stderr_thread.as_ref().is_some_and(|t| t.is_finished())
+                        {
+                            if std::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        if let Some(t) = stdout_thread.take() {
+                            let _ = t.join();
+                        }
+                        if let Some(t) = stderr_thread.take() {
+                            let _ = t.join();
+                        }
+                        let _ = tx_wait.send(OutputLine::Exited(status.code()));
+                        break;
+                    }
+                    None => thread::sleep(Duration::from_millis(10)),
                 }
-                None => thread::sleep(Duration::from_millis(10)),
             }
         });
-        // The pumps finish when the pipes close (child exit); the
-        // waiter only reports after try_wait succeeds, which happens
-        // after the pipes close, so lines are not cut off in practice.
-        // Join the pumps in the waiter too would deadlock on the
-        // shared child lock, so the GUI joins them in `kill`/drop.
 
         Ok((
             Self {
                 child: shared,
                 pid,
-                stdout_thread: Some(stdout_thread),
-                stderr_thread: Some(stderr_thread),
                 waiter_thread: Some(waiter_thread),
             },
             rx,
@@ -156,9 +174,10 @@ impl Running {
         matches!(self.child.lock().unwrap().try_wait(), Ok(None))
     }
 
-    /// Kill the whole process tree and join the pump/waiter
-    /// threads. On Unix this SIGTERMs the child's process group
-    /// first (`killpg`) — cargo's grandchildren (rustc, the user's
+    /// Kill the whole process tree and join the waiter thread
+    /// (which itself joins the stdout/stderr pumps, bounded).
+    /// On Unix this SIGTERMs the child's process group first
+    /// (`killpg`) — cargo's grandchildren (rustc, the user's
     /// app binary) die with it — then SIGKILLs the child itself
     /// and reaps it, as before. A group that is already gone is
     /// not an error.
@@ -176,12 +195,6 @@ impl Running {
             let mut guard = self.child.lock().unwrap();
             let _ = guard.kill();
             let _ = guard.wait();
-        }
-        if let Some(t) = self.stdout_thread.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.stderr_thread.take() {
-            let _ = t.join();
         }
         if let Some(t) = self.waiter_thread.take() {
             let _ = t.join();
