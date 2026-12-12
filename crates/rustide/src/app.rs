@@ -18,6 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,6 +46,9 @@ use rustide_core::layout::{
 };
 use rustide_core::outline::{fn_at_line, outline_items, OutlineItem};
 use rustide_core::package::{self, PackageOutput};
+use rustide_core::profile::{
+    self, ProfileEvent, ProfileReport, DEFAULT_SAMPLE_INTERVAL, PROFILE_BUILD_ENV,
+};
 use rustide_core::project::{git_branch, scaffold_project, Project, ProjectKind};
 use rustide_core::run::{OutputLine, Running};
 use rustide_core::sync_form_to_disk;
@@ -170,6 +174,9 @@ pub enum BottomTab {
     /// Debugger (backlog round 2): call stack + watches while
     /// paused at a breakpoint, step controls, session status.
     Debug,
+    /// Profiler (backlog round 5): hot spots from sampling the
+    /// running program under gdb, ranked by self time.
+    Profile,
 }
 
 /// Which panel the code window's left column shows. The icon
@@ -243,6 +250,12 @@ pub enum Message {
     /// package assembly on a worker thread. A failed build
     /// never packages a stale binary.
     Package,
+    /// Profile the project (backlog round 5): release build
+    /// with debug info (env override, `Cargo.toml` untouched),
+    /// then run the binary under gdb, sampling every thread's
+    /// stack. Lives in the Profile tab, not the header — the
+    /// header's 9 items already crowd the file tabs.
+    ProfileStart,
     /// Select a call-stack frame (Debug tab): refetch its
     /// scopes and jump the editor to its location.
     DebugFrameSelected(usize),
@@ -297,8 +310,9 @@ pub enum Message {
     CanvasDragEnd,
     CanvasDoubleClick(String),
     DeleteSelected,
-    /// Print the form's libcosmic layout sketch into the console.
-    LayoutSketch,
+    /// Generate a complete libcosmic program from the open form
+    /// into `src/bin/<form>.rs` in the open project.
+    GenerateFormProgram,
     // Properties.
     PropNameChanged(String),
     PropTextChanged(String),
@@ -884,6 +898,27 @@ pub struct App {
     package_build_result: Option<Option<i32>>,
     package_busy: bool,
     package_rx: Option<Receiver<Result<PackageOutput, String>>>,
+    // Profiler (backlog round 5): same build-then-act shape.
+    // `profile_build_pending` marks the release+debug-info
+    // build; on green the Poll tick starts the sampling worker
+    // (`profile_rx` drained on Poll, like git/package).
+    // `profile_stop` is the worker's kill switch — Stop sets
+    // it, the program is killed, and the samples collected so
+    // far still come back as the report. `profile_report` is
+    // the last finished profile, kept visible until the next
+    // one replaces it; `profile_notice` is the plain status /
+    // refusal line shown above it (build failed, gdb missing,
+    // no samples, …) so a stale report is never passed off as
+    // fresh.
+    profile_build_pending: bool,
+    profile_build_result: Option<Option<i32>>,
+    profile_running: bool,
+    profile_rx: Option<Receiver<ProfileEvent>>,
+    profile_stop: Option<Arc<AtomicBool>>,
+    profile_report: Option<ProfileReport>,
+    profile_notice: Option<String>,
+    /// Live sample count while sampling (Progress events).
+    profile_samples_live: usize,
     /// Stop was requested while debugging: `terminate` was sent
     /// to gdb, and the gdb child is killed when this deadline
     /// passes (or as soon as the `terminated`/`exited` event
@@ -1127,6 +1162,125 @@ impl App {
                     }
                 }
                 Err(msg) => self.log(format!("Package failed: {msg}")),
+            }
+        }
+    }
+
+    // --- Profiler (backlog round 5) ---
+
+    /// Start sampling after a green profile build: resolve the
+    /// release binary (first `[[bin]] name`, else package
+    /// name — the package builder's metadata parser) and spawn
+    /// the gdb sampling worker. Events come back on
+    /// `profile_rx`, drained on the Poll tick.
+    fn profile_start_sampling(&mut self) {
+        let Some(project) = self.project.clone() else {
+            self.log("No project open — create or open a project first.");
+            return;
+        };
+        let Some(gdb) = find_gdb() else {
+            // Checked before the build too; this is the belt to
+            // that braces (gdb removed mid-build, …).
+            self.profile_notice = Some(
+                "gdb not found — install it (`sudo apt install gdb` on Debian/Ubuntu) \
+                 for profiling. The IDE works without it."
+                    .to_string(),
+            );
+            self.bottom_tab = BottomTab::Profile;
+            return;
+        };
+        let cargo_toml = project.path.join("Cargo.toml");
+        let bin_name = fs::read_to_string(&cargo_toml)
+            .ok()
+            .and_then(|text| package::parse_cargo_metadata(&text).ok())
+            .map(|meta| meta.binary_name);
+        let Some(bin_name) = bin_name else {
+            self.profile_notice = Some(format!(
+                "Cannot read [package] name from {} — is this a Rust project?",
+                cargo_toml.display()
+            ));
+            self.bottom_tab = BottomTab::Profile;
+            return;
+        };
+        let program = project.path.join("target").join("release").join(&bin_name);
+        if !program.exists() {
+            self.profile_notice = Some(format!(
+                "No binary at {} — the build produced nothing to profile. \
+                 Is this a library crate?",
+                program.display()
+            ));
+            self.bottom_tab = BottomTab::Profile;
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<ProfileEvent>();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.profile_rx = Some(rx);
+        self.profile_stop = Some(stop.clone());
+        self.profile_running = true;
+        self.profile_samples_live = 0;
+        self.profile_notice = None;
+        self.bottom_tab = BottomTab::Profile;
+        self.log(format!(
+            "Profiling {} under gdb — sampling every thread's stack. \
+             Stop ends the program and shows the hot spots so far.",
+            program.display()
+        ));
+        let cwd = project.path.clone();
+        std::thread::spawn(move || {
+            profile::run_profile(&gdb, &program, &cwd, DEFAULT_SAMPLE_INTERVAL, stop, tx);
+        });
+    }
+
+    /// Drain the sampling worker's events on the Poll tick:
+    /// program output to the Terminal, progress to the live
+    /// count, and the finished report to the Profile tab.
+    fn drain_profile(&mut self) {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.profile_rx {
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                ProfileEvent::Output(line) => {
+                    self.console_lines.push(classify_stdout_line(&line));
+                    self.cap_console();
+                }
+                ProfileEvent::Progress { samples } => {
+                    self.profile_samples_live = samples;
+                }
+                ProfileEvent::Finished(result) => {
+                    self.profile_running = false;
+                    self.profile_rx = None;
+                    self.profile_stop = None;
+                    self.bottom_tab = BottomTab::Profile;
+                    match result {
+                        Ok(report) => {
+                            if report.total_samples == 0 {
+                                self.profile_notice = Some(
+                                    "The program exited before any sample could be taken — \
+                                     it ran too briefly to profile. Give it more work, \
+                                     or profile a longer run."
+                                        .to_string(),
+                                );
+                                self.log("Profile: no samples — the program exited too quickly.");
+                            } else if let Some(top) = report.hot_spots.first() {
+                                self.log(format!(
+                                    "Profile: {} samples, top {} at {:.1}% self. \
+                                     See the Profile tab.",
+                                    report.total_samples, top.func, top.self_pct
+                                ));
+                                self.profile_notice = None;
+                            }
+                            self.profile_report = Some(report);
+                        }
+                        Err(msg) => {
+                            self.log(format!("Profile failed: {msg}"));
+                            self.profile_notice = Some(format!("Profile failed: {msg}"));
+                        }
+                    }
+                }
             }
         }
     }
@@ -2415,6 +2569,14 @@ impl App {
     /// `CARGO_TERM_COLOR=never` (Milestone 4, spec section 12).
     /// Returns false when there is nothing to run.
     fn spawn_cargo(&mut self, args: &[&str], label: &str) -> bool {
+        self.spawn_cargo_env(args, label, &[])
+    }
+
+    /// [`Self::spawn_cargo`] with extra environment variables
+    /// (the profiler's release+debug-info profile override,
+    /// backlog round 5 — set via env so the user's
+    /// `Cargo.toml` is never edited).
+    fn spawn_cargo_env(&mut self, args: &[&str], label: &str, extra_env: &[(&str, &str)]) -> bool {
         let Some(project_path) = self.project.as_ref().map(|p| p.path.clone()) else {
             self.log("No project open — create or open a project first.");
             return false;
@@ -2438,7 +2600,11 @@ impl App {
             "cargo",
             args,
             &project_path,
-            &[("RUST_BACKTRACE", "1"), ("CARGO_TERM_COLOR", "never")],
+            &[
+                &[("RUST_BACKTRACE", "1"), ("CARGO_TERM_COLOR", "never")][..],
+                extra_env,
+            ]
+            .concat(),
         ) {
             Ok((running, rx)) => {
                 self.running = Some(running);
@@ -2505,6 +2671,15 @@ impl App {
                     if self.package_build_pending {
                         self.package_build_pending = false;
                         self.package_build_result = Some(code);
+                    }
+                    // Same shape for the profiler's
+                    // release+debug-info build (backlog round
+                    // 5): the Poll tick starts sampling only on
+                    // exit 0, so a failed build never profiles
+                    // a stale binary.
+                    if self.profile_build_pending {
+                        self.profile_build_pending = false;
+                        self.profile_build_result = Some(code);
                     }
                 }
             }
@@ -2573,6 +2748,52 @@ impl App {
                 selection: None,
             });
         }
+    }
+
+    /// Generate a complete libcosmic program from the open form
+    /// into `src/bin/<form>.rs` in the open project (layout-sketch
+    /// backlog round: the old button printed a commented sketch to
+    /// the console; the output is a real, compilable binary now,
+    /// and Cargo picks it up as an extra bin target without
+    /// touching the project's own `src/main.rs`). Refuses to
+    /// overwrite a file that does not carry the generated marker,
+    /// so hand-written code is never clobbered.
+    fn generate_form_program(&mut self) {
+        let Some(form) = &self.form else {
+            self.log("No form open — nothing to generate.");
+            return;
+        };
+        let Some(project) = &self.project else {
+            self.log("No project open — open a project first, the program is written into it.");
+            return;
+        };
+        let file_name = codegen::form_program_file_name(form);
+        let bin_stem = file_name.trim_end_matches(".rs").to_string();
+        let path = project.path.join("src").join("bin").join(&file_name);
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            if !existing.contains(codegen::GENERATED_PROGRAM_MARKER) {
+                self.log(format!(
+                    "{} already exists and was not generated by RustyIDE — not overwriting it.",
+                    path.display()
+                ));
+                self.bottom_tab = BottomTab::Console;
+                return;
+            }
+        }
+        let code = codegen::form_to_rust_code(form);
+        let write = path
+            .parent()
+            .map(std::fs::create_dir_all)
+            .unwrap_or(Ok(()))
+            .and_then(|()| std::fs::write(&path, code));
+        match write {
+            Ok(()) => self.log(format!(
+                "Generated program: {} — run it with `cargo run --bin {bin_stem}`.",
+                path.display()
+            )),
+            Err(e) => self.log(format!("Could not write {}: {e}", path.display())),
+        }
+        self.bottom_tab = BottomTab::Console;
     }
 
     fn selected_control_mut(&mut self) -> Option<&mut Control> {
@@ -2693,6 +2914,14 @@ impl Application for App {
             package_build_result: None,
             package_busy: false,
             package_rx: None,
+            profile_build_pending: false,
+            profile_build_result: None,
+            profile_running: false,
+            profile_rx: None,
+            profile_stop: None,
+            profile_report: None,
+            profile_notice: None,
+            profile_samples_live: 0,
             dap_stop_deadline: None,
             running: None,
             run_rx: None,
@@ -2927,6 +3156,8 @@ impl Application for App {
                 self.drain_git();
                 // Drain the package worker (backlog round 4).
                 self.drain_package();
+                // Drain the profiler worker (backlog round 5).
+                self.drain_profile();
                 let grew = self.drain_run();
                 // A debug build just finished: start gdb when
                 // the build is green, or report the failure.
@@ -2946,6 +3177,30 @@ impl Application for App {
                         self.log(
                             "Release build failed — not packaging a stale binary. \
                              Fix the errors above, then Package again.",
+                        );
+                    }
+                }
+                // A profile build just finished: start sampling
+                // when green; on failure say plainly that no
+                // stale binary was profiled, and mark any older
+                // report as exactly that.
+                if let Some(code) = self.profile_build_result.take() {
+                    if code == Some(0) {
+                        self.profile_start_sampling();
+                    } else {
+                        self.bottom_tab = BottomTab::Profile;
+                        self.profile_notice = Some(if self.profile_report.is_some() {
+                            "Profile build failed — no new profile taken. \
+                             The results below are from the earlier run."
+                                .to_string()
+                        } else {
+                            "Profile build failed — fix the errors in the Terminal, \
+                             then profile again."
+                                .to_string()
+                        });
+                        self.log(
+                            "Profile build failed — not profiling a stale binary. \
+                             Fix the errors above, then profile again.",
                         );
                     }
                 }
@@ -3180,12 +3435,22 @@ impl Application for App {
                 Task::none()
             }
             Message::Stop => {
-                // Stop ends both a plain run and a debug session.
-                // `stop_run` no longer logs "Nothing is running"
-                // itself, so Stop decides what to say.
+                // Stop ends a plain run, a debug session, and a
+                // profile session. `stop_run` no longer logs
+                // "Nothing is running" itself, so Stop decides
+                // what to say.
                 let was_debugging = self.dap_status.is_active();
                 self.dap_stop();
-                if !self.stop_run() && !was_debugging {
+                // Profiling: set the worker's kill switch. The
+                // program is killed and the samples collected so
+                // far still come back as the report — that is
+                // how a long-running app gets profiled.
+                let was_profiling = self.profile_running;
+                if let Some(stop) = &self.profile_stop {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.log("Stopping the profile — the program will be killed and the hot spots so far shown.");
+                }
+                if !self.stop_run() && !was_debugging && !was_profiling {
                     if self.package_busy {
                         // The assembly worker is short and has
                         // no kill switch; say so instead of
@@ -3246,6 +3511,53 @@ impl Application for App {
                     }
                     Task::none()
                 }
+            }
+            Message::ProfileStart => {
+                if self.profile_running || self.profile_build_pending {
+                    self.log("Already profiling — Stop ends it and shows the hot spots so far.");
+                } else if self.dap_status.is_active() {
+                    self.log("Already debugging — Stop ends the session, then profile.");
+                } else if self.project.is_none() {
+                    self.bottom_tab = BottomTab::Profile;
+                    self.profile_notice =
+                        Some("No project open — create or open a project first.".to_string());
+                    self.log("No project open — create or open a project first.");
+                } else if self.running.is_some() {
+                    self.log("A process is already running — Stop it first.");
+                } else if find_gdb().is_none() {
+                    // Fail fast, before the build: no point
+                    // compiling a binary we cannot sample.
+                    self.bottom_tab = BottomTab::Profile;
+                    self.profile_notice = Some(
+                        "gdb not found — install it (`sudo apt install gdb` on \
+                         Debian/Ubuntu) for profiling. The IDE works without it."
+                            .to_string(),
+                    );
+                    self.log(
+                        "gdb not found — install it (`sudo apt install gdb` on Debian/Ubuntu) \
+                         for profiling. The IDE works without it.",
+                    );
+                } else {
+                    // Release build with debug info first,
+                    // streamed to the Terminal like Run; the
+                    // Poll tick starts sampling only when it
+                    // exits green (`profile_build_result`), so a
+                    // failed build never profiles a stale binary.
+                    // The debug-info override rides on cargo env
+                    // vars — Cargo.toml is never edited.
+                    self.bottom_tab = BottomTab::Console;
+                    self.profile_notice = None;
+                    self.profile_build_pending = true;
+                    self.profile_build_result = None;
+                    if !self.spawn_cargo_env(
+                        &["build", "--release"],
+                        "cargo build (release + debug info)",
+                        PROFILE_BUILD_ENV,
+                    ) {
+                        self.profile_build_pending = false;
+                    }
+                }
+                Task::none()
             }
             Message::DebugContinue => {
                 self.dap_continue();
@@ -3499,13 +3811,8 @@ impl Application for App {
                 self.open_event_stub(&id);
                 Task::none()
             }
-            Message::LayoutSketch => {
-                if let Some(form) = &self.form {
-                    self.log(codegen::form_to_rust_code(form));
-                    self.bottom_tab = BottomTab::Console;
-                } else {
-                    self.log("No form open — nothing to sketch.");
-                }
+            Message::GenerateFormProgram => {
+                self.generate_form_program();
                 Task::none()
             }
             Message::DeleteSelected => {
@@ -4333,7 +4640,7 @@ impl App {
     }
 
     /// The v4 absolute canvas, as the designer window shows it
-    /// for a form tab: the Canvas plus its Delete / Layout-sketch
+    /// for a form tab: the Canvas plus its Delete / Generate-program
     /// buttons and the "Placing …" hint. The Absolute/Flex switch
     /// is the designer window's tab row now, not a mode row here
     /// (UI restyle round); the Flex canvas is `flex_design_view`
@@ -4361,8 +4668,8 @@ impl App {
                     widget::button::standard("Delete selected")
                         .on_press(Message::DeleteSelected)
                         .into(),
-                    widget::button::standard("Layout sketch → console")
-                        .on_press(Message::LayoutSketch)
+                    widget::button::standard("Generate program → src/bin")
+                        .on_press(Message::GenerateFormProgram)
                         .into(),
                 ])
                 .spacing(8)
@@ -4919,6 +5226,13 @@ impl App {
             })
             .on_press(Message::BottomTabSelected(BottomTab::Debug))
             .into(),
+            widget::button::text(if self.profile_running {
+                "Profile — sampling…"
+            } else {
+                "Profile"
+            })
+            .on_press(Message::BottomTabSelected(BottomTab::Profile))
+            .into(),
             widget::button::text("Clear terminal")
                 .on_press(Message::ClearConsole)
                 .into(),
@@ -5225,6 +5539,139 @@ impl App {
                     .width(Length::Fill)
                     .into()
             }
+            BottomTab::Profile => {
+                // Backlog round 5: the profiler — build release
+                // with debug info, run under gdb sampling every
+                // thread's stack, rank the hot spots by self
+                // time. The button lives here, not in the
+                // header (9 items already crowd the file tabs).
+                let status = if self.profile_running {
+                    format!(
+                        "Sampling… {} thread-samples so far. Stop ends the program \
+                         and shows the hot spots collected.",
+                        self.profile_samples_live
+                    )
+                } else if self.profile_build_pending {
+                    "Building release with debug info… (output in the Terminal)".to_string()
+                } else if let Some(notice) = &self.profile_notice {
+                    notice.clone()
+                } else if self.profile_report.is_some() {
+                    "Last profile below — percentages are sampling estimates. \
+                     Profile again to replace it."
+                        .to_string()
+                } else {
+                    "Profile builds the project (release + debug info) and runs it \
+                     under gdb, sampling every thread's stack many times a second. \
+                     The program's stdin is not forwarded; Stop ends it and shows \
+                     the hot spots so far."
+                        .to_string()
+                };
+                let can_start = !self.profile_running
+                    && !self.profile_build_pending
+                    && !self.dap_status.is_active()
+                    && self.running.is_none();
+                let mut items: Vec<Element<'_, Message>> = vec![widget::text(status).into()];
+                items.push(
+                    widget::row(vec![
+                        widget::button::suggested("Build & profile")
+                            .on_press_maybe(can_start.then_some(Message::ProfileStart))
+                            .into(),
+                        widget::button::text("Stop & show results")
+                            .on_press_maybe(self.profile_running.then_some(Message::Stop))
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .into(),
+                );
+                if let Some(report) = &self.profile_report {
+                    let ended = if report.stopped_early {
+                        "stopped early (program killed)".to_string()
+                    } else if let Some(signal) = &report.ended_by_signal {
+                        format!("ended by {signal}")
+                    } else if let Some(code) = report.exit_code {
+                        format!("exit {code}")
+                    } else {
+                        "finished".to_string()
+                    };
+                    items.push(
+                        widget::text(format!(
+                            "{} thread-samples in {} rounds over {:.1}s — {}. \
+                             Self = innermost frame, Total = anywhere in the stack. \
+                             Click a row to jump to its source.",
+                            report.total_samples,
+                            report.rounds,
+                            report.duration.as_secs_f64(),
+                            ended
+                        ))
+                        .into(),
+                    );
+                    if let Some(note) = &report.note {
+                        items.push(widget::text(note.clone()).into());
+                    }
+                    if report.hot_spots.is_empty() {
+                        items.push(
+                            widget::text(
+                                "No samples — the program exited before it could be sampled.",
+                            )
+                            .into(),
+                        );
+                    }
+                    const PROFILE_ROWS_SHOWN: usize = 50;
+                    for spot in report.hot_spots.iter().take(PROFILE_ROWS_SHOWN) {
+                        // Pluto-blue self-time bar, scaled to the
+                        // row's percentage (100% = 160px).
+                        let bar_width = (spot.self_pct as f32 * 1.6).clamp(0.0, 160.0);
+                        let loc = match (&spot.file, spot.line) {
+                            (Some(file), Some(line)) => {
+                                format!(" — {}:{}", file.display(), line)
+                            }
+                            (Some(file), None) => format!(" — {}", file.display()),
+                            _ => String::new(),
+                        };
+                        let label = format!(
+                            "{:5.1}% self · {:5.1}% total  {}{}",
+                            spot.self_pct, spot.total_pct, spot.func, loc
+                        );
+                        let row_label: Element<'_, Message> = match (&spot.file, spot.line) {
+                            (Some(file), Some(line)) => widget::button::text(label)
+                                .on_press(Message::JumpToLocation {
+                                    file: file.clone(),
+                                    line: line as usize,
+                                    col: 1,
+                                })
+                                .width(Length::Fill)
+                                .into(),
+                            _ => widget::text(label).width(Length::Fill).into(),
+                        };
+                        items.push(
+                            widget::row(vec![
+                                widget::container(widget::text(""))
+                                    .width(Length::Fixed(bar_width))
+                                    .height(Length::Fixed(10.0))
+                                    .class(cosmic::theme::Container::custom(profile_bar_style))
+                                    .into(),
+                                row_label,
+                            ])
+                            .spacing(8)
+                            .into(),
+                        );
+                    }
+                    if report.hot_spots.len() > PROFILE_ROWS_SHOWN {
+                        items.push(
+                            widget::text(format!(
+                                "…and {} more functions below the top {}.",
+                                report.hot_spots.len() - PROFILE_ROWS_SHOWN,
+                                PROFILE_ROWS_SHOWN
+                            ))
+                            .into(),
+                        );
+                    }
+                }
+                widget::scrollable(widget::column(items).spacing(4))
+                    .height(Length::Fill)
+                    .width(Length::Fill)
+                    .into()
+            }
         };
         // Bottom panel: a 1/4 share of the main column's height
         // (middle row takes 3/4), never a hard fixed height that
@@ -5263,6 +5710,15 @@ fn form_tab_label(path: &std::path::Path) -> String {
 fn status_bar_style(_theme: &cosmic::theme::Theme) -> cosmic::iced::widget::container::Style {
     cosmic::iced::widget::container::Style {
         background: Some(cosmic::iced::Background::Color(hex_color(STATUS_BAR_BG))),
+        ..Default::default()
+    }
+}
+
+/// Profile hot-spot bar: Pluto accent blue (#3E88FF), width
+/// scaled by the row's self-time percentage (backlog round 5).
+fn profile_bar_style(_theme: &cosmic::theme::Theme) -> cosmic::iced::widget::container::Style {
+    cosmic::iced::widget::container::Style {
+        background: Some(cosmic::iced::Background::Color(hex_color(ACCENT_BLUE))),
         ..Default::default()
     }
 }
@@ -5569,6 +6025,14 @@ mod tests {
             package_build_result: None,
             package_busy: false,
             package_rx: None,
+            profile_build_pending: false,
+            profile_build_result: None,
+            profile_running: false,
+            profile_rx: None,
+            profile_stop: None,
+            profile_report: None,
+            profile_notice: None,
+            profile_samples_live: 0,
             dap_stop_deadline: None,
             running: None,
             run_rx: None,
@@ -5886,5 +6350,97 @@ mod tests {
             .any(|l| l.contains("No description in Cargo.toml")));
         assert!(console.iter().any(|l| l.contains("No icon asset found")));
         assert!(console.iter().any(|l| l.contains("git user.name")));
+    }
+    fn sample_report() -> ProfileReport {
+        ProfileReport {
+            hot_spots: vec![rustide_core::profile::HotSpot {
+                func: "demo::hot_loop".to_string(),
+                self_samples: 90,
+                total_samples: 95,
+                self_pct: 90.0,
+                total_pct: 95.0,
+                file: Some(PathBuf::from("/demo/src/main.rs")),
+                line: Some(5),
+            }],
+            total_samples: 100,
+            rounds: 100,
+            duration: Duration::from_secs(2),
+            exit_code: Some(0),
+            ended_by_signal: None,
+            stopped_early: false,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn profile_start_without_project_is_plain_refusal() {
+        let mut app = test_app();
+        let _ = app.update(Message::ProfileStart);
+        assert!(!app.profile_build_pending);
+        assert!(!app.profile_running);
+        assert_eq!(app.bottom_tab, BottomTab::Profile);
+        assert!(app
+            .profile_notice
+            .as_deref()
+            .unwrap()
+            .contains("No project open"));
+    }
+
+    #[test]
+    fn profile_build_failure_never_profiles_stale() {
+        let mut app = test_app();
+        app.profile_report = Some(sample_report());
+        // The profile build exited non-zero: the Poll tick must
+        // not start sampling, and the old report is marked as
+        // the earlier run's, never passed off as fresh.
+        app.profile_build_result = Some(Some(1));
+        let _ = app.update(Message::Poll);
+        assert!(!app.profile_running);
+        assert!(app.profile_rx.is_none());
+        assert_eq!(app.bottom_tab, BottomTab::Profile);
+        assert!(app
+            .profile_notice
+            .as_deref()
+            .unwrap()
+            .contains("earlier run"));
+        // The old report itself is kept visible.
+        assert_eq!(app.profile_report.as_ref().unwrap().total_samples, 100);
+    }
+
+    #[test]
+    fn drain_profile_finished_sets_report_and_streams_output() {
+        let mut app = test_app();
+        let (tx, rx) = std::sync::mpsc::channel::<ProfileEvent>();
+        app.profile_rx = Some(rx);
+        app.profile_running = true;
+        tx.send(ProfileEvent::Output("starting".to_string()))
+            .unwrap();
+        tx.send(ProfileEvent::Progress { samples: 42 }).unwrap();
+        tx.send(ProfileEvent::Finished(Ok(sample_report())))
+            .unwrap();
+        app.drain_profile();
+        assert!(!app.profile_running);
+        assert!(app.profile_rx.is_none());
+        assert_eq!(app.profile_samples_live, 42);
+        assert_eq!(app.bottom_tab, BottomTab::Profile);
+        assert_eq!(
+            app.profile_report.as_ref().unwrap().hot_spots[0].func,
+            "demo::hot_loop"
+        );
+        assert!(app.console_lines.iter().any(|l| l.text == "starting"));
+        assert!(app
+            .console_lines
+            .iter()
+            .any(|l| l.text.contains("top demo::hot_loop at 90.0% self")));
+    }
+
+    #[test]
+    fn stop_sets_profile_kill_switch() {
+        let mut app = test_app();
+        let stop = Arc::new(AtomicBool::new(false));
+        app.profile_running = true;
+        app.profile_stop = Some(stop.clone());
+        let _ = app.update(Message::Stop);
+        assert!(stop.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

@@ -100,9 +100,14 @@ Every visible button is wired — there are no decorative controls:
   process; says so in the console when nothing runs).
 - Project Browser: every file button opens that file; the Open path field
   opens a project folder by path.
-- Design tab: Toolbox buttons arm placement (the armed one says "✓ placing"); Delete selected removes the
-  selected control; "Layout sketch → console" prints a libcosmic layout
-  sketch of the form into the console. Hidden controls (Visible off) do not paint on the canvas.
+- Designer window: Toolbox buttons arm placement (the armed one says "✓ placing"); Delete selected removes the
+  selected control; "Generate program → src/bin" writes a complete,
+  compilable libcosmic program for the form to `src/bin/<form>.rs` in the
+  open project (controls at their designed absolute positions, state,
+  messages and `button1_click`-style handlers wired; run it with
+  `cargo run --bin <form>`). It refuses to overwrite a file RustyIDE did
+  not generate. Hidden controls (Visible off) do not paint on the canvas
+  and are omitted from the generated program.
 - Code tab: "Add breakpoint at cursor line" toggles a breakpoint at the
   cursor; Breakpoints tab Remove buttons remove them.
 - Bottom: Console / Tasks / Breakpoints / Diagnostics tabs switch panels;
@@ -154,16 +159,27 @@ Every visible button is wired — there are no decorative controls:
   `.deb` (ar + ustar) is written directly. Maintainer comes from
   git config, else a clearly editable placeholder. No
   AppImage/Flatpak/rustpack, no signing, no dependency detection.
+- Profiler (backlog round 5): the Profile tab's "Build & profile"
+  builds release with debug info (cargo profile env vars — your
+  `Cargo.toml` is never edited), then runs the binary under gdb,
+  interrupting it many times a second and recording every thread's
+  stack (core `profile.rs`, gdb MI). Hot spots rank by self time
+  with a Pluto-blue bar, self/total percentages, and file:line
+  from the debug info — click a row to jump there. Program output
+  streams to the Terminal; Stop kills the program and shows the
+  samples so far (that is how a long-running app gets profiled).
+  gdb, not `perf`: gdb is already the debugger's dependency, while
+  perf needs its package plus a relaxed `perf_event_paranoid`.
+  Percentages are sampling estimates; the program's stdin is not
+  forwarded. No flamegraph yet.
 
 ## What is NOT built yet
 
-- **Profiler, translation, DB manager, icon editor,
-  online help** — Gambas has all of these; RustyIDE does not yet.
-  (Autocomplete, debugger stepping, the Git panel and the package
-  builder from this list are built — see the controls audit.)
-- **Layout sketch is a sketch** — `form_to_rust_code` generates commented
-  libcosmic widget lines for the form; it is not a complete program and
-  the output says so.
+- **Translation, DB manager, icon editor, online help** —
+  Gambas has all of these; RustyIDE does not yet.
+  (Autocomplete, debugger stepping, the Git panel, the package
+  builder, the profiler and the layout-sketch fix from this list
+  are built — see the controls audit.)
 
 ## Verification
 
@@ -171,11 +187,16 @@ Every visible button is wired — there are no decorative controls:
 scripts/run-gate.sh   # cargo test + clippy + fmt --check
 ```
 
-Gate: `cargo test --workspace` (207 tests: 148 in rustide-core + 59 in rustide,
-plus 3 ignored live tests — run them explicitly with
+Gate: `cargo test --workspace` (224 tests: 161 in rustide-core + 63 in rustide,
+plus 5 ignored live tests — run them explicitly with
 `cargo test -p rustide --bin rustide live_gdb_breakpoint_round_trip -- --ignored`,
-`cargo test -p rustide-core live_git_round_trip -- --ignored`, and
-`cargo test -p rustide-core live_package_round_trip -- --ignored`),
+`cargo test -p rustide-core live_git_round_trip -- --ignored`,
+`cargo test -p rustide-core live_package_round_trip -- --ignored`,
+`cargo test -p rustide-core live_profile_round_trip -- --ignored`, and
+`cargo test -p rustide-core live_generated_program_compiles -- --ignored`
+— the last one `cargo check`s a generated flat-form program and a
+generated v5 `.ui.rs` against the pinned libcosmic in a throwaway
+project under `target/`),
 `cargo clippy --workspace --all-targets`, `cargo fmt --check`,
 `cargo check --workspace`, and a debug build of the `rustide` binary.
 

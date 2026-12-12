@@ -14,6 +14,7 @@ pub mod history;
 pub mod layout;
 pub mod outline;
 pub mod package;
+pub mod profile;
 pub mod project;
 pub mod run;
 pub mod scaffold;

@@ -1,8 +1,11 @@
-//! Code generation: event stubs for controls, and a libcosmic layout
-//! snippet for a form. The snippet is an honest *starting point* —
-//! it is generated as text and is not claimed to compile standalone
-//! (the form model has no widget hierarchy, so the snippet is a
-//! sketch the user finishes in code).
+//! Code generation: event stubs for controls, and a complete
+//! libcosmic program for a flat (`.form.json`) form.
+//! [`form_to_rust_code`] emits a standalone binary — `main`, state,
+//! `Message` enum, `view()` with the controls at their designed
+//! absolute positions, `update()` wired to handler functions — that
+//! compiles against the pinned libcosmic (proven by the ignored
+//! live-compile test in this module). The v5 tree-schema generator
+//! ([`generate_ui_file`]) is further down.
 
 use crate::form::{Control, ControlKind, Form};
 use crate::ui_schema::{ButtonStyle, FormSchema, ParamValue, SizeRule, WidgetKind, WidgetNode};
@@ -46,16 +49,101 @@ fn default_event_label(kind: ControlKind) -> &'static str {
     }
 }
 
-/// `button1_click` for a control named `Button1`.
+/// `button1_click` for a control named `Button1`. The name is
+/// sanitised first, so a control renamed to `Save Button!` or a
+/// Rust keyword still yields a valid function name.
 pub fn stub_fn_name(control: &Control) -> String {
+    format!(
+        "{}_{}",
+        snake_ident(&control.name),
+        default_event(control.kind)
+    )
+}
+
+/// Rust keywords that may not be used as a plain identifier.
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
+    "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+    "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
+    "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "gen",
+];
+
+/// Sanitise an arbitrary control/form name into a valid `snake_case`
+/// Rust identifier: `Button1` -> `button1`, `AcceptTerms` ->
+/// `accept_terms`, `Save Button!` -> `save_button`, `match` ->
+/// `match_`, `2fast` -> `control_2fast`, `!!!` -> `control`.
+pub fn snake_ident(name: &str) -> String {
     let mut out = String::new();
-    for (i, ch) in control.name.chars().enumerate() {
-        if ch.is_ascii_uppercase() && i > 0 {
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('_') {
             out.push('_');
         }
-        out.push(ch.to_ascii_lowercase());
     }
-    format!("{out}_{}", default_event(control.kind))
+    let mut out = out.trim_matches('_').to_string();
+    if out.is_empty() {
+        out = "control".to_string();
+    }
+    if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        out = format!("control_{out}");
+    }
+    if RUST_KEYWORDS.contains(&out.as_str()) {
+        out.push('_');
+    }
+    out
+}
+
+/// Sanitise an arbitrary name into a valid `PascalCase` Rust
+/// identifier: `FMain` -> `FMain`, `save button` -> `SaveButton`,
+/// `2fast` -> `Control2fast`, `!!!` -> `Control`.
+pub fn pascal_ident(name: &str) -> String {
+    let mut out = String::new();
+    let mut word_start = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if word_start {
+                out.extend(ch.to_uppercase());
+                word_start = false;
+            } else {
+                out.push(ch);
+            }
+        } else {
+            word_start = true;
+        }
+    }
+    if out.is_empty() {
+        out = "Control".to_string();
+    }
+    if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        out = format!("Control{out}");
+    }
+    if RUST_KEYWORDS.contains(&out.as_str()) {
+        out.push('_');
+    }
+    out
+}
+
+/// Make `base` unique within `used` by appending `_2`, `_3`, ...
+/// (two controls named `Save Button` and `Save-Button` sanitise to
+/// the same identifier and must not collide in generated code).
+fn unique_ident(base: String, used: &mut HashSet<String>) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    for n in 2.. {
+        let candidate = format!("{base}_{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!()
 }
 
 /// Insert `stub` into `source` if no `fn <name>(` is present.
@@ -76,54 +164,360 @@ pub fn insert_stub_if_missing(source: &str, stub: &str, fn_name: &str) -> (Strin
     (out, true)
 }
 
-/// Generate a libcosmic layout snippet for the form: one `widget::`
-/// call per control, in canvas order. This is a *sketch* — the
-/// generated text names the real widget constructors but wires no
-/// messages, so it will not compile as-is; the header comment says so.
+/// Marker in the header of a generated form program. The IDE
+/// refuses to overwrite a `src/bin/<form>.rs` that does not carry
+/// it, so hand-written code is never clobbered by regeneration.
+pub const GENERATED_PROGRAM_MARKER: &str = "Generated by RustyIDE from form";
+
+/// File name for a form's generated program, e.g. `f_main.rs`.
+/// The IDE writes it under `src/bin/`, so Cargo builds it as an
+/// extra binary (`cargo run --bin f_main`) without touching the
+/// project's own `src/main.rs`.
+pub fn form_program_file_name(form: &Form) -> String {
+    format!("{}.rs", snake_ident(&form.name))
+}
+
+/// One visible control, with the generated identifiers resolved.
+struct GenControl<'a> {
+    control: &'a Control,
+    /// State field name (TextBox / CheckBox / Slider only).
+    field: Option<String>,
+    /// `Message` variant name (interactive kinds only).
+    variant: Option<String>,
+    /// Handler function name, v1 stub style (`button1_click`).
+    handler: String,
+}
+
+/// Generate a complete, compilable libcosmic program for the flat
+/// form: `main`, an `Application` impl whose `view()` stacks the
+/// controls at their designed absolute positions (a `stack` of
+/// padding-offset containers, canvas order = paint order), state
+/// fields for text boxes / check boxes / sliders, a `Message`
+/// variant per interactive control, and a handler function per
+/// control using the v1 stub naming (`button1_click`,
+/// `name_box_change`, ...) that double-click stub insertion also
+/// uses. Hidden controls are omitted; disabled controls are shown
+/// but not wired. Control colours are not carried over — the
+/// generated program uses the COSMIC theme, like the flex codegen.
 pub fn form_to_rust_code(form: &Form) -> String {
+    let mut struct_name = pascal_ident(&form.name);
+    if matches!(
+        struct_name.as_str(),
+        "Message" | "Core" | "Settings" | "Task" | "Element" | "Application"
+    ) {
+        struct_name.push_str("Form");
+    }
+
+    let mut used_fields = HashSet::from(["core".to_string()]);
+    let mut used_variants = HashSet::new();
+    let mut used_handlers = HashSet::from(["main".to_string()]);
+    let mut gen: Vec<GenControl<'_>> = Vec::new();
+    for control in form.controls.iter().filter(|c| c.visible) {
+        let field = match control.kind {
+            ControlKind::TextBox | ControlKind::CheckBox | ControlKind::Slider => {
+                Some(unique_ident(snake_ident(&control.name), &mut used_fields))
+            }
+            _ => None,
+        };
+        let variant = match control.kind {
+            ControlKind::Button
+            | ControlKind::TextBox
+            | ControlKind::CheckBox
+            | ControlKind::Slider => Some(unique_ident(
+                format!(
+                    "{}{}",
+                    pascal_ident(&control.name),
+                    match control.kind {
+                        ControlKind::Button => "Click",
+                        ControlKind::CheckBox => "Toggle",
+                        _ => "Change",
+                    }
+                ),
+                &mut used_variants,
+            )),
+            ControlKind::Label | ControlKind::Panel => None,
+        };
+        let handler = unique_ident(stub_fn_name(control), &mut used_handlers);
+        gen.push(GenControl {
+            control,
+            field,
+            variant,
+            handler,
+        });
+    }
+
     let mut out = String::new();
     out.push_str(&format!(
-        "// Generated by RustyIDE from form `{}` ({}x{}).\n\
-         // SKETCH — not a complete program: wire each widget to your\n\
-         // own Message enum and state. Copy the lines you need.\n\n",
+        "//! {GENERATED_PROGRAM_MARKER} `{}` ({}x{}) — a complete\n\
+         //! program, not a sketch. Regenerating from the designer\n\
+         //! overwrites this file; copy it elsewhere to keep edits.\n\
+         //! Controls sit at their designed absolute positions.\n\n",
         form.name, form.width, form.height
     ));
+    out.push_str(
+        "use cosmic::app::{Core, Settings, Task};\n\
+         use cosmic::iced::{widget::stack, Length, Padding};\n\
+         use cosmic::widget;\n\
+         use cosmic::{executor, Application, Element};\n\n",
+    );
     out.push_str(&format!(
-        "// Form `{}` layout ({} controls):\n",
-        form.name,
-        form.controls.len()
+        "fn main() -> cosmic::iced::Result {{\n    \
+         let settings = Settings::default()\n        \
+         .size(cosmic::iced::Size::new({}.0, {}.0));\n    \
+         cosmic::app::run::<{struct_name}>(settings, ())\n}}\n\n",
+        form.width, form.height
     ));
-    for c in &form.controls {
-        let widget = match c.kind {
-            ControlKind::Button => format!("widget::button::text(\"{}\")", escape(&c.text)),
-            ControlKind::Label => format!("widget::text(\"{}\")", escape(&c.text)),
+
+    // State struct.
+    out.push_str(&format!("struct {struct_name} {{\n    core: Core,\n"));
+    for g in &gen {
+        if let Some(field) = &g.field {
+            let ty = match g.control.kind {
+                ControlKind::TextBox => "String",
+                ControlKind::CheckBox => "bool",
+                _ => "f32",
+            };
+            out.push_str(&format!("    {field}: {ty},\n"));
+        }
+    }
+    out.push_str("}\n\n");
+
+    // Message enum.
+    out.push_str(
+        "#[derive(Debug, Clone)]\n#[allow(dead_code)] // disabled controls\nenum Message {\n",
+    );
+    for g in &gen {
+        if let Some(variant) = &g.variant {
+            let payload = match g.control.kind {
+                ControlKind::TextBox => "(String)",
+                ControlKind::CheckBox => "(bool)",
+                ControlKind::Slider => "(f32)",
+                _ => "",
+            };
+            out.push_str(&format!("    {variant}{payload},\n"));
+        }
+    }
+    out.push_str("}\n\n");
+
+    // Application impl: init / view / update.
+    out.push_str(&format!(
+        "impl Application for {struct_name} {{\n    \
+         type Executor = executor::Default;\n    \
+         type Flags = ();\n    \
+         type Message = Message;\n\n    \
+         const APP_ID: &'static str = \"com.example.{}\";\n\n    \
+         fn core(&self) -> &Core {{\n        &self.core\n    }}\n\n    \
+         fn core_mut(&mut self) -> &mut Core {{\n        &mut self.core\n    }}\n\n",
+        snake_ident(&form.name)
+    ));
+    out.push_str(
+        "    fn init(core: Core, _flags: Self::Flags) -> (Self, Task<Self::Message>) {\n        \
+         let app = Self {\n            core,\n",
+    );
+    for g in &gen {
+        if let Some(field) = &g.field {
+            let init = match g.control.kind {
+                ControlKind::TextBox => format!("{:?}.to_string()", g.control.text),
+                ControlKind::CheckBox => "false".to_string(),
+                _ => "0.0".to_string(),
+            };
+            out.push_str(&format!("            {field}: {init},\n"));
+        }
+    }
+    out.push_str("        };\n        (app, Task::none())\n    }\n\n");
+
+    out.push_str(
+        "    fn view(&self) -> Element<'_, Self::Message> {\n        \
+         let mut layers: Vec<Element<'_, Message>> = Vec::new();\n",
+    );
+    // Form background layer, sized to the designed form.
+    out.push_str(&format!(
+        "        layers.push(\n            \
+         widget::container(widget::text(\"\"))\n                \
+         .width(Length::Fixed({}.0))\n                \
+         .height(Length::Fixed({}.0))\n                \
+         .into(),\n        );\n",
+        form.width, form.height
+    ));
+    for g in &gen {
+        out.push_str(&gen_control_layer(g));
+    }
+    out.push_str(
+        "        stack(layers)\n            \
+         .width(Length::Fill)\n            \
+         .height(Length::Fill)\n            \
+         .into()\n    }\n\n",
+    );
+
+    out.push_str(
+        "    fn update(&mut self, message: Self::Message) -> Task<Self::Message> {\n        \
+         match message {\n",
+    );
+    for g in &gen {
+        let Some(variant) = &g.variant else { continue };
+        let arm = match g.control.kind {
+            ControlKind::Button => format!("{}()", g.handler),
             ControlKind::TextBox => format!(
-                "widget::text_input(\"{}\", /* value */ \"\")",
-                escape(&c.text)
+                "{{ self.{} = value; {}(&self.{}) }}",
+                g.field.as_deref().unwrap_or_default(),
+                g.handler,
+                g.field.as_deref().unwrap_or_default()
             ),
-            ControlKind::CheckBox => format!(
-                "widget::checkbox(\"{}\", /* checked */ false)",
-                escape(&c.text)
+            ControlKind::CheckBox | ControlKind::Slider => {
+                if g.control.enabled {
+                    format!(
+                        "{{ self.{} = value; {}(value) }}",
+                        g.field.as_deref().unwrap_or_default(),
+                        g.handler
+                    )
+                } else {
+                    // Disabled: the widget still reports, the
+                    // state deliberately does not move.
+                    "{}".to_string()
+                }
+            }
+            ControlKind::Label | ControlKind::Panel => unreachable!(),
+        };
+        let pattern = if g.control.kind == ControlKind::Button {
+            format!("Message::{variant}")
+        } else {
+            format!("Message::{variant}(value)")
+        };
+        out.push_str(&format!("            {pattern} => {arm},\n"));
+    }
+    out.push_str("        }\n        Task::none()\n    }\n}\n");
+
+    // Handler functions, v1 stub style.
+    for g in &gen {
+        let (params, body) = match g.control.kind {
+            ControlKind::TextBox => (
+                "value: &str",
+                format!(
+                    "println!({:?}, value);",
+                    format!("{} changed: {{}}", g.control.name)
+                ),
             ),
-            ControlKind::Slider => "widget::slider(0.0..=100.0, /* value */ 0.0)".to_string(),
-            ControlKind::Panel => "widget::container(widget::text(\"\"))".to_string(),
+            ControlKind::CheckBox => (
+                "checked: bool",
+                format!(
+                    "println!({:?}, checked);",
+                    format!("{} toggled: {{}}", g.control.name)
+                ),
+            ),
+            ControlKind::Slider => (
+                "value: f32",
+                format!(
+                    "println!({:?}, value);",
+                    format!("{} changed: {{}}", g.control.name)
+                ),
+            ),
+            _ => (
+                "",
+                format!("println!({:?});", format!("{} clicked", g.control.name)),
+            ),
         };
         out.push_str(&format!(
-            "// {} `{}` at ({}, {}) size {}x{} — {}\n",
-            c.kind.label(),
-            c.name,
-            c.x,
-            c.y,
-            c.w,
-            c.h,
-            widget
+            "\n/// {} {} — generated by RustyIDE.\n#[allow(dead_code)]\nfn {}({params}) {{\n    // TODO: handle {} {}\n    {body}\n}}\n",
+            g.control.name,
+            default_event_label(g.control.kind),
+            g.handler,
+            g.control.name,
+            default_event_label(g.control.kind),
         ));
     }
     out
 }
 
-fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+/// One absolutely-positioned layer for `view()`: the widget sized
+/// to the control's designed w/h, inside a container padded by
+/// its designed x/y, so the stack paints it where the designer
+/// put it.
+fn gen_control_layer(g: &GenControl<'_>) -> String {
+    let c = g.control;
+    let text = format!("{:?}", c.text);
+    let widget = match c.kind {
+        ControlKind::Button => {
+            let press = if c.enabled {
+                format!(
+                    "\n                    .on_press(Message::{})",
+                    g.variant.as_deref().unwrap_or_default()
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "widget::button::standard({text}){press}\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)"
+            )
+        }
+        ControlKind::Label => format!("widget::text({text}).width(Length::Fill)"),
+        ControlKind::TextBox => {
+            let input = if c.enabled {
+                format!(
+                    "\n                    .on_input(Message::{})",
+                    g.variant.as_deref().unwrap_or_default()
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "widget::text_input(\"\", &self.{}){input}\n                    \
+                 .width(Length::Fill)",
+                g.field.as_deref().unwrap_or_default()
+            )
+        }
+        ControlKind::CheckBox => {
+            let toggle = if c.enabled {
+                format!(
+                    "\n                    .on_toggle(Message::{})",
+                    g.variant.as_deref().unwrap_or_default()
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "widget::checkbox(self.{})\n                    \
+                 .label({text}){toggle}\n                    \
+                 .width(Length::Fill)",
+                g.field.as_deref().unwrap_or_default()
+            )
+        }
+        ControlKind::Slider => format!(
+            "widget::slider(0.0..=100.0, self.{}, Message::{})\n                    \
+             .width(Length::Fill)",
+            g.field.as_deref().unwrap_or_default(),
+            g.variant.as_deref().unwrap_or_default()
+        ),
+        ControlKind::Panel => format!(
+            "widget::container(widget::text({text}))\n                    \
+             .width(Length::Fill)\n                    \
+             .height(Length::Fill)"
+        ),
+    };
+    format!(
+        "        // {} `{}` at ({}, {}) size {}x{}\n        \
+         layers.push(\n            \
+         widget::container(\n                \
+         widget::container({widget})\n                    \
+         .width(Length::Fixed({}.0))\n                    \
+         .height(Length::Fixed({}.0)),\n            )\n            \
+         .padding(Padding {{\n                \
+         top: {}.0,\n                \
+         left: {}.0,\n                \
+         ..Padding::default()\n            }})\n            \
+         .into(),\n        );\n",
+        c.kind.label(),
+        c.name,
+        c.x.max(0),
+        c.y.max(0),
+        c.w,
+        c.h,
+        c.w,
+        c.h,
+        c.y.max(0),
+        c.x.max(0),
+    )
 }
 
 #[cfg(test)]
@@ -178,31 +572,290 @@ mod tests {
         assert!(out.contains("fn button1_click()"));
     }
 
-    #[test]
-    fn form_code_lists_controls() {
+    /// A form with the full v1 control set, as the live-compile
+    /// test and the parse tests use it.
+    fn full_form() -> Form {
         let mut form = Form::new("FMain", 640, 480);
         form.add_control(ControlKind::Button, 10, 10);
         form.add_control(ControlKind::Label, 10, 60);
-        let code = form_to_rust_code(&form);
-        assert!(code.contains("Button1"));
-        assert!(code.contains("Label1"));
-        assert!(code.contains("SKETCH"));
-        assert!(code.contains("widget::button::text"));
+        form.add_control(ControlKind::TextBox, 10, 100);
+        form.add_control(ControlKind::CheckBox, 10, 150);
+        form.add_control(ControlKind::Slider, 10, 200);
+        form.add_control(ControlKind::Panel, 300, 10);
+        form
     }
 
     #[test]
-    fn form_code_empty_form() {
+    fn form_code_is_a_complete_program_not_a_sketch() {
+        // Replaces the old sketch tests: the output is a standalone
+        // binary now — main, Application impl, wired messages and
+        // handlers, no commented-out widget lines.
+        let code = form_to_rust_code(&full_form());
+        syn::parse_str::<syn::File>(&code).expect("generated program must parse");
+        assert!(!code.contains("SKETCH"), "still a sketch:\n{code}");
+        assert!(code.contains("fn main()"), "no main:\n{code}");
+        assert!(
+            code.contains("impl Application for FMain"),
+            "no Application impl:\n{code}"
+        );
+        assert!(code.contains("stack(layers)"), "no absolute stack:\n{code}");
+        // Every control is present, at its designed position.
+        for name in [
+            "Button1",
+            "Label1",
+            "TextBox1",
+            "CheckBox1",
+            "Slider1",
+            "Panel1",
+        ] {
+            assert!(code.contains(name), "{name} missing:\n{code}");
+        }
+        assert!(code.contains("top: 200.0"), "slider y missing:\n{code}");
+        assert!(code.contains("left: 300.0"), "panel x missing:\n{code}");
+        // Wiring: variants, state fields, v1 handler names.
+        assert!(code.contains("Button1Click"), "variant missing:\n{code}");
+        assert!(
+            code.contains("fn button1_click()"),
+            "handler missing:\n{code}"
+        );
+        assert!(
+            code.contains(".on_press(Message::Button1Click)"),
+            "button not wired:\n{code}"
+        );
+        assert!(
+            code.contains("text_box1: String"),
+            "textbox state missing:\n{code}"
+        );
+        assert!(
+            code.contains("fn text_box1_change(value: &str)"),
+            "textbox handler missing:\n{code}"
+        );
+        assert!(code.contains("check_box1: bool"), "checkbox state:\n{code}");
+        assert!(code.contains("slider1: f32"), "slider state:\n{code}");
+        assert!(
+            code.contains(GENERATED_PROGRAM_MARKER),
+            "marker missing:\n{code}"
+        );
+    }
+
+    #[test]
+    fn form_code_empty_form_is_still_a_program() {
         let form = Form::new("Empty", 100, 100);
         let code = form_to_rust_code(&form);
-        assert!(code.contains("0 controls"));
+        syn::parse_str::<syn::File>(&code).expect("empty form program must parse");
+        assert!(code.contains("fn main()"));
+        assert!(code.contains("impl Application for Empty"));
+        assert!(code.contains("stack(layers)"));
+    }
+
+    #[test]
+    fn form_code_sanitises_names_that_need_it() {
+        let mut form = Form::new("my form!", 400, 300);
+        let a = form.add_control(ControlKind::Button, 10, 10).id.clone();
+        form.rename_control(&a, "Save Button!").unwrap();
+        let b = form.add_control(ControlKind::Button, 10, 60).id.clone();
+        // Sanitises to the same identifier as "Save Button!" —
+        // generated names must be deduped, not collide.
+        form.rename_control(&b, "Save-Button").unwrap();
+        let c = form.add_control(ControlKind::TextBox, 10, 110).id.clone();
+        form.rename_control(&c, "match").unwrap();
+        let code = form_to_rust_code(&form);
+        syn::parse_str::<syn::File>(&code).expect("sanitised program must parse");
+        assert!(code.contains("fn save_button_click()"), "{code}");
+        assert!(code.contains("fn save_button_click_2()"), "{code}");
+        assert!(code.contains("match_: String"), "{code}");
+        assert_eq!(form_program_file_name(&form), "my_form.rs");
+    }
+
+    #[test]
+    fn form_code_hidden_omitted_disabled_unwired() {
+        let mut form = full_form();
+        form.controls[0].enabled = false; // Button1
+        form.controls[1].visible = false; // Label1
+        let code = form_to_rust_code(&form);
+        syn::parse_str::<syn::File>(&code).expect("program must parse");
+        assert!(!code.contains("Label1"), "hidden label leaked:\n{code}");
+        assert!(
+            !code.contains(".on_press(Message::Button1Click)"),
+            "disabled button wired:\n{code}"
+        );
+    }
+
+    #[test]
+    fn ident_sanitising_cases() {
+        assert_eq!(snake_ident("Button1"), "button1");
+        assert_eq!(snake_ident("AcceptTerms"), "accept_terms");
+        assert_eq!(snake_ident("Save Button!"), "save_button");
+        assert_eq!(snake_ident("match"), "match_");
+        assert_eq!(snake_ident("2fast"), "control_2fast");
+        assert_eq!(snake_ident("!!!"), "control");
+        assert_eq!(pascal_ident("FMain"), "FMain");
+        assert_eq!(pascal_ident("save button"), "SaveButton");
+        assert_eq!(pascal_ident("2fast"), "Control2fast");
+        assert_eq!(pascal_ident(""), "Control");
+        assert_eq!(
+            form_program_file_name(&Form::new("FMain", 1, 1)),
+            "f_main.rs"
+        );
+    }
+
+    /// Live compile proof (ignored; run explicitly): generate a
+    /// program for the full v1 control set — including a control
+    /// name that needs sanitising and text with quotes — plus a
+    /// v5 `generate_ui_file` module exercising every tree widget
+    /// kind, write both into a throwaway cargo project pinned to
+    /// the same libcosmic rev as the IDE, and `cargo check` it.
+    /// This closes the long-standing "generated code only proven
+    /// syntactically valid" gap for both generators.
+    #[test]
+    #[ignore = "live compile against pinned libcosmic; run explicitly"]
+    fn live_generated_program_compiles() {
+        use crate::ui_schema::{
+            ButtonStyle, FormKind, LayoutProps, SizeRule, WidgetKind, WidgetNode,
+        };
+        use std::process::Command;
+
+        let mut form = full_form();
+        let save = form.add_control(ControlKind::Button, 10, 260).id.clone();
+        form.rename_control(&save, "Save Button!").unwrap();
+        form.controls[0].text = "Say \"hi\" \\o/".to_string();
+        form.controls[2].text = "typed text".to_string();
+        let program = form_to_rust_code(&form);
+
+        let leaf = |id: &str, kind: WidgetKind| WidgetNode {
+            id: id.to_string(),
+            kind,
+            layout: LayoutProps {
+                width: SizeRule::Fill,
+                height: SizeRule::Shrink,
+                padding: 0,
+            },
+        };
+        let schema = FormSchema {
+            struct_name: "ProbeForm".to_string(),
+            message_enum_name: "ProbeFormMessage".to_string(),
+            kind: FormKind::MainWindow,
+            title: "Probe".to_string(),
+            root: WidgetNode {
+                id: "root_column".to_string(),
+                kind: WidgetKind::Column {
+                    spacing: 12,
+                    children: vec![
+                        leaf(
+                            "title",
+                            WidgetKind::Text {
+                                content: "Probe".to_string(),
+                                size: Some(20),
+                            },
+                        ),
+                        WidgetNode {
+                            id: "row1".to_string(),
+                            kind: WidgetKind::Row {
+                                spacing: 8,
+                                children: vec![
+                                    leaf(
+                                        "name_input",
+                                        WidgetKind::TextInput {
+                                            placeholder: "Name".to_string(),
+                                            state_field: "name".to_string(),
+                                            on_input: Some("NameChanged".to_string()),
+                                        },
+                                    ),
+                                    leaf(
+                                        "enabled_toggle",
+                                        WidgetKind::Toggler {
+                                            label: "Enabled".to_string(),
+                                            state_field: "enabled".to_string(),
+                                            on_toggle: Some("EnabledToggled".to_string()),
+                                        },
+                                    ),
+                                ],
+                            },
+                            layout: LayoutProps {
+                                width: SizeRule::Fill,
+                                height: SizeRule::Shrink,
+                                padding: 0,
+                            },
+                        },
+                        leaf(
+                            "go_button",
+                            WidgetKind::Button {
+                                label: "Go".to_string(),
+                                style: ButtonStyle::Suggested,
+                                on_press: Some("GoPressed".to_string()),
+                            },
+                        ),
+                    ],
+                },
+                layout: LayoutProps {
+                    width: SizeRule::Fill,
+                    height: SizeRule::Fill,
+                    padding: 16,
+                },
+            },
+        };
+        let ui_rs = generate_ui_file(&schema);
+
+        // Under the workspace target dir, not std::env::temp_dir():
+        // checking libcosmic needs gigabytes, and /tmp is a small
+        // tmpfs in the sandbox (512 MB — the first run of this
+        // test died with ENOSPC there). Sharing the workspace
+        // target dir also reuses the IDE's own libcosmic build.
+        let workspace_target =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let dir = workspace_target.join(format!("live-codegen-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/bin")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"live-codegen-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n\
+             [dependencies]\n\
+             libcosmic = { git = \"https://github.com/pop-os/libcosmic\", \
+             rev = \"ecc5fe4164e1c9024b932382d24ea41f24147e75\", default-features = false, \
+             features = [\"wgpu\", \"tokio\", \"wayland\", \"xdg-portal\", \"multi-window\"] }\n",
+        )
+        .unwrap();
+        // Reuse the workspace lockfile so --offline resolves to
+        // exactly the versions already in the cargo cache.
+        let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        if lock.exists() {
+            let _ = std::fs::copy(&lock, dir.join("Cargo.lock"));
+        }
+        std::fs::write(dir.join("src/main.rs"), &program).unwrap();
+        std::fs::write(dir.join("src/probe_form.ui.rs"), &ui_rs).unwrap();
+        std::fs::write(
+            dir.join("src/bin/ui_probe.rs"),
+            "#[path = \"../probe_form.ui.rs\"]\nmod probe_form_ui;\n\
+             fn main() {\n    \
+             let form = probe_form_ui::ProbeForm::default();\n    \
+             let _element = form.view();\n}\n",
+        )
+        .unwrap();
+
+        let output = Command::new(env!("CARGO"))
+            .args(["check", "--offline", "--all-targets"])
+            .current_dir(&dir)
+            .env("CARGO_TERM_COLOR", "never")
+            .env("CARGO_TARGET_DIR", &workspace_target)
+            .output()
+            .expect("run cargo check on generated code");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if output.status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(
+            output.status.success(),
+            "generated code failed cargo check:\n{stderr}\n--- program ---\n{program}\n--- ui.rs ---\n{ui_rs}"
+        );
     }
 }
 
 // =====================================================================
 // v5 tree-schema code generation (Milestone 1, spec sections 5 and 14).
 //
-// Unlike `form_to_rust_code` above (a text sketch for the flat v1-v4
-// form model), this builds a real `proc_macro2::TokenStream` with
+// Unlike `form_to_rust_code` above (a complete standalone program
+// for the flat v1-v4 form model), this builds a real
+// `proc_macro2::TokenStream` with
 // `quote`, parses it into a `syn::File`, and formats it with
 // `prettyplease` — so the output is guaranteed syntactically valid,
 // rustfmt-clean Rust. No string concatenation anywhere in this section.
@@ -221,10 +874,13 @@ mod tests {
 //     sharing a `state_field`) are emitted once, first wins, so the
 //     generated file still parses. Schema ids must be valid Rust
 //     identifiers; validating them is a later milestone's job.
-//   - The generated file is only proven *syntactically* valid here
-//     (`syn::parse_str` in tests). It is NOT compiled against the
-//     real libcosmic API in this crate (rustide-core has no GUI
-//     deps, so it cannot). What M3 did upgrade: the emitted builder
+//   - The generated file is proven *syntactically* valid here
+//     (`syn::parse_str` in tests), and — since the layout-sketch
+//     backlog round — compiled against the real pinned libcosmic
+//     by the ignored live-compile test in this module, which
+//     checks a generated `.ui.rs` alongside a generated flat-form
+//     program in a throwaway cargo project. What M3 did upgrade:
+//     the emitted builder
 //     calls are now the exact paths the app crate itself calls in
 //     `flex.rs` — `widget::column(vec![...])` / `widget::row(...)`,
 //     `widget::toggler(bool).label(...)` — after M2 found the M1
@@ -232,8 +888,8 @@ mod tests {
 //     `toggler(label, bool)`, neither of which exists in pinned
 //     libcosmic rev ecc5fe4. Remaining unverified surface: the
 //     exact `text_input` / `button` / `toggler` method chains and
-//     the `.into()` conversions in `view()` — compiling a generated
-//     file is a later milestone's verification, not M3's.
+//     the `.into()` conversions in `view()` — now covered by that
+//     live-compile test for the widget kinds it exercises.
 // =====================================================================
 
 /// Generate the `*.ui.rs` module for a form schema: the state struct,
@@ -475,7 +1131,7 @@ fn emit_widget_tokens(node: &WidgetNode, msg_ident: &syn::Ident) -> TokenStream 
             };
             quote! {
                 widget::toggler(self.#field_ident)
-                    .label(#label)
+                    .label(#label.to_string())
                     #toggle_chain
                     .width(#width)
             }
@@ -491,7 +1147,7 @@ fn emit_widget_tokens(node: &WidgetNode, msg_ident: &syn::Ident) -> TokenStream 
             // panicking the IDE.
             let path_str = format!("{module_path}::{constructor_fn}");
             let Ok(path) = path_str.parse::<TokenStream>() else {
-                return quote! { widget::Space::new(0, 0) };
+                return quote! { widget::Space::new() };
             };
             let arg_tokens = args.values().map(|val| match val {
                 ParamValue::String(s) => quote! { #s.into() },
@@ -611,7 +1267,7 @@ mod ui_codegen_tests {
             "toggler takes the bool state only:\n{mixed}"
         );
         assert!(
-            mixed_compact.contains(".label(\"Enabled\")"),
+            mixed_compact.contains(".label(\"Enabled\".to_string())"),
             "toggler label must be a .label() call:\n{mixed}"
         );
         assert!(
