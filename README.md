@@ -12,7 +12,7 @@ project — with a form open, its window (see the Run rule below).
 
 | Gambas IDE | RustyIDE |
 |---|---|
-| Menu + toolbar | Header bar (interface mockup): RustyIDE, New, Open, Save left; file tabs centre (`rs main.rs` chip, dirty dot, max four + `+N ›` overflow, `+` new file); Build, Debug, Package, Stop, Designer, ▶ Run (accent) right |
+| Menu + toolbar | Header bar (interface mockup): RustyIDE + File/Edit/View dropdown menus left (native libcosmic menu widget, shortcut labels shown); file tabs centre (`rs main.rs` chip, dirty dot, max four + `+N ›` overflow, `+` new file); Build, Debug, Package, Designer, and one Run/Stop toggle right (▶ Run accent, green on hover; while anything runs it reads ■ Stop in red — click or F5 stops it; no separate Stop button anywhere) |
 | Project Browser (Sources/Data tree) | Left panel: real files of the open project, grouped by directory (`Cargo.toml`, `src/`, `forms/`) — click a `.rs` file to edit it, a `.form.json` to design it (opens the designer window); Outline below lists the open file's structs/fns — click one to jump the cursor there |
 | Form designer + Toolbox | **Designer window** (its own window, closes without quitting the IDE): form tabs in the title row, Toolbox on the left (19 controls, grouped: Basic / Input / Choice / Numeric / Status / Display / Containers — Button, Label, TextBox, SearchBox, CheckBox, Toggler, RadioGroup, Dropdown, ListBox, Slider, SpinBox, ProgressBar, Spinner, Image, Divider, Panel, Frame, ScrollArea, Tabs), dotted-grid canvas in the centre, Properties on the right; Flex tab shows the v5 tree-schema preview with its own inspector; `+` creates a new form |
 | Properties panel (changed = bold) | Designer window, right panel: Name, Text/Label/Placeholder/Title/Content, Items / page titles + page texts (`|` separated), Value/Min/Max/Step, Selected index, Checked, Image path, X, Y, W, H, Bg colour, Visible, Enabled — only the fields the selected control actually has — edits apply live; properties that differ from a fresh control's default are shown **bold** |
@@ -72,8 +72,9 @@ the Designer button (header, and the icon rail) raises it again if closed.
   (dark text on light, Pluto-blue accent), Pluto Purple and High
   Contrast Dark; themes apply live across both windows and persist.
 
-Not built (mockup shows them, the IDE does not fake them): File/Edit/View/
-Run/Help dropdown menus (the same actions are header buttons); minimap (the
+Not built (mockup shows them, the IDE does not fake them): Run/Help
+dropdown menus (Build/Debug/Package/Designer/Run are header buttons;
+File/Edit/View menus are real); minimap (the
 pinned text editor exposes no minimap); icon-rail Search / Extensions
 buttons (no search or extensions yet); an Output tab (no separate output
 channel — Terminal is the output). Keyboard shortcuts are
@@ -81,6 +82,42 @@ routed per window: Delete and Ctrl+Z/Y only fire in the designer window
 (the event listener now carries the window id); F5/F10/F11 stay global.
 File tabs keep unsaved text when switching (undo history does not survive a
 switch — `EditorContent` is not cloneable).
+
+## Menus, wizard, Find, Run/Stop (2026-12-13, menu round)
+
+- **File**: New Project… (wizard), Import Project…, Open Folder…,
+  Save, Save As…, Quit RustyIDE. **Edit**: Undo, Redo, Cut, Copy,
+  Paste, Select All, Find… — all with working shortcuts (Ctrl+N/O/S/
+  Shift+S/Q, Ctrl+Z/Shift+Z, Ctrl+X/C/V/A/F). **View**: Explorer /
+  Source Control / Database / Icon Editor / AI Assistant panels,
+  Designer Window, Designer Toolbox, Designer Properties, Grid Snap,
+  Designer at Startup, Terminal (bottom panel), Status Bar, Outline,
+  Breadcrumbs, Theme submenu, Zoom In/Out/Reset, Toggle Maximize.
+  View toggles write the same Settings fields the Settings dialog
+  edits — one source of truth, persisted the same way.
+- **New Project wizard** (4 steps, Back/Next/Cancel, progress shown):
+  1) type (Graphical/Console/Library) + name + location; 2) project
+  space — what gets created, git init toggle, README toggle, license
+  (None/MIT/Apache-2.0, written to `LICENSE` + Cargo.toml); 3)
+  toolchain — actually runs `rustc/cargo/rust-analyzer/gdb --version`
+  and `rustup toolchain list`, shows found/missing with install hints,
+  and can pin a channel into `rust-toolchain.toml`; 4) summary +
+  optional first `cargo check` after Create. Cancel creates nothing.
+- **Import Project**: folder picker (portal + path fallback), detects
+  Cargo project kind (Graphical if forms present, Library, Console),
+  refuses non-Cargo folders plainly, shows toolchain detection, and
+  only adds what is ticked (forms/ dir, git init) before opening.
+- **Find bar** (Ctrl+F): query, n of m, previous/next (Enter/
+  Shift+Enter), case-sensitive toggle, Esc closes. The pinned editor
+  has no match-highlight API, so the current match is selected.
+- **Editor undo/redo**: snapshot history (the pinned editor has
+  none), typing coalesces, cleared on file switch. AI Apply and
+  completion accept are undoable too.
+- **Run/Stop**: one button. Idle: ▶ Run (accent, green on hover).
+  Running/debugging/profiling: ■ Stop (red); click or F5 stops the
+  running thing (paused debug session: F5 continues, clicking Stop
+  still stops). Green/red are theme palette roles in all four
+  themes, contrast-checked.
 
 ## How to run (Joel's box)
 
@@ -100,11 +137,17 @@ plain `cargo run` inside `examples/hello-world/` does the same.
 
 Every visible button is wired — there are no decorative controls:
 
-- Header: New Project (modal dialog), Open Folder (xdg-portal folder picker, plus a
-  path text field fallback under the tree), Save (saves form + code),
-  Build (`cargo check`), Run (F5; the Run rule in the table above — the
-  Terminal logs what will launch and the exact cargo command), Stop (kills
-  the running process; says so in the console when nothing runs).
+- Header: File menu (New Project wizard, Import Project, Open Folder,
+  Save, Save As, Quit RustyIDE with unsaved-changes guard), Edit menu
+  (Undo/Redo/Cut/Copy/Paste/Select All/Find — editor context, honest
+  disabled states; Paste stays enabled because the clipboard cannot be
+  peeked synchronously, an empty paste says so in the Terminal), View
+  menu (panel/window toggles with checkmarks, in sync with Settings;
+  zoom in/out/reset; theme quick-switch; Toggle Maximize — the pinned
+  toolkit has no fullscreen API), Build (`cargo check`), Designer, and
+  the one Run/Stop toggle (F5 same; green hover as Run, red as Stop;
+  Stop also ends a debug or profile session). New/Open/Save header
+  buttons retired into the File menu so the header stays uncrowded.
 - Project Browser: every file button opens that file; the Open path field
   opens a project folder by path.
 - Designer window: Toolbox buttons arm placement (the armed one says "✓ placing"); Delete selected removes the
@@ -403,7 +446,7 @@ Every visible button is wired — there are no decorative controls:
 scripts/run-gate.sh   # cargo test + clippy + fmt --check
 ```
 
-Gate: `cargo test --workspace` (327 tests: 241 in rustide-core + 86 in rustide,
+Gate: `cargo test --workspace` (341 tests: 247 in rustide-core + 94 in rustide,
 plus 12 ignored live tests — run them explicitly with
 `cargo test -p rustide --bin rustide live_gdb_breakpoint_round_trip -- --ignored`,
 `cargo test -p rustide-core live_git_round_trip -- --ignored`,

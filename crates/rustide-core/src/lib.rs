@@ -24,6 +24,7 @@ pub mod project;
 pub mod run;
 pub mod scaffold;
 pub mod settings;
+pub mod setup;
 pub mod tasks;
 pub mod theme;
 pub mod ui_schema;

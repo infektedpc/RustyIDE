@@ -119,6 +119,12 @@ pub struct Settings {
     /// confirmed perfect stays the default.
     #[serde(default)]
     pub designer_grid_snap: bool,
+    /// Designer window Toolbox column (View menu round).
+    #[serde(default = "default_true")]
+    pub show_toolbox: bool,
+    /// Designer window Properties / flex-inspector column.
+    #[serde(default = "default_true")]
+    pub show_properties: bool,
 
     // --- DB manager ---
     /// Recently opened databases, newest first. These were
@@ -146,6 +152,8 @@ impl Default for Settings {
             show_breadcrumbs: true,
             open_designer_on_startup: true,
             designer_grid_snap: false,
+            show_toolbox: true,
+            show_properties: true,
             db_recents: Vec::new(),
         }
     }

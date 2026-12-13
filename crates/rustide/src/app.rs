@@ -61,10 +61,15 @@ use rustide_core::profile::{
     self, ProfileEvent, ProfileReport, DEFAULT_SAMPLE_INTERVAL, PROFILE_BUILD_ENV,
 };
 use rustide_core::project::{
-    ensure_libcosmic_dependency, git_branch, scaffold_project, Project, ProjectKind,
+    ensure_libcosmic_dependency, git_branch, scaffold_project, scaffold_project_with_options,
+    LicenseChoice, Project, ProjectKind, ProjectOptions,
 };
 use rustide_core::run::{plan_run, OutputLine, RunRegeneration, Running};
 use rustide_core::settings::{self, Settings};
+use rustide_core::setup::{
+    apply_import, detect_toolchain, find_matches, inspect_import, ImportOptions, ImportReport,
+    ToolchainReport,
+};
 use rustide_core::sync_form_to_disk;
 use rustide_core::theme::{ThemeId, ThemePalette};
 use rustide_core::ui_schema::{FormSchema, WidgetKind};
@@ -88,6 +93,8 @@ const CONSOLE_SCROLL_ID: &str = "console-scroll";
 /// Widget id of the code editor, so the completion panel can
 /// refocus it after a mouse click accepts an item.
 const CODE_EDITOR_ID: &str = "code-editor";
+/// Widget id of the Find bar input, so Ctrl+F can focus it.
+const FIND_INPUT_ID: &str = "find-input";
 /// Keep only the tail of the console (structured lines) so the
 /// bottom panel stays cheap. Panic/diagnostic rows keep their
 /// parsed file:line:col so they stay clickable.
@@ -911,6 +918,109 @@ impl Default for AiPanelState {
     }
 }
 
+/// One File/Edit/View menu entry's action (menu round). The
+/// native libcosmic menu widget (`widget::menu`, present in
+/// the pinned rev) needs a `MenuAction` type separate from
+/// `Message`; each variant maps to the message that does the
+/// work, and the key-bind table below gives the menu its
+/// shortcut labels. The shortcuts themselves are handled in
+/// the `IcedEvent` arm (and natively by the editor for
+/// Ctrl+X/C/V/A when it has focus).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    NewProject,
+    ImportProject,
+    OpenFolder,
+    Save,
+    SaveAs,
+    Quit,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Find,
+    ViewExplorer,
+    ViewGit,
+    ViewDatabase,
+    ViewIcon,
+    ViewAi,
+    ViewDesigner,
+    ViewToolbox(bool),
+    ViewProperties(bool),
+    ViewBottomPanel(bool),
+    ViewStatusBar(bool),
+    ViewOutline(bool),
+    ViewBreadcrumbs(bool),
+    ViewGridSnap(bool),
+    ViewDesignerAtStartup(bool),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Theme(ThemeId),
+    ToggleMaximize,
+}
+
+impl cosmic::widget::menu::action::MenuAction for MenuAction {
+    type Message = Message;
+
+    fn message(&self) -> Message {
+        match self {
+            MenuAction::NewProject => Message::NewProjectDialog,
+            MenuAction::ImportProject => Message::ImportProjectDialog,
+            MenuAction::OpenFolder => Message::OpenFolderDialog,
+            MenuAction::Save => Message::Save,
+            MenuAction::SaveAs => Message::SaveAsDialog,
+            MenuAction::Quit => Message::Quit,
+            MenuAction::Undo => Message::EditUndo,
+            MenuAction::Redo => Message::EditRedo,
+            MenuAction::Cut => Message::EditCut,
+            MenuAction::Copy => Message::EditCopy,
+            MenuAction::Paste => Message::EditPaste,
+            MenuAction::SelectAll => Message::EditSelectAll,
+            MenuAction::Find => Message::FindOpen,
+            MenuAction::ViewExplorer => Message::RailFiles,
+            MenuAction::ViewGit => Message::RailGit,
+            MenuAction::ViewDatabase => Message::RailDatabase,
+            MenuAction::ViewIcon => Message::RailIcon,
+            MenuAction::ViewAi => Message::RailAi,
+            MenuAction::ViewDesigner => Message::ToggleDesignerWindow,
+            MenuAction::ViewToolbox(value) => Message::SettingsShowToolboxToggled(*value),
+            MenuAction::ViewProperties(value) => Message::SettingsShowPropertiesToggled(*value),
+            MenuAction::ViewBottomPanel(value) => Message::SettingsShowBottomPanelToggled(*value),
+            MenuAction::ViewStatusBar(value) => Message::SettingsShowStatusBarToggled(*value),
+            MenuAction::ViewOutline(value) => Message::SettingsShowOutlineToggled(*value),
+            MenuAction::ViewBreadcrumbs(value) => Message::SettingsShowBreadcrumbsToggled(*value),
+            MenuAction::ViewGridSnap(value) => Message::SettingsGridSnapToggled(*value),
+            MenuAction::ViewDesignerAtStartup(value) => {
+                Message::SettingsOpenDesignerOnStartupToggled(*value)
+            }
+            MenuAction::ZoomIn => Message::ViewZoomIn,
+            MenuAction::ZoomOut => Message::ViewZoomOut,
+            MenuAction::ZoomReset => Message::ViewZoomReset,
+            MenuAction::Theme(theme) => Message::SettingsThemeSelected(*theme),
+            MenuAction::ToggleMaximize => Message::ViewToggleMaximize,
+        }
+    }
+}
+
+// Toggle menu items carry the *negated current value* in
+// their action (built in `menu_bar_view` from live state),
+// so View menu and Settings share one source of truth: the
+// same `Settings` fields and the same toggle messages.
+
+/// Editor undo snapshot: buffer text + cursor. The pinned
+/// text editor has no undo of its own (no Ctrl+Z binding, no
+/// history API), so the IDE keeps snapshot stacks — capped,
+/// typing coalesced into one step per run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EditorSnapshot {
+    text: String,
+    line: usize,
+    column: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Poll,
@@ -928,9 +1038,63 @@ pub enum Message {
     OpenPathChanged(String),
     OpenPathSubmit,
     Save,
+    // File menu (menu round): Save As, Import Project, Quit
+    // with its unsaved-changes guard.
+    SaveAsDialog,
+    SaveAsPicked(Option<String>),
+    SaveAsFailed(String),
+    /// Path fallback for Save As / Import when the portal
+    /// picker fails or is cancelled into typing (same shape
+    /// as Open Folder's path field).
+    SaveAsPathChanged(String),
+    SaveAsPathSubmit,
+    ImportProjectDialog,
+    ImportProjectPicked(Option<String>),
+    ImportProjectFailed(String),
+    ImportPathChanged(String),
+    ImportPathSubmit,
+    ImportCreateFormsToggled(bool),
+    ImportGitInitToggled(bool),
+    ImportConfirm,
+    ImportCancel,
+    Quit,
+    QuitSaveAndQuit,
+    QuitDiscardAndQuit,
+    QuitCancel,
+    // New Project wizard steps/options (menu round). The
+    // dialog itself is still `NewProjectDialog`; these drive
+    // its four steps.
+    WizardBack,
+    WizardNext,
+    WizardGitInitToggled(bool),
+    WizardReadmeToggled(bool),
+    WizardLicenseSelected(LicenseChoice),
+    WizardToolchainSelected(Option<String>),
+    WizardFirstCheckToggled(bool),
+    // Edit menu + Find bar (menu round).
+    EditUndo,
+    EditRedo,
+    EditCut,
+    EditCopy,
+    EditPaste,
+    EditPasteText(Option<String>),
+    EditSelectAll,
+    FindOpen,
+    FindChanged(String),
+    FindNext,
+    FindPrevious,
+    FindClose,
+    FindCaseToggled(bool),
+    // View menu (menu round): zoom + maximise; panel toggles
+    // reuse the Settings toggle messages.
+    ViewZoomIn,
+    ViewZoomOut,
+    ViewZoomReset,
+    ViewToggleMaximize,
+    /// Run/Stop single toggle button (Joel): idle -> run,
+    /// running/debugging/profiling -> stop. F5 same path.
+    RunStopToggle,
     Build,
-    Run,
-    Stop,
     /// Build the project, then run the binary under gdb
     /// (backlog round 2). Breakpoints set before launch are
     /// sent to gdb first — gdb runs on launch, so breakpoints
@@ -1051,6 +1215,8 @@ pub enum Message {
     SettingsShowBreadcrumbsToggled(bool),
     SettingsOpenDesignerOnStartupToggled(bool),
     SettingsGridSnapToggled(bool),
+    SettingsShowToolboxToggled(bool),
+    SettingsShowPropertiesToggled(bool),
     SettingsBaseUrlChanged(String),
     SettingsImageModelChanged(String),
     SettingsChatBaseUrlChanged(String),
@@ -2529,6 +2695,40 @@ pub struct App {
     np_location: String,
     // Open Folder fallback path field.
     open_path: String,
+    // New Project wizard (menu round): step 0 type/name/
+    // location, 1 project space, 2 toolchain, 3 summary.
+    wizard_step: usize,
+    wizard_options: ProjectOptions,
+    wizard_first_check: bool,
+    /// Detected when the wizard (or Import) opens; `None`
+    /// until then. Real command output, never guessed.
+    toolchain_report: Option<ToolchainReport>,
+    wizard_error: Option<String>,
+    // Import Project (menu round).
+    import_report: Option<ImportReport>,
+    import_create_forms: bool,
+    import_git_init: bool,
+    import_path: String,
+    import_error: Option<String>,
+    // Save As path fallback + Quit guard (menu round).
+    save_as_path: String,
+    show_save_as_fallback: bool,
+    show_quit_dialog: bool,
+    // Editor undo/redo snapshot stacks (menu round; the
+    // pinned editor has no history of its own). Cleared on
+    // file switch — history is per active buffer.
+    editor_undo: Vec<EditorSnapshot>,
+    editor_redo: Vec<EditorSnapshot>,
+    /// Coalescing: true while a run of typed characters /
+    /// backspaces is being folded into one undo step.
+    editor_edit_run: bool,
+    // Find bar (menu round).
+    find_open: bool,
+    find_query: String,
+    find_case_sensitive: bool,
+    /// Index of the current match within `find_matches` of
+    /// the live buffer; clamped whenever matches recompute.
+    find_index: usize,
 }
 
 use std::fs;
@@ -3465,6 +3665,7 @@ impl App {
             );
             return;
         }
+        self.editor_push_undo(false);
         self.editor.perform(EditorAction::SelectAll);
         self.editor
             .perform(EditorAction::Edit(EditorEdit::Paste(Arc::new(
@@ -3659,6 +3860,7 @@ impl App {
             let selected = self.completion_selected;
             return self.completion_accept(selected);
         }
+        self.editor_push_undo(false);
         let width = self.settings.tab_width as usize;
         let cursor = self.editor.cursor();
         let text = self.editor.text();
@@ -3695,6 +3897,7 @@ impl App {
     /// spaces from the cursor line (or every selected line).
     /// A leading literal tab counts as one tab width.
     fn editor_unindent(&mut self) {
+        self.editor_push_undo(false);
         let width = self.settings.tab_width as usize;
         let cursor = self.editor.cursor();
         let text = self.editor.text();
@@ -4794,6 +4997,7 @@ impl App {
             self.completion_dismiss();
             return Task::none();
         };
+        self.editor_push_undo(false);
         // Delete the partial word the user already typed, so
         // the inserted text does not duplicate it (`self.ui.us`
         // + accepting `username` must yield `self.ui.username`).
@@ -5570,6 +5774,11 @@ impl App {
         if self.editor_path.as_ref() == Some(path) {
             return;
         }
+        // Undo history is per active buffer; switching files
+        // starts fresh (text + dirty survive via file_texts).
+        self.editor_undo.clear();
+        self.editor_redo.clear();
+        self.editor_edit_run = false;
         // Stash the outgoing file, then restore the incoming
         // one from its stash (text + dirty flag) or from disk.
         self.stash_editor();
@@ -5648,6 +5857,327 @@ impl App {
                 self.log(format!("Saved {}", path.display()));
             }
             Err(e) => self.log(format!("Cannot save {}: {e}", path.display())),
+        }
+    }
+
+    /// Keyboard shortcuts (menu round). Only Ignored events
+    /// reach here (subscription filters Captured), so keys a
+    /// focused widget handled — editor Ctrl+X/C/V/A, typing —
+    /// never double-fire. Menu labels and these bindings are
+    /// the same table (`menu_key_binds`).
+    fn handle_key(
+        &mut self,
+        id: window::Id,
+        key: keyboard::Key,
+        modifiers: keyboard::Modifiers,
+    ) -> Task<Message> {
+        let in_designer = Some(id) == self.designer_window;
+        let dialog_open = self.show_settings_dialog
+            || self.show_new_dialog
+            || self.show_quit_dialog
+            || self.import_report.is_some()
+            || self.import_error.is_some()
+            || self.show_save_as_fallback;
+        match key {
+            // F5 toggles Run/Stop like the button (Joel),
+            // except paused at a breakpoint, where F5 is
+            // Continue (debugger convention, kept).
+            keyboard::Key::Named(keyboard::key::Named::F5) => {
+                if matches!(self.dap_status, DapStatus::Paused { .. }) {
+                    self.dap_continue();
+                } else if self.run_stop_active() {
+                    self.stop_everything();
+                } else {
+                    self.run_project();
+                }
+            }
+            keyboard::Key::Named(keyboard::key::Named::F10)
+                if matches!(self.dap_status, DapStatus::Paused { .. }) =>
+            {
+                self.dap_step_over();
+            }
+            keyboard::Key::Named(keyboard::key::Named::F11)
+                if matches!(self.dap_status, DapStatus::Paused { .. }) =>
+            {
+                if modifiers.shift() {
+                    self.dap_step_out();
+                } else {
+                    self.dap_step_into();
+                }
+            }
+            keyboard::Key::Named(keyboard::key::Named::Delete) if in_designer => {
+                if let Some(id) = self.selected_control.take() {
+                    if let Some(form) = &mut self.form {
+                        form.remove_control(&id);
+                        self.form_dirty = true;
+                        self.log(format!("Deleted control {id}."));
+                    }
+                }
+            }
+            // Escape: completion panel first, then Find bar.
+            keyboard::Key::Named(keyboard::key::Named::Escape) if self.completion_open => {
+                self.completion_dismiss();
+            }
+            keyboard::Key::Named(keyboard::key::Named::Escape)
+                if self.find_open && !in_designer =>
+            {
+                return self.update(Message::FindClose);
+            }
+            // Find bar: Enter next, Shift+Enter previous. The
+            // find input has no on_submit, so Enter arrives
+            // here Ignored; Enter in the editor is Captured
+            // there and never reaches this arm.
+            keyboard::Key::Named(keyboard::key::Named::Enter)
+                if self.find_open && !in_designer && !dialog_open =>
+            {
+                return self.update(if modifiers.shift() {
+                    Message::FindPrevious
+                } else {
+                    Message::FindNext
+                });
+            }
+            keyboard::Key::Character(c) if modifiers.command() && in_designer => {
+                // Flex undo/redo in the designer window.
+                if self.designer_active == DesignerActive::Flex {
+                    let changed = if c.as_str() == "z" && !modifiers.shift() {
+                        self.flex_history.undo(&mut self.flex_schema.root)
+                    } else if c.as_str() == "z" || c.as_str() == "y" {
+                        self.flex_history.redo(&mut self.flex_schema.root)
+                    } else {
+                        false
+                    };
+                    if changed {
+                        self.flex_mark_dirty();
+                    }
+                }
+            }
+            keyboard::Key::Character(c) if modifiers.command() && !in_designer && !dialog_open => {
+                // Main-window menu shortcuts. Ctrl+X/C/V/A
+                // usually arrive Captured by the focused
+                // editor (native bindings); reaching here
+                // means focus was elsewhere, so route them to
+                // the same Edit actions as the menu.
+                let message = match (c.as_str(), modifiers.shift()) {
+                    ("n", false) => Some(Message::NewProjectDialog),
+                    ("o", false) => Some(Message::OpenFolderDialog),
+                    ("s", false) => Some(Message::Save),
+                    ("s", true) => Some(Message::SaveAsDialog),
+                    ("q", false) => Some(Message::Quit),
+                    ("z", false) => Some(Message::EditUndo),
+                    ("z", true) | ("y", false) => Some(Message::EditRedo),
+                    ("x", false) => Some(Message::EditCut),
+                    ("c", false) => Some(Message::EditCopy),
+                    ("v", false) => Some(Message::EditPaste),
+                    ("a", false) => Some(Message::EditSelectAll),
+                    ("f", false) => Some(Message::FindOpen),
+                    ("=", false) | ("+", true) => Some(Message::ViewZoomIn),
+                    ("-", false) => Some(Message::ViewZoomOut),
+                    ("0", false) => Some(Message::ViewZoomReset),
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    // Edit actions need the editor visible and
+                    // open, same rule as the menu enablement.
+                    let edit_action = matches!(
+                        message,
+                        Message::EditUndo
+                            | Message::EditRedo
+                            | Message::EditCut
+                            | Message::EditCopy
+                            | Message::EditPaste
+                            | Message::EditSelectAll
+                            | Message::FindOpen
+                    );
+                    if !edit_action || (self.editor_visible() && self.editor_path.is_some()) {
+                        return self.update(message);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    /// Files with unsaved changes (active buffer + stashed
+    /// tabs), for the Quit guard.
+    fn dirty_files(&self) -> Vec<PathBuf> {
+        let mut dirty: Vec<PathBuf> = Vec::new();
+        if self.editor_dirty {
+            if let Some(path) = &self.editor_path {
+                dirty.push(path.clone());
+            }
+        }
+        for (path, (_, is_dirty)) in &self.file_texts {
+            if *is_dirty && !dirty.contains(path) {
+                dirty.push(path.clone());
+            }
+        }
+        dirty.sort();
+        dirty
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        self.form_dirty || !self.dirty_files().is_empty()
+    }
+
+    /// Where the wizard creates the project folder.
+    fn wizard_location(&self) -> PathBuf {
+        if self.np_location.trim().is_empty() {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            PathBuf::from(home).join("workspace")
+        } else {
+            PathBuf::from(self.np_location.trim())
+        }
+    }
+
+    /// Snapshot the editor buffer onto the undo stack before a
+    /// mutation. `coalesce` folds a run of typed characters /
+    /// backspaces into the step already on the stack.
+    fn editor_push_undo(&mut self, coalesce: bool) {
+        if coalesce && self.editor_edit_run {
+            return;
+        }
+        self.editor_edit_run = coalesce;
+        let cursor = self.editor.cursor();
+        self.editor_undo.push(EditorSnapshot {
+            text: self.editor.text(),
+            line: cursor.position.line,
+            column: cursor.position.column,
+        });
+        if self.editor_undo.len() > 100 {
+            self.editor_undo.remove(0);
+        }
+        self.editor_redo.clear();
+    }
+
+    fn editor_restore(&mut self, snapshot: EditorSnapshot) {
+        self.editor = EditorContent::with_text(&snapshot.text);
+        self.editor.move_to(cosmic::widget::text_editor::Cursor {
+            position: cosmic::widget::text_editor::Position {
+                line: snapshot.line,
+                column: snapshot.column,
+            },
+            selection: None,
+        });
+        self.editor_dirty = true;
+        self.outline_dirty = true;
+        self.editor_edit_run = false;
+        self.completion_dismiss();
+    }
+
+    fn editor_undo(&mut self) {
+        if let Some(snapshot) = self.editor_undo.pop() {
+            let cursor = self.editor.cursor();
+            self.editor_redo.push(EditorSnapshot {
+                text: self.editor.text(),
+                line: cursor.position.line,
+                column: cursor.position.column,
+            });
+            self.editor_restore(snapshot);
+        }
+    }
+
+    fn editor_redo(&mut self) {
+        if let Some(snapshot) = self.editor_redo.pop() {
+            let cursor = self.editor.cursor();
+            self.editor_undo.push(EditorSnapshot {
+                text: self.editor.text(),
+                line: cursor.position.line,
+                column: cursor.position.column,
+            });
+            self.editor_restore(snapshot);
+        }
+    }
+
+    /// Current find matches in the live buffer.
+    fn current_find_matches(&self) -> Vec<rustide_core::setup::FindMatch> {
+        find_matches(
+            &self.editor.text(),
+            &self.find_query,
+            self.find_case_sensitive,
+        )
+    }
+
+    /// Jump to match `index` (wrapping), selecting it in the
+    /// editor so it is visible — the pinned editor exposes no
+    /// match-highlight API, so selection is the highlight.
+    fn find_jump(&mut self, index: usize) {
+        let matches = self.current_find_matches();
+        if matches.is_empty() {
+            self.find_index = 0;
+            return;
+        }
+        let index = index % matches.len();
+        self.find_index = index;
+        let m = matches[index];
+        self.editor.move_to(cosmic::widget::text_editor::Cursor {
+            position: cosmic::widget::text_editor::Position {
+                line: m.line,
+                column: m.column,
+            },
+            selection: None,
+        });
+        for _ in 0..m.len_chars {
+            self.editor
+                .perform(EditorAction::Select(EditorMotion::Right));
+        }
+    }
+
+    /// Stop whatever is running: plain cargo process, debug
+    /// session, and/or profile sampling. Shared by the
+    /// Run/Stop toggle and the legacy Stop message.
+    fn stop_everything(&mut self) {
+        let was_debugging = self.dap_status.is_active();
+        self.dap_stop();
+        let was_profiling = self.profile_running;
+        if let Some(stop) = &self.profile_stop {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.log(
+                "Stopping the profile — the program will be killed and the hot spots so far shown.",
+            );
+        }
+        if !self.stop_run() && !was_debugging && !was_profiling {
+            if self.package_busy {
+                self.log("Packaging is assembling the .deb — it will finish on its own.");
+            } else {
+                self.log("Nothing is running.");
+            }
+        }
+    }
+
+    /// Save the active editor buffer to `path` (Save As):
+    /// writes the file, switches the editor + tab to the new
+    /// path, dirty cleared. Refuses plainly with no file open.
+    fn save_as_to(&mut self, path: PathBuf) {
+        let Some(old_path) = self.editor_path.clone() else {
+            self.log("Save As: no file is open in the editor.");
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    self.log(format!("Save As: cannot create {}: {e}", parent.display()));
+                    return;
+                }
+            }
+        }
+        match fs::write(&path, self.editor.text()) {
+            Ok(()) => {
+                self.file_texts.remove(&old_path);
+                if let Some(slot) = self.open_files.iter_mut().find(|p| **p == old_path) {
+                    *slot = path.clone();
+                } else if !self.open_files.contains(&path) {
+                    self.open_files.push(path.clone());
+                }
+                self.editor_path = Some(path.clone());
+                self.editor_dirty = false;
+                self.rescan_tasks();
+                if let Some(project) = &self.project {
+                    self.tree = project.tree_files();
+                }
+                self.log(format!("Saved as {}", path.display()));
+            }
+            Err(e) => self.log(format!("Save As: cannot write {}: {e}", path.display())),
         }
     }
 
@@ -6085,6 +6615,671 @@ impl App {
     }
 }
 
+impl App {
+    /// Shortcut table for menu labels. The shortcuts
+    /// themselves run in the `IcedEvent` arm (main window)
+    /// and natively in the editor (Ctrl+X/C/V/A).
+    fn menu_key_binds() -> HashMap<cosmic::widget::menu::key_bind::KeyBind, MenuAction> {
+        use cosmic::widget::menu::key_bind::{KeyBind, Modifier};
+        let mut binds = HashMap::new();
+        let mut bind = |modifiers: Vec<Modifier>, key: &str, action: MenuAction| {
+            binds.insert(
+                KeyBind {
+                    modifiers,
+                    key: keyboard::Key::Character(key.into()),
+                },
+                action,
+            );
+        };
+        bind(vec![Modifier::Ctrl], "n", MenuAction::NewProject);
+        bind(vec![Modifier::Ctrl], "o", MenuAction::OpenFolder);
+        bind(vec![Modifier::Ctrl], "s", MenuAction::Save);
+        bind(
+            vec![Modifier::Ctrl, Modifier::Shift],
+            "s",
+            MenuAction::SaveAs,
+        );
+        bind(vec![Modifier::Ctrl], "q", MenuAction::Quit);
+        bind(vec![Modifier::Ctrl], "z", MenuAction::Undo);
+        bind(vec![Modifier::Ctrl, Modifier::Shift], "z", MenuAction::Redo);
+        bind(vec![Modifier::Ctrl], "x", MenuAction::Cut);
+        bind(vec![Modifier::Ctrl], "c", MenuAction::Copy);
+        bind(vec![Modifier::Ctrl], "v", MenuAction::Paste);
+        bind(vec![Modifier::Ctrl], "a", MenuAction::SelectAll);
+        bind(vec![Modifier::Ctrl], "f", MenuAction::Find);
+        bind(vec![Modifier::Ctrl], "=", MenuAction::ZoomIn);
+        bind(vec![Modifier::Ctrl], "-", MenuAction::ZoomOut);
+        bind(vec![Modifier::Ctrl], "0", MenuAction::ZoomReset);
+        binds
+    }
+
+    /// Is the code editor the visible centre? Edit-menu
+    /// actions act on the editor buffer, so they disable
+    /// honestly while a whole-centre panel (Git/DB/Icon/AI)
+    /// covers it instead of editing a hidden buffer.
+    fn editor_visible(&self) -> bool {
+        self.explorer_collapsed || self.sidebar == Sidebar::Explorer
+    }
+
+    /// File/Edit/View dropdowns. Every item is real; disabled
+    /// items are dimmed by the menu widget (no dead entries),
+    /// toggles carry checkmarks from live state, and View
+    /// toggles send the same messages as Settings (one source
+    /// of truth: `self.settings`).
+    fn menu_bar_view(&self) -> Element<'_, Message> {
+        use cosmic::widget::menu::{self, ItemHeight, ItemWidth};
+        use cosmic::widget::RcElementWrapper;
+        let binds = Self::menu_key_binds();
+        let entry = |label: &'static str, action: MenuAction, enabled: bool| {
+            menu::Item::Entry(menu::Entry::new(label, action).enabled(enabled))
+        };
+        let check = |label: &'static str, checked: bool, action: MenuAction| {
+            menu::Item::CheckBox(label, None, checked, action)
+        };
+
+        let has_file = self.editor_path.is_some();
+        let can_save = has_file || self.form.is_some();
+        let file_items = vec![
+            entry("New Project…", MenuAction::NewProject, true),
+            entry("Import Project…", MenuAction::ImportProject, true),
+            entry("Open Folder…", MenuAction::OpenFolder, true),
+            menu::Item::Divider,
+            entry("Save", MenuAction::Save, can_save),
+            entry("Save As…", MenuAction::SaveAs, has_file),
+            menu::Item::Divider,
+            entry("Quit RustyIDE", MenuAction::Quit, true),
+        ];
+
+        let editor = self.editor_visible() && has_file;
+        let has_selection = self
+            .editor
+            .selection()
+            .map(|sel| !sel.is_empty())
+            .unwrap_or(false);
+        let edit_items = vec![
+            entry(
+                "Undo",
+                MenuAction::Undo,
+                editor && !self.editor_undo.is_empty(),
+            ),
+            entry(
+                "Redo",
+                MenuAction::Redo,
+                editor && !self.editor_redo.is_empty(),
+            ),
+            menu::Item::Divider,
+            entry("Cut", MenuAction::Cut, editor && has_selection),
+            entry("Copy", MenuAction::Copy, editor && has_selection),
+            // Paste stays enabled with an editor open: the
+            // platform clipboard cannot be peeked synchronously
+            // to grey it when empty; pasting empty does nothing
+            // and says so in the Terminal.
+            entry("Paste", MenuAction::Paste, editor),
+            entry(
+                "Select All",
+                MenuAction::SelectAll,
+                editor && !self.editor.is_empty(),
+            ),
+            menu::Item::Divider,
+            entry("Find…", MenuAction::Find, editor),
+        ];
+
+        let settings = &self.settings;
+        let panel = |sidebar: Sidebar| self.sidebar == sidebar && !self.explorer_collapsed;
+        let view_items = vec![
+            check(
+                "Project Explorer",
+                panel(Sidebar::Explorer),
+                MenuAction::ViewExplorer,
+            ),
+            check("Source Control", panel(Sidebar::Git), MenuAction::ViewGit),
+            check(
+                "Database",
+                panel(Sidebar::Database),
+                MenuAction::ViewDatabase,
+            ),
+            check("Icon Editor", panel(Sidebar::Icon), MenuAction::ViewIcon),
+            check("AI Assistant", panel(Sidebar::Ai), MenuAction::ViewAi),
+            menu::Item::Divider,
+            check(
+                "Designer Window",
+                self.designer_window.is_some(),
+                MenuAction::ViewDesigner,
+            ),
+            check(
+                "Toolbox",
+                settings.show_toolbox,
+                MenuAction::ViewToolbox(!settings.show_toolbox),
+            ),
+            check(
+                "Properties",
+                settings.show_properties,
+                MenuAction::ViewProperties(!settings.show_properties),
+            ),
+            check(
+                "Grid Snap",
+                settings.designer_grid_snap,
+                MenuAction::ViewGridSnap(!settings.designer_grid_snap),
+            ),
+            check(
+                "Designer at Startup",
+                settings.open_designer_on_startup,
+                MenuAction::ViewDesignerAtStartup(!settings.open_designer_on_startup),
+            ),
+            menu::Item::Divider,
+            check(
+                "Bottom Panel (Terminal)",
+                settings.show_bottom_panel,
+                MenuAction::ViewBottomPanel(!settings.show_bottom_panel),
+            ),
+            check(
+                "Status Bar",
+                settings.show_status_bar,
+                MenuAction::ViewStatusBar(!settings.show_status_bar),
+            ),
+            check(
+                "Outline",
+                settings.show_outline,
+                MenuAction::ViewOutline(!settings.show_outline),
+            ),
+            check(
+                "Breadcrumbs",
+                settings.show_breadcrumbs,
+                MenuAction::ViewBreadcrumbs(!settings.show_breadcrumbs),
+            ),
+            menu::Item::Divider,
+            entry(
+                "Zoom In",
+                MenuAction::ZoomIn,
+                settings.editor_font_size < settings::EDITOR_FONT_SIZE_MAX,
+            ),
+            entry(
+                "Zoom Out",
+                MenuAction::ZoomOut,
+                settings.editor_font_size > settings::EDITOR_FONT_SIZE_MIN,
+            ),
+            entry(
+                "Reset Zoom",
+                MenuAction::ZoomReset,
+                settings.editor_font_size != settings::EDITOR_FONT_SIZE_DEFAULT,
+            ),
+            menu::Item::Folder(
+                "Theme",
+                ThemeId::ALL
+                    .iter()
+                    .map(|theme| {
+                        menu::Item::CheckBox(
+                            theme.label(),
+                            None,
+                            settings.theme == *theme,
+                            MenuAction::Theme(*theme),
+                        )
+                    })
+                    .collect(),
+            ),
+            menu::Item::Divider,
+            entry("Toggle Maximize", MenuAction::ToggleMaximize, true),
+        ];
+
+        let root = |label: &'static str, items: Vec<menu::Item<MenuAction, &'static str>>| {
+            menu::Tree::with_children(
+                RcElementWrapper::new(Element::from(menu::root(label))),
+                menu::items(&binds, items),
+            )
+        };
+        let roots = Self::header_menu_roots();
+        menu::bar(vec![
+            root(roots[0], file_items),
+            root(roots[1], edit_items),
+            root(roots[2], view_items),
+        ])
+        .item_height(ItemHeight::Dynamic(36))
+        .item_width(ItemWidth::Uniform(260))
+        .spacing(1.0)
+        .into()
+    }
+
+    /// Is anything running that the Run/Stop toggle stops?
+    /// Plain cargo run/check, a debug session, or profiling.
+    fn run_stop_active(&self) -> bool {
+        self.running.is_some() || self.dap_status.is_active() || self.profile_running
+    }
+
+    /// The one Run/Stop toggle button (Joel): idle it reads
+    /// "▶ Run" and hovers green; while anything runs the same
+    /// button is red and reads "■ Stop". No separate Stop
+    /// button exists anywhere in the header, rail, or tabs.
+    fn run_stop_button(&self) -> Element<'_, Message> {
+        let palette = self.palette();
+        let active = self.run_stop_active();
+        let (label, fill, on_fill) = if active {
+            ("■ Stop", palette.stop_red, palette.on_stop_red)
+        } else {
+            ("▶ Run", palette.run_green, palette.on_run_green)
+        };
+        let style = move |background: Option<&'static str>, text: &'static str| {
+            cosmic::widget::button::Style {
+                background: background.map(|hex| cosmic::iced::Background::Color(hex_color(hex))),
+                text_color: Some(hex_color(text)),
+                border_radius: 7.0.into(),
+                ..Default::default()
+            }
+        };
+        // Idle: accent fill (mockup Run), green on hover/press
+        // (Joel). Active: red fill in every state.
+        let (idle_bg, idle_text) = (palette.accent, palette.on_accent);
+        widget::button::custom(widget::text(label))
+            .class(cosmic::theme::Button::Custom {
+                active: Box::new(move |_focused, _theme| {
+                    if active {
+                        style(Some(fill), on_fill)
+                    } else {
+                        style(Some(idle_bg), idle_text)
+                    }
+                }),
+                hovered: Box::new(move |_focused, _theme| style(Some(fill), on_fill)),
+                pressed: Box::new(move |_focused, _theme| style(Some(fill), on_fill)),
+                disabled: Box::new(move |_theme| style(Some(idle_bg), idle_text)),
+            })
+            .padding([6, 12])
+            .on_press(Message::RunStopToggle)
+            .into()
+    }
+
+    fn quit_dialog(&self) -> Element<'_, Message> {
+        let dirty = self.dirty_files();
+        let mut items: Vec<Element<'_, Message>> =
+            vec![
+                widget::text("These files have unsaved changes. Save them before quitting?").into(),
+            ];
+        for path in &dirty {
+            items.push(widget::text(format!("• {}", path.display())).into());
+        }
+        if self.form_dirty {
+            items.push(widget::text("• the open form (designer)").into());
+        }
+        widget::dialog::dialog()
+            .title("Quit RustyIDE")
+            .control(widget::column(items).spacing(4))
+            .primary_action(
+                widget::button::suggested("Save and Quit").on_press(Message::QuitSaveAndQuit),
+            )
+            .secondary_action(
+                widget::button::standard("Discard and Quit").on_press(Message::QuitDiscardAndQuit),
+            )
+            .tertiary_action(widget::button::text("Cancel").on_press(Message::QuitCancel))
+            .max_width(520.0)
+            .into()
+    }
+
+    fn save_as_dialog(&self) -> Element<'_, Message> {
+        widget::dialog::dialog()
+            .title("Save As")
+            .control(widget::text(
+                "Type the full path to save the current file as. \
+                 The editor switches to the new path.",
+            ))
+            .control(
+                widget::text_input("/path/to/file.rs", self.save_as_path.as_str())
+                    .on_input(Message::SaveAsPathChanged)
+                    .width(Length::Fill),
+            )
+            .primary_action(
+                widget::button::suggested("Save As").on_press(Message::SaveAsPathSubmit),
+            )
+            .secondary_action(widget::button::text("Cancel").on_press(Message::SaveAsPicked(None)))
+            .max_width(560.0)
+            .into()
+    }
+
+    /// New Project wizard (Joel: "set off a wizard to set up a
+    /// project space import the toolchain all that mess").
+    /// Four steps — type/name/location, project space,
+    /// toolchain (detected for real), summary — Back/Next/
+    /// Cancel, progress in the title. Every choice changes
+    /// what Create writes.
+    fn wizard_dialog(&self) -> Element<'_, Message> {
+        let step = self.wizard_step.min(3);
+        let titles = ["Project type", "Project space", "Toolchain", "Summary"];
+        let mut items: Vec<Element<'_, Message>> =
+            vec![widget::text(format!("Step {} of 4 — {}", step + 1, titles[step])).into()];
+        let toggle = |label: &str, value: bool, message: fn(bool) -> Message| {
+            widget::row(vec![
+                widget::checkbox(value).on_toggle(message).into(),
+                widget::text(label.to_string()).width(Length::Fill).into(),
+            ])
+            .spacing(8)
+            .into()
+        };
+        match step {
+            0 => {
+                items.push(widget::text("What are you building?").into());
+                for kind in ProjectKind::all() {
+                    let selected = self.np_kind == kind;
+                    let label = format!("{} {}", if selected { "✓" } else { " " }, kind.label());
+                    let button = if selected {
+                        widget::button::standard(label)
+                    } else {
+                        widget::button::text(label)
+                    };
+                    items.push(
+                        button
+                            .on_press(Message::NewProjectKindSelected(kind))
+                            .width(Length::Fill)
+                            .into(),
+                    );
+                }
+                items.push(widget::text("Project name:").into());
+                items.push(
+                    widget::text_input("hello-world", self.np_name.as_str())
+                        .on_input(Message::NewProjectNameChanged)
+                        .width(Length::Fill)
+                        .into(),
+                );
+                items.push(widget::text("Create it inside this folder:").into());
+                items.push(
+                    widget::text_input("~/workspace", self.np_location.as_str())
+                        .on_input(Message::NewProjectLocationChanged)
+                        .width(Length::Fill)
+                        .into(),
+                );
+                if self.np_name.trim().is_empty() {
+                    items.push(widget::text("Give the project a name to continue.").into());
+                }
+            }
+            1 => {
+                let space = match self.np_kind {
+                    ProjectKind::Graphical => {
+                        "Creates: Cargo.toml (pinned libcosmic), src/main.rs \
+                         (your handlers), src/f_main_ui.rs (generated form \
+                         window), forms/FMain.form.json (Hello button)."
+                    }
+                    ProjectKind::Console => {
+                        "Creates: Cargo.toml, src/main.rs (hello). \
+                         Add forms later from the designer."
+                    }
+                    ProjectKind::Library => {
+                        "Creates: Cargo.toml, src/lib.rs with a starter function."
+                    }
+                };
+                items.push(widget::text(space).into());
+                items.push(toggle(
+                    "Initialise a git repository (git init)",
+                    self.wizard_options.git_init,
+                    Message::WizardGitInitToggled,
+                ));
+                items.push(toggle(
+                    "Starter README.md",
+                    self.wizard_options.readme,
+                    Message::WizardReadmeToggled,
+                ));
+                items.push(widget::text("License:").into());
+                for license in LicenseChoice::all() {
+                    let selected = self.wizard_options.license == license;
+                    let label = format!("{} {}", if selected { "✓" } else { " " }, license.label());
+                    let button = if selected {
+                        widget::button::standard(label)
+                    } else {
+                        widget::button::text(label)
+                    };
+                    items.push(
+                        button
+                            .on_press(Message::WizardLicenseSelected(license))
+                            .width(Length::Fill)
+                            .into(),
+                    );
+                }
+            }
+            2 => {
+                items.push(
+                    widget::text("Detected on this machine (the real commands were run):").into(),
+                );
+                match &self.toolchain_report {
+                    Some(report) => {
+                        for tool in [
+                            &report.rustc,
+                            &report.cargo,
+                            &report.rust_analyzer,
+                            &report.gdb,
+                        ] {
+                            items.push(widget::text(tool.summary_line()).into());
+                            items.push(widget::text(tool.hint).size(12).into());
+                        }
+                        if report.channels().is_empty() {
+                            items.push(
+                                widget::text(
+                                    "rustup toolchains: none reported (rustup not found \
+                                 or no toolchains installed) — the project will \
+                                 use whatever rustc/cargo are on PATH.",
+                                )
+                                .into(),
+                            );
+                        } else {
+                            items.push(
+                                widget::text(
+                                    "Pin a toolchain channel in rust-toolchain.toml \
+                                 (imports it into the project space), or use the \
+                                 system default:",
+                                )
+                                .into(),
+                            );
+                            let none_selected = self.wizard_options.toolchain_channel.is_none();
+                            items.push(
+                                widget::button::text(format!(
+                                    "{} System default{}",
+                                    if none_selected { "✓" } else { " " },
+                                    report
+                                        .rustup_default
+                                        .as_ref()
+                                        .map(|d| format!(" ({d})"))
+                                        .unwrap_or_default()
+                                ))
+                                .on_press(Message::WizardToolchainSelected(None))
+                                .width(Length::Fill)
+                                .into(),
+                            );
+                            for channel in report.channels() {
+                                let selected = self.wizard_options.toolchain_channel.as_deref()
+                                    == Some(channel.as_str());
+                                let button = if selected {
+                                    widget::button::standard(format!("✓ {channel}"))
+                                } else {
+                                    widget::button::text(format!("  {channel}"))
+                                };
+                                items.push(
+                                    button
+                                        .on_press(Message::WizardToolchainSelected(Some(channel)))
+                                        .width(Length::Fill)
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        items.push(widget::text("Detecting…").into());
+                    }
+                }
+            }
+            _ => {
+                let location = self.wizard_location();
+                let dir = location.join(self.np_name.trim());
+                items.push(widget::text(format!("Create {} project", self.np_kind.label())).into());
+                items.push(widget::text(format!("Folder: {}", dir.display())).into());
+                items.push(
+                    widget::text(format!(
+                        "Git init: {} · README: {} · License: {}",
+                        if self.wizard_options.git_init {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                        if self.wizard_options.readme {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                        self.wizard_options.license.label()
+                    ))
+                    .into(),
+                );
+                items.push(
+                    widget::text(format!(
+                        "Toolchain: {}",
+                        self.wizard_options
+                            .toolchain_channel
+                            .as_deref()
+                            .unwrap_or("system default")
+                    ))
+                    .into(),
+                );
+                items.push(toggle(
+                    "Run a first `cargo check` after creating",
+                    self.wizard_first_check,
+                    Message::WizardFirstCheckToggled,
+                ));
+            }
+        }
+        if let Some(error) = &self.wizard_error {
+            items.push(widget::text(error.clone()).into());
+        }
+        let can_next = step < 3 && (step > 0 || !self.np_name.trim().is_empty());
+        let mut dialog = widget::dialog::dialog()
+            .title("New Project")
+            .control(
+                widget::scrollable(widget::column(items).spacing(8)).height(Length::Fixed(420.0)),
+            )
+            .max_width(560.0);
+        if step == 3 {
+            dialog = dialog.primary_action(
+                widget::button::suggested("Create Project").on_press(Message::NewProjectCreate),
+            );
+        } else {
+            dialog = dialog.primary_action(
+                widget::button::suggested("Next")
+                    .on_press_maybe(can_next.then_some(Message::WizardNext)),
+            );
+        }
+        if step > 0 {
+            dialog = dialog
+                .secondary_action(widget::button::standard("Back").on_press(Message::WizardBack));
+        }
+        dialog
+            .tertiary_action(widget::button::text("Cancel").on_press(Message::NewProjectCancel))
+            .into()
+    }
+
+    /// Import Project dialog: what was found, what additions
+    /// are on offer (each opt-in), or the plain refusal.
+    fn import_dialog(&self) -> Element<'_, Message> {
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        if let Some(error) = &self.import_error {
+            items.push(widget::text(error.clone()).into());
+            items.push(widget::text("Type a folder path to import instead:").into());
+            items.push(
+                widget::text_input("/path/to/project", self.import_path.as_str())
+                    .on_input(Message::ImportPathChanged)
+                    .width(Length::Fill)
+                    .into(),
+            );
+            return widget::dialog::dialog()
+                .title("Import Project")
+                .control(widget::column(items).spacing(8))
+                .primary_action(
+                    widget::button::suggested("Inspect Folder").on_press(Message::ImportPathSubmit),
+                )
+                .secondary_action(widget::button::text("Cancel").on_press(Message::ImportCancel))
+                .max_width(560.0)
+                .into();
+        }
+        let Some(report) = &self.import_report else {
+            return widget::dialog::dialog()
+                .title("Import Project")
+                .control(widget::text("Nothing to import."))
+                .secondary_action(widget::button::text("Cancel").on_press(Message::ImportCancel))
+                .into();
+        };
+        items.push(widget::text(format!("Folder: {}", report.path.display())).into());
+        if let Some(refusal) = &report.refusal {
+            items.push(widget::text(refusal.clone()).into());
+            return widget::dialog::dialog()
+                .title("Import Project")
+                .control(widget::column(items).spacing(8))
+                .secondary_action(widget::button::text("Cancel").on_press(Message::ImportCancel))
+                .max_width(560.0)
+                .into();
+        }
+        items.push(
+            widget::text(format!(
+                "Detected: {} · Cargo.toml: yes · forms/: {} ({} form file{}) · git repo: {}",
+                report.kind.label(),
+                if report.has_forms_dir { "yes" } else { "no" },
+                report.form_files.len(),
+                if report.form_files.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                if report.is_git_repo { "yes" } else { "no" },
+            ))
+            .into(),
+        );
+        if let Some(toolchain) = &self.toolchain_report {
+            items.push(
+                widget::text(format!(
+                    "Toolchain: {} · {}",
+                    toolchain.rustc.summary_line(),
+                    toolchain.cargo.summary_line()
+                ))
+                .into(),
+            );
+        }
+        items.push(
+            widget::text(
+                "Importing opens the folder as a RustyIDE project space. \
+             Nothing in the tree changes except the additions you tick:",
+            )
+            .into(),
+        );
+        if !report.has_forms_dir {
+            items.push(
+                widget::row(vec![
+                    widget::checkbox(self.import_create_forms)
+                        .on_toggle(Message::ImportCreateFormsToggled)
+                        .into(),
+                    widget::text("Create forms/ for designer forms")
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .spacing(8)
+                .into(),
+            );
+        }
+        if !report.is_git_repo {
+            items.push(
+                widget::row(vec![
+                    widget::checkbox(self.import_git_init)
+                        .on_toggle(Message::ImportGitInitToggled)
+                        .into(),
+                    widget::text("Initialise a git repository (git init)")
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .spacing(8)
+                .into(),
+            );
+        }
+        widget::dialog::dialog()
+            .title("Import Project")
+            .control(widget::column(items).spacing(8))
+            .primary_action(
+                widget::button::suggested("Import and Open").on_press(Message::ImportConfirm),
+            )
+            .secondary_action(widget::button::text("Cancel").on_press(Message::ImportCancel))
+            .max_width(560.0)
+            .into()
+    }
+}
+
 impl Application for App {
     type Executor = cosmic::executor::Default;
     type Flags = ();
@@ -6217,6 +7412,26 @@ impl Application for App {
             np_kind: ProjectKind::Graphical,
             np_location: String::new(),
             open_path: String::new(),
+            wizard_step: 0,
+            wizard_options: ProjectOptions::default(),
+            wizard_first_check: true,
+            toolchain_report: None,
+            wizard_error: None,
+            import_report: None,
+            import_create_forms: true,
+            import_git_init: false,
+            import_path: String::new(),
+            import_error: None,
+            save_as_path: String::new(),
+            show_save_as_fallback: false,
+            show_quit_dialog: false,
+            editor_undo: Vec::new(),
+            editor_redo: Vec::new(),
+            editor_edit_run: false,
+            find_open: false,
+            find_query: String::new(),
+            find_case_sensitive: false,
+            find_index: 0,
         };
         // IDE settings (Settings round; the file and its
         // rules date from the icon round): loaded once. A
@@ -6301,44 +7516,39 @@ impl Application for App {
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
-        // Interface mockup titlebar, adapted: the mockup's
-        // File/Edit/View/Run/Help menu has no dropdowns behind
-        // it in the real app, so the real actions sit here
-        // instead — short labels, left side only. Build/Debug/
-        // Package/Stop/Designer/Run moved to header_end
-        // (mockup: Designer + Run at the right), which is what
-        // un-squeezes the centre file tabs at ~1024px (Joel's
-        // grey-disc screenshot, 2026-12-13).
-        let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading("RustyIDE").into()];
-        for (label, message, _) in Self::header_start_items() {
-            items.push(
-                widget::button::text(label)
-                    .padding([6, 8])
-                    .on_press(message)
-                    .into(),
-            );
-        }
-        items
+        // Interface mockup titlebar (menu round): the mockup's
+        // plain File/Edit/View labels are real dropdowns now —
+        // native libcosmic menu widget, mockup add-menu card
+        // proportions (260px, 36px rows). The old New/Open/
+        // Save header buttons are gone: those actions live in
+        // File, and three short menu labels take less width
+        // than three buttons, so centre tabs keep their room
+        // at ~1024px (grey-disc fix preserved). Run/Help from
+        // the mockup are not faked — Build/Debug/Package/
+        // Designer/Run are real header buttons on the right.
+        vec![
+            widget::text::heading("RustyIDE").into(),
+            self.menu_bar_view(),
+        ]
     }
 
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
-        // Mockup right side: Designer (outline) + ▶ Run
-        // (primary), with Build/Debug/Package/Stop before
-        // them. libcosmic appends window controls after these.
-        let running = self.running.is_some() || self.dap_status.is_active();
-        Self::header_end_items(running)
+        // Mockup right side: Build/Debug/Package/Designer,
+        // then the single Run/Stop toggle. libcosmic appends
+        // window controls after these.
+        let mut items: Vec<Element<'_, Message>> = Self::header_end_items()
             .into_iter()
-            .map(|(label, message, suggested)| {
-                let button = if suggested {
-                    widget::button::suggested(label)
-                } else if label == "Designer" {
+            .map(|(label, message)| {
+                let button = if label == "Designer" {
                     widget::button::standard(label)
                 } else {
                     widget::button::text(label)
                 };
                 button.padding([6, 10]).on_press(message).into()
             })
-            .collect()
+            .collect();
+        items.push(self.run_stop_button());
+        items
     }
 
     /// File tabs in the title bar (interface mockup): `rs`
@@ -6421,68 +7631,28 @@ impl Application for App {
         items
     }
 
-    /// New Project dialog, as a real modal overlay centred over the
-    /// window (libcosmic `Application::dialog`, rendered as a modal
-    /// popover by the app shell). It used to be an in-flow card at
-    /// the top of `view()`: it stole ~250px of vertical space, its
-    /// full-width container showed as a big empty rectangle, and the
-    /// middle row + fixed bottom panel then overlapped after
-    /// maximise -> un-maximise (2026-12-08). As an overlay it takes
-    /// no space out of the layout at all, and closing it returns
-    /// the IDE to its full layout at the current window size.
+    /// Modal dialogs, in priority order: Settings, Quit guard,
+    /// New Project wizard, Import Project, Save As fallback.
+    /// All are libcosmic `Application::dialog` overlays —
+    /// never in-flow, so opening one cannot squeeze the IDE
+    /// underneath (2026-12-08 lesson).
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
         if self.show_settings_dialog {
             return Some(self.settings_dialog());
         }
-        if !self.show_new_dialog {
-            return None;
+        if self.show_quit_dialog {
+            return Some(self.quit_dialog());
         }
-        let kind_row: Element<'_, Message> = widget::row(
-            ProjectKind::all()
-                .iter()
-                .map(|k| {
-                    widget::button::standard(k.label())
-                        .on_press(Message::NewProjectKindSelected(*k))
-                        .into()
-                })
-                .collect::<Vec<Element<'_, Message>>>(),
-        )
-        .spacing(8)
-        .into();
-        let name_row: Element<'_, Message> = widget::row(vec![
-            widget::text("Name:").into(),
-            widget::text_input("hello-world", self.np_name.as_str())
-                .on_input(Message::NewProjectNameChanged)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(8)
-        .into();
-        let location_row: Element<'_, Message> = widget::row(vec![
-            widget::text("Location:").into(),
-            widget::text_input("~/workspace/rustide/examples", self.np_location.as_str())
-                .on_input(Message::NewProjectLocationChanged)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(8)
-        .into();
-        Some(
-            widget::dialog::dialog()
-                .title("New Project")
-                .control(widget::text(format!("Template: {}", self.np_kind.label())))
-                .control(kind_row)
-                .control(name_row)
-                .control(location_row)
-                .primary_action(
-                    widget::button::standard("Create").on_press(Message::NewProjectCreate),
-                )
-                .secondary_action(
-                    widget::button::text("Cancel").on_press(Message::NewProjectCancel),
-                )
-                .max_width(520.0)
-                .into(),
-        )
+        if self.show_new_dialog {
+            return Some(self.wizard_dialog());
+        }
+        if self.import_report.is_some() || self.import_error.is_some() {
+            return Some(self.import_dialog());
+        }
+        if self.show_save_as_fallback {
+            return Some(self.save_as_dialog());
+        }
+        None
     }
 
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
@@ -6595,91 +7765,17 @@ impl Application for App {
                     ..
                 }) = *ev
                 {
-                    match key {
-                        // F5: Continue when paused at a
-                        // breakpoint, plain Run otherwise. While
-                        // the debuggee runs, F5 does nothing —
-                        // it is already running; Pause (or a
-                        // breakpoint) stops it.
-                        keyboard::Key::Named(keyboard::key::Named::F5) => {
-                            if matches!(self.dap_status, DapStatus::Paused { .. }) {
-                                self.dap_continue();
-                            } else if !self.dap_status.is_active() {
-                                self.run_project();
-                            }
-                        }
-                        // Step Over (F10) / Step Into (F11) /
-                        // Step Out (Shift+F11) — only while
-                        // paused at a breakpoint.
-                        keyboard::Key::Named(keyboard::key::Named::F10)
-                            if matches!(self.dap_status, DapStatus::Paused { .. }) =>
-                        {
-                            self.dap_step_over();
-                        }
-                        keyboard::Key::Named(keyboard::key::Named::F11)
-                            if matches!(self.dap_status, DapStatus::Paused { .. }) =>
-                        {
-                            if modifiers.shift() {
-                                self.dap_step_out();
-                            } else {
-                                self.dap_step_into();
-                            }
-                        }
-                        // Delete a form control — designer
-                        // window only (the form is not visible
-                        // in the main window, and the Delete key
-                        // there belongs to the editor).
-                        keyboard::Key::Named(keyboard::key::Named::Delete)
-                            if Some(id) == self.designer_window =>
-                        {
-                            if let Some(id) = self.selected_control.take() {
-                                if let Some(form) = &mut self.form {
-                                    form.remove_control(&id);
-                                    self.form_dirty = true;
-                                    self.log(format!("Deleted control {id}."));
-                                }
-                            }
-                        }
-                        // Autocomplete: Escape closes the
-                        // completion panel (the editor itself
-                        // turns Escape into Unfocus, which emits
-                        // no editor action, so this is the only
-                        // place it can be caught).
-                        keyboard::Key::Named(keyboard::key::Named::Escape)
-                            if self.completion_open =>
-                        {
-                            self.completion_dismiss();
-                        }
-                        // Flex undo/redo (Milestone 3). Known limit:
-                        // this listener sees the keystroke even when
-                        // a text input has focus — the full
-                        // focus-aware routing (spec section 15,
-                        // `listen_with` + event status) is a later
-                        // milestone. The Undo/Redo buttons are the
-                        // safe path while typing in the inspector.
-                        keyboard::Key::Character(c)
-                            if modifiers.command()
-                                && Some(id) == self.designer_window
-                                && self.designer_active == DesignerActive::Flex =>
-                        {
-                            let changed = if c.as_str() == "z" && !modifiers.shift() {
-                                self.flex_history.undo(&mut self.flex_schema.root)
-                            } else if c.as_str() == "z" || c.as_str() == "y" {
-                                self.flex_history.redo(&mut self.flex_schema.root)
-                            } else {
-                                false
-                            };
-                            if changed {
-                                self.flex_mark_dirty();
-                            }
-                        }
-                        _ => {}
-                    }
+                    return self.handle_key(id, key, modifiers);
                 }
                 Task::none()
             }
             Message::NewProjectDialog => {
                 self.show_new_dialog = true;
+                self.wizard_step = 0;
+                self.wizard_error = None;
+                // Detect the real toolchain now so step 3 is
+                // ready (four --version runs + rustup list).
+                self.toolchain_report = Some(detect_toolchain());
                 if self.np_location.is_empty() {
                     if let Some(p) = &self.project {
                         if let Some(parent) = p.path.parent() {
@@ -6690,7 +7786,10 @@ impl Application for App {
                 Task::none()
             }
             Message::NewProjectCancel => {
+                // Cancel creates nothing, at any step.
                 self.show_new_dialog = false;
+                self.wizard_step = 0;
+                self.wizard_error = None;
                 Task::none()
             }
             Message::NewProjectNameChanged(v) => {
@@ -6706,23 +7805,28 @@ impl Application for App {
                 Task::none()
             }
             Message::NewProjectCreate => {
-                let location = if self.np_location.trim().is_empty() {
-                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-                    PathBuf::from(home)
-                        .join("workspace")
-                        .join("rustide")
-                        .join("examples")
-                } else {
-                    PathBuf::from(self.np_location.trim())
-                };
-                match scaffold_project(&self.np_name, self.np_kind, &location) {
+                let location = self.wizard_location();
+                match scaffold_project_with_options(
+                    &self.np_name,
+                    self.np_kind,
+                    &location,
+                    &self.wizard_options.clone(),
+                ) {
                     Ok(project) => {
                         let path = project.path.clone();
                         self.show_new_dialog = false;
+                        self.wizard_step = 0;
+                        self.wizard_error = None;
                         self.np_name.clear();
-                        self.open_project(path)
+                        self.log(format!("Created project {}", path.display()));
+                        let task = self.open_project(path);
+                        if self.wizard_first_check {
+                            self.spawn_cargo(&["check"], "cargo check (first build)");
+                        }
+                        task
                     }
                     Err(e) => {
+                        self.wizard_error = Some(format!("Cannot create project: {e}"));
                         self.log(format!("Cannot create project: {e}"));
                         Task::none()
                     }
@@ -6787,40 +7891,386 @@ impl Application for App {
                 }
                 Task::none()
             }
-            Message::Build => {
-                self.spawn_cargo(&["check"], "cargo check");
-                Task::none()
-            }
-            Message::Run => {
-                self.run_project();
-                Task::none()
-            }
-            Message::Stop => {
-                // Stop ends a plain run, a debug session, and a
-                // profile session. `stop_run` no longer logs
-                // "Nothing is running" itself, so Stop decides
-                // what to say.
-                let was_debugging = self.dap_status.is_active();
-                self.dap_stop();
-                // Profiling: set the worker's kill switch. The
-                // program is killed and the samples collected so
-                // far still come back as the report — that is
-                // how a long-running app gets profiled.
-                let was_profiling = self.profile_running;
-                if let Some(stop) = &self.profile_stop {
-                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.log("Stopping the profile — the program will be killed and the hot spots so far shown.");
+            Message::SaveAsDialog => {
+                if self.editor_path.is_none() {
+                    self.log("Save As: no file is open in the editor.");
+                    return Task::none();
                 }
-                if !self.stop_run() && !was_debugging && !was_profiling {
-                    if self.package_busy {
-                        // The assembly worker is short and has
-                        // no kill switch; say so instead of
-                        // pretending Stop did something.
-                        self.log("Packaging is assembling the .deb — it will finish on its own.");
-                    } else {
-                        self.log("Nothing is running.");
+                let file_name = self
+                    .editor_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "untitled.rs".to_string());
+                cosmic::task::future(async move {
+                    use cosmic::dialog::file_chooser;
+                    let dialog = file_chooser::save::Dialog::new()
+                        .title("Save file as".to_string())
+                        .file_name(file_name);
+                    match dialog.save_file().await {
+                        Ok(response) => match response.url().and_then(|u| u.to_file_path().ok()) {
+                            Some(path) => {
+                                Message::SaveAsPicked(Some(path.to_string_lossy().into_owned()))
+                            }
+                            None => Message::SaveAsFailed(
+                                "the picker did not return a local path".to_string(),
+                            ),
+                        },
+                        Err(file_chooser::Error::Cancelled) => Message::SaveAsPicked(None),
+                        Err(why) => Message::SaveAsFailed(format!("{why}")),
+                    }
+                })
+            }
+            Message::SaveAsPicked(picked) => {
+                self.show_save_as_fallback = false;
+                if let Some(path) = picked {
+                    self.save_as_to(PathBuf::from(path));
+                }
+                Task::none()
+            }
+            Message::SaveAsFailed(why) => {
+                self.log(format!(
+                    "Save As picker failed: {why} — type a path instead."
+                ));
+                self.save_as_path = self
+                    .editor_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.show_save_as_fallback = true;
+                Task::none()
+            }
+            Message::SaveAsPathChanged(v) => {
+                self.save_as_path = v;
+                Task::none()
+            }
+            Message::SaveAsPathSubmit => {
+                let path = self.save_as_path.trim().to_string();
+                if path.is_empty() {
+                    self.log("Save As: type a path first.");
+                } else {
+                    self.show_save_as_fallback = false;
+                    self.save_as_to(PathBuf::from(path));
+                }
+                Task::none()
+            }
+            Message::ImportProjectDialog => cosmic::task::future(async move {
+                use cosmic::dialog::file_chooser;
+                let dialog = file_chooser::open::Dialog::new().title("Import project folder");
+                match dialog.open_folder().await {
+                    Ok(response) => match response.url().to_file_path() {
+                        Ok(path) => {
+                            Message::ImportProjectPicked(Some(path.to_string_lossy().into_owned()))
+                        }
+                        Err(()) => Message::ImportProjectFailed(format!(
+                            "{} is not a local folder",
+                            response.url()
+                        )),
+                    },
+                    Err(file_chooser::Error::Cancelled) => Message::ImportProjectPicked(None),
+                    Err(why) => Message::ImportProjectFailed(format!("{why}")),
+                }
+            }),
+            Message::ImportProjectPicked(picked) => {
+                if let Some(path) = picked {
+                    self.import_error = None;
+                    self.import_report = Some(inspect_import(&PathBuf::from(path)));
+                    self.import_create_forms = true;
+                    self.import_git_init = false;
+                    if self.toolchain_report.is_none() {
+                        self.toolchain_report = Some(detect_toolchain());
                     }
                 }
+                Task::none()
+            }
+            Message::ImportProjectFailed(why) => {
+                self.import_error = Some(format!(
+                    "Import picker failed: {why} — type a folder path instead."
+                ));
+                Task::none()
+            }
+            Message::ImportPathChanged(v) => {
+                self.import_path = v;
+                Task::none()
+            }
+            Message::ImportPathSubmit => {
+                let path = self.import_path.trim().to_string();
+                if path.is_empty() {
+                    self.import_error = Some("Type a folder path first.".to_string());
+                } else {
+                    self.import_error = None;
+                    self.import_report = Some(inspect_import(&PathBuf::from(path)));
+                    self.import_create_forms = true;
+                    self.import_git_init = false;
+                    if self.toolchain_report.is_none() {
+                        self.toolchain_report = Some(detect_toolchain());
+                    }
+                }
+                Task::none()
+            }
+            Message::ImportCreateFormsToggled(v) => {
+                self.import_create_forms = v;
+                Task::none()
+            }
+            Message::ImportGitInitToggled(v) => {
+                self.import_git_init = v;
+                Task::none()
+            }
+            Message::ImportConfirm => {
+                let Some(report) = self.import_report.take() else {
+                    return Task::none();
+                };
+                let options = ImportOptions {
+                    create_forms_dir: self.import_create_forms,
+                    git_init: self.import_git_init,
+                };
+                match apply_import(&report, options) {
+                    Ok(done) => {
+                        for line in done {
+                            self.log(line);
+                        }
+                        self.log(format!("Imported project {}", report.path.display()));
+                        self.open_project(report.path)
+                    }
+                    Err(e) => {
+                        self.log(format!("Import failed: {e}"));
+                        self.import_report = Some(report);
+                        Task::none()
+                    }
+                }
+            }
+            Message::ImportCancel => {
+                self.import_report = None;
+                self.import_error = None;
+                Task::none()
+            }
+            Message::Quit => {
+                if self.has_unsaved_changes() {
+                    self.show_quit_dialog = true;
+                    Task::none()
+                } else {
+                    cosmic::iced::exit()
+                }
+            }
+            Message::QuitSaveAndQuit => {
+                self.show_quit_dialog = false;
+                self.save_form();
+                // Save every dirty tab, not just the active one.
+                let dirty = self.dirty_files();
+                for path in dirty {
+                    if Some(&path) == self.editor_path.as_ref() {
+                        self.save_code();
+                    } else if let Some((text, _)) = self.file_texts.get(&path) {
+                        match fs::write(&path, text) {
+                            Ok(()) => {
+                                if let Some(entry) = self.file_texts.get_mut(&path) {
+                                    entry.1 = false;
+                                }
+                                self.log(format!("Saved {}", path.display()));
+                            }
+                            Err(e) => {
+                                self.log(format!("Cannot save {}: {e}", path.display()));
+                            }
+                        }
+                    }
+                }
+                if self.has_unsaved_changes() {
+                    self.log("Some files could not be saved — not quitting.");
+                    Task::none()
+                } else {
+                    cosmic::iced::exit()
+                }
+            }
+            Message::QuitDiscardAndQuit => {
+                self.show_quit_dialog = false;
+                cosmic::iced::exit()
+            }
+            Message::QuitCancel => {
+                self.show_quit_dialog = false;
+                Task::none()
+            }
+            Message::WizardBack => {
+                self.wizard_step = self.wizard_step.saturating_sub(1);
+                self.wizard_error = None;
+                Task::none()
+            }
+            Message::WizardNext => {
+                if self.wizard_step == 0 && self.np_name.trim().is_empty() {
+                    self.wizard_error = Some("Give the project a name first.".to_string());
+                } else {
+                    self.wizard_step = (self.wizard_step + 1).min(3);
+                    self.wizard_error = None;
+                }
+                Task::none()
+            }
+            Message::WizardGitInitToggled(v) => {
+                self.wizard_options.git_init = v;
+                Task::none()
+            }
+            Message::WizardReadmeToggled(v) => {
+                self.wizard_options.readme = v;
+                Task::none()
+            }
+            Message::WizardLicenseSelected(license) => {
+                self.wizard_options.license = license;
+                Task::none()
+            }
+            Message::WizardToolchainSelected(channel) => {
+                self.wizard_options.toolchain_channel = channel;
+                Task::none()
+            }
+            Message::WizardFirstCheckToggled(v) => {
+                self.wizard_first_check = v;
+                Task::none()
+            }
+            Message::EditUndo => {
+                self.editor_undo();
+                Task::none()
+            }
+            Message::EditRedo => {
+                self.editor_redo();
+                Task::none()
+            }
+            Message::EditCut => {
+                if let Some(selection) = self.editor.selection().filter(|s| !s.is_empty()) {
+                    self.editor_push_undo(false);
+                    self.editor
+                        .perform(EditorAction::Edit(EditorEdit::Backspace));
+                    self.editor_dirty = true;
+                    self.outline_dirty = true;
+                    cosmic::iced::clipboard::write(selection)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::EditCopy => {
+                if let Some(selection) = self.editor.selection().filter(|s| !s.is_empty()) {
+                    cosmic::iced::clipboard::write(selection)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::EditPaste => cosmic::iced::clipboard::read()
+                .map(|text| cosmic::Action::App(Message::EditPasteText(text))),
+            Message::EditPasteText(text) => {
+                match text {
+                    Some(text) if !text.is_empty() => {
+                        self.editor_push_undo(false);
+                        self.editor.perform(EditorAction::Edit(EditorEdit::Paste(
+                            std::sync::Arc::new(text),
+                        )));
+                        self.editor_dirty = true;
+                        self.outline_dirty = true;
+                    }
+                    _ => self.log("Paste: the clipboard is empty."),
+                }
+                Task::none()
+            }
+            Message::EditSelectAll => {
+                self.editor.perform(EditorAction::SelectAll);
+                Task::none()
+            }
+            Message::FindOpen => {
+                // Find lives in the editor: bring it forward.
+                self.sidebar = Sidebar::Explorer;
+                self.explorer_collapsed = false;
+                self.find_open = true;
+                if let Some(selection) = self.editor.selection().filter(|s| !s.is_empty()) {
+                    if !selection.contains('\n') {
+                        self.find_query = selection;
+                    }
+                }
+                let matches = self.current_find_matches();
+                self.find_index = 0;
+                if !matches.is_empty() {
+                    self.find_jump(0);
+                }
+                cosmic::iced::widget::operation::focus(WidgetId::new(FIND_INPUT_ID))
+            }
+            Message::FindChanged(v) => {
+                self.find_query = v;
+                self.find_index = 0;
+                if !self.current_find_matches().is_empty() {
+                    self.find_jump(0);
+                }
+                Task::none()
+            }
+            Message::FindNext => {
+                let count = self.current_find_matches().len();
+                if count > 0 {
+                    self.find_jump((self.find_index + 1) % count);
+                }
+                Task::none()
+            }
+            Message::FindPrevious => {
+                let count = self.current_find_matches().len();
+                if count > 0 {
+                    self.find_jump((self.find_index + count - 1) % count);
+                }
+                Task::none()
+            }
+            Message::FindClose => {
+                self.find_open = false;
+                cosmic::iced::widget::operation::focus(WidgetId::new(CODE_EDITOR_ID))
+            }
+            Message::FindCaseToggled(v) => {
+                self.find_case_sensitive = v;
+                self.find_index = 0;
+                if !self.current_find_matches().is_empty() {
+                    self.find_jump(0);
+                }
+                Task::none()
+            }
+            Message::ViewZoomIn => {
+                let size = (self.settings.editor_font_size + 1).min(settings::EDITOR_FONT_SIZE_MAX);
+                self.settings.editor_font_size = size;
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::ViewZoomOut => {
+                let size = self
+                    .settings
+                    .editor_font_size
+                    .saturating_sub(1)
+                    .max(settings::EDITOR_FONT_SIZE_MIN);
+                self.settings.editor_font_size = size;
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::ViewZoomReset => {
+                self.settings.editor_font_size = settings::EDITOR_FONT_SIZE_DEFAULT;
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::ViewToggleMaximize => match self.core.main_window_id() {
+                Some(id) => cosmic::iced::window::toggle_maximize(id),
+                None => Task::none(),
+            },
+            Message::RunStopToggle => {
+                // One button, both functions (Joel): red Stop
+                // while anything runs — plain run, debug
+                // session, or profiling — green-hover Run idle.
+                // Paused at a breakpoint, F5 continues (see the
+                // keyboard arm); clicking Stop still stops.
+                if self.run_stop_active() {
+                    self.stop_everything();
+                } else {
+                    self.run_project();
+                }
+                Task::none()
+            }
+            Message::SettingsShowToolboxToggled(v) => {
+                self.settings.show_toolbox = v;
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::SettingsShowPropertiesToggled(v) => {
+                self.settings.show_properties = v;
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::Build => {
+                self.spawn_cargo(&["check"], "cargo check");
                 Task::none()
             }
             Message::Debug => {
@@ -8661,6 +10111,7 @@ impl Application for App {
                         EditorAction::Edit(EditorEdit::Insert(c))
                             if c.is_alphanumeric() || *c == '_' =>
                         {
+                            self.editor_push_undo(true);
                             self.editor.perform(action);
                             self.editor_dirty = true;
                             self.outline_dirty = true;
@@ -8669,6 +10120,7 @@ impl Application for App {
                         }
                         EditorAction::Edit(EditorEdit::Backspace)
                         | EditorAction::Edit(EditorEdit::Delete) => {
+                            self.editor_push_undo(true);
                             self.editor.perform(action);
                             self.editor_dirty = true;
                             self.outline_dirty = true;
@@ -8686,8 +10138,23 @@ impl Application for App {
                     &action,
                     EditorAction::Edit(EditorEdit::Insert(c)) if *c == '.' || *c == ':'
                 );
-                self.editor.perform(action);
-                self.editor_dirty = true;
+                // Undo snapshot before any edit; typing runs
+                // coalesce, cursor moves break the run and do
+                // not dirty the buffer.
+                if action.is_edit() {
+                    let coalesce = matches!(
+                        action,
+                        EditorAction::Edit(EditorEdit::Insert(_))
+                            | EditorAction::Edit(EditorEdit::Backspace)
+                            | EditorAction::Edit(EditorEdit::Delete)
+                    );
+                    self.editor_push_undo(coalesce);
+                    self.editor.perform(action);
+                    self.editor_dirty = true;
+                } else {
+                    self.editor_edit_run = false;
+                    self.editor.perform(action);
+                }
                 self.outline_dirty = true;
                 if trigger_char {
                     self.completion_maybe_trigger();
@@ -8904,7 +10371,18 @@ impl Application for App {
                 None,
             ),
             rail_button("design", Message::ToggleDesignerWindow, false, None),
-            rail_button("run", Message::Run, false, None),
+            // Same Run/Stop toggle as the header button: play
+            // icon idle, stop icon while anything runs.
+            rail_button(
+                if self.run_stop_active() {
+                    "stop"
+                } else {
+                    "run"
+                },
+                Message::RunStopToggle,
+                self.run_stop_active(),
+                None,
+            ),
             widget::Space::new().height(Length::Fill).into(),
             rail_button("settings", Message::SettingsOpen, false, None),
         ])
@@ -9069,6 +10547,7 @@ impl App {
         let bytes: &[u8] = match name {
             "design" => include_bytes!("../assets/icons/layout.svg"),
             "run" => include_bytes!("../assets/icons/play.svg"),
+            "stop" => include_bytes!("../assets/icons/stop.svg"),
             "git" => include_bytes!("../assets/icons/git-branch.svg"),
             "database" => include_bytes!("../assets/icons/database.svg"),
             "icon" => include_bytes!("../assets/icons/image.svg"),
@@ -9211,6 +10690,16 @@ impl App {
             "Designer grid snap (20-unit dotted grid)",
             settings.designer_grid_snap,
             Message::SettingsGridSnapToggled,
+        ));
+        items.push(toggle_row(
+            "Designer Toolbox column",
+            settings.show_toolbox,
+            Message::SettingsShowToolboxToggled,
+        ));
+        items.push(toggle_row(
+            "Designer Properties column",
+            settings.show_properties,
+            Message::SettingsShowPropertiesToggled,
         ));
 
         // --- AI ---
@@ -13184,9 +14673,18 @@ impl App {
                 self.properties_view(),
             )
         };
-        let body = widget::row(vec![left, centre, right])
-            .spacing(0)
-            .height(Length::Fill);
+        // View menu / Settings panel toggles: Toolbox and
+        // Properties columns hide independently; canvas takes
+        // the freed width.
+        let mut body_items: Vec<Element<'_, Message>> = Vec::new();
+        if self.settings.show_toolbox {
+            body_items.push(left);
+        }
+        body_items.push(centre);
+        if self.settings.show_properties {
+            body_items.push(right);
+        }
+        let body = widget::row(body_items).spacing(0).height(Length::Fill);
 
         // Designer status bar: control count + sync state.
         let (count_label, sync_label) = if flex_active {
@@ -13390,8 +14888,71 @@ impl App {
                 "saved"
             }
         );
-        let mut column_items: Vec<Element<'_, Message>> =
-            vec![widget::TextEditor::new(&self.editor)
+        let mut column_items: Vec<Element<'_, Message>> = Vec::new();
+        // Find bar (Edit > Find / Ctrl+F): query, n of m,
+        // previous/next, case toggle, close. Matches are
+        // selected in the editor (the pinned editor has no
+        // match-highlight API — selection is the highlight).
+        {
+            // The container slot is always present (empty row
+            // when closed): inserting the bar above the editor
+            // would shift the editor's tree position and leave
+            // stateless-state nodes after diff (tree regression
+            // test caught exactly that).
+            let palette = self.palette();
+            let matches = self.current_find_matches();
+            let count_label = if self.find_query.is_empty() {
+                "Type to search".to_string()
+            } else if matches.is_empty() {
+                "No matches".to_string()
+            } else {
+                format!(
+                    "{} of {}",
+                    self.find_index.min(matches.len() - 1) + 1,
+                    matches.len()
+                )
+            };
+            let find_row: Element<'_, Message> = if self.find_open {
+                widget::row(vec![
+                    widget::text("Find").into(),
+                    widget::text_input("Search current file", self.find_query.as_str())
+                        .id(WidgetId::new(FIND_INPUT_ID))
+                        .on_input(Message::FindChanged)
+                        .width(Length::Fixed(240.0))
+                        .into(),
+                    widget::text(count_label).into(),
+                    widget::button::text("↑")
+                        .on_press_maybe((!matches.is_empty()).then_some(Message::FindPrevious))
+                        .into(),
+                    widget::button::text("↓")
+                        .on_press_maybe((!matches.is_empty()).then_some(Message::FindNext))
+                        .into(),
+                    widget::checkbox(self.find_case_sensitive)
+                        .on_toggle(Message::FindCaseToggled)
+                        .into(),
+                    widget::text("Case").into(),
+                    widget::button::text("✕")
+                        .on_press(Message::FindClose)
+                        .into(),
+                ])
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center)
+                .into()
+            } else {
+                widget::row(Vec::<Element<'_, Message>>::new()).into()
+            };
+            column_items.push(
+                widget::container(find_row)
+                    .padding(if self.find_open { [6, 8] } else { [0, 0] })
+                    .width(Length::Fill)
+                    .class(cosmic::theme::Container::custom(move |_theme| {
+                        surface_style(palette, palette.surface, 7.0, true)
+                    }))
+                    .into(),
+            );
+        }
+        column_items.push(
+            widget::TextEditor::new(&self.editor)
                 .id(WidgetId::new(CODE_EDITOR_ID))
                 // Context menu OFF, deliberately: pinned
                 // libcosmic's TextEditor wrapper delegates id()
@@ -13434,7 +14995,8 @@ impl App {
                 })
                 .padding(8)
                 .height(Length::Fill)
-                .into()];
+                .into(),
+        );
         // Autocomplete panel (backlog round 1): a list under
         // the editor, not a cursor-anchored popup — the pinned
         // text editor exposes no cursor pixel position, so a
@@ -13514,32 +15076,21 @@ impl App {
     /// centre and the heading on the left.)
     const HEADER_TITLE: &str = "";
 
-    /// Header actions split start/end (mockup resemblance
-    /// round): New/Open/Save left, Build/Debug/Package/Stop/
-    /// Designer/▶Run right, file tabs in the centre between
-    /// them. Pure functions so order is unit-testable. The
-    /// "RustyIDE" heading is NOT in these lists — it is the
-    /// first element of `header_start()`.
-    fn header_start_items() -> [(&'static str, Message, bool); 3] {
-        [
-            ("New", Message::NewProjectDialog, false),
-            ("Open", Message::OpenFolderDialog, false),
-            ("Save", Message::Save, false),
-        ]
+    /// Menu roots in header_start, in mockup order. New/Open/
+    /// Save header buttons retired into the File menu.
+    fn header_menu_roots() -> [&'static str; 3] {
+        ["File", "Edit", "View"]
     }
 
-    fn header_end_items(running: bool) -> [(&'static str, Message, bool); 6] {
+    /// Header-end buttons before the Run/Stop toggle. There
+    /// is deliberately no Stop entry: the toggle button is
+    /// the only Run/Stop control (Joel, menu round).
+    fn header_end_items() -> [(&'static str, Message); 4] {
         [
-            ("Build", Message::Build, false),
-            ("Debug", Message::Debug, false),
-            ("Package", Message::Package, false),
-            ("Stop", Message::Stop, false),
-            ("Designer", Message::ToggleDesignerWindow, false),
-            (
-                if running { "Running…" } else { "▶ Run" },
-                Message::Run,
-                true,
-            ),
+            ("Build", Message::Build),
+            ("Debug", Message::Debug),
+            ("Package", Message::Package),
+            ("Designer", Message::ToggleDesignerWindow),
         ]
     }
 
@@ -14084,9 +15635,15 @@ impl App {
                         widget::button::text("Pause")
                             .on_press_maybe(running.then_some(Message::DebugPause))
                             .into(),
-                        widget::button::text("Stop")
-                            .on_press_maybe(active.then_some(Message::Stop))
-                            .into(),
+                        // No Stop button here: the header
+                        // Run/Stop toggle (red while debugging)
+                        // ends the session (Joel, menu round).
+                        widget::text(if active {
+                            "■ Stop in the header ends the session"
+                        } else {
+                            ""
+                        })
+                        .into(),
                     ])
                     .spacing(8)
                     .into(),
@@ -14189,9 +15746,15 @@ impl App {
                         widget::button::suggested("Build & profile")
                             .on_press_maybe(can_start.then_some(Message::ProfileStart))
                             .into(),
-                        widget::button::text("Stop & show results")
-                            .on_press_maybe(self.profile_running.then_some(Message::Stop))
-                            .into(),
+                        // No separate Stop: the header Run/Stop
+                        // toggle (red while profiling) stops and
+                        // shows the results (Joel, menu round).
+                        widget::text(if self.profile_running {
+                            "■ Stop in the header ends it & shows results"
+                        } else {
+                            ""
+                        })
+                        .into(),
                     ])
                     .spacing(8)
                     .into(),
@@ -14668,37 +16231,23 @@ mod tests {
 
     #[test]
     fn header_shows_rustyide_exactly_once_on_the_left() {
-        // Mockup resemblance round: actions split start/end so
-        // centre tabs keep their width. The centre title stays
-        // empty and neither list contains the name — the single
-        // "RustyIDE" is the heading in header_start().
+        // Menu round: File/Edit/View dropdowns replace the
+        // New/Open/Save buttons; header end is Build/Debug/
+        // Package/Designer + the one Run/Stop toggle. No
+        // separate Stop control exists in either list, and
+        // the centre title stays empty (single "RustyIDE").
         assert!(App::HEADER_TITLE.is_empty());
-        let start: Vec<&str> = App::header_start_items()
+        assert_eq!(App::header_menu_roots(), ["File", "Edit", "View"]);
+        let end: Vec<&str> = App::header_end_items()
             .iter()
-            .map(|(label, _, _)| *label)
+            .map(|(label, _)| *label)
             .collect();
-        assert_eq!(start, ["New", "Open", "Save"]);
-        let end: Vec<&str> = App::header_end_items(false)
-            .iter()
-            .map(|(label, _, _)| *label)
-            .collect();
-        assert_eq!(
-            end,
-            ["Build", "Debug", "Package", "Stop", "Designer", "▶ Run"]
-        );
-        assert!(!start.contains(&"RustyIDE") && !end.contains(&"RustyIDE"));
-        // While running, only the Run label changes. Run is the
-        // suggested (accent) button; the rest are plain.
-        let running = App::header_end_items(true);
-        assert_eq!(running[5].0, "Running…");
-        assert!(matches!(running[5].1, Message::Run));
-        assert!(running[5].2);
+        assert_eq!(end, ["Build", "Debug", "Package", "Designer"]);
+        assert!(!end.contains(&"Stop") && !end.contains(&"RustyIDE"));
         assert!(matches!(
-            App::header_start_items()[0].1,
-            Message::NewProjectDialog
+            App::header_end_items()[3].1,
+            Message::ToggleDesignerWindow
         ));
-        assert!(matches!(running[4].1, Message::ToggleDesignerWindow));
-        assert!(!running[4].2);
     }
 
     #[test]
@@ -14975,6 +16524,26 @@ mod tests {
             np_kind: ProjectKind::Graphical,
             np_location: String::new(),
             open_path: String::new(),
+            wizard_step: 0,
+            wizard_options: ProjectOptions::default(),
+            wizard_first_check: true,
+            toolchain_report: None,
+            wizard_error: None,
+            import_report: None,
+            import_create_forms: true,
+            import_git_init: false,
+            import_path: String::new(),
+            import_error: None,
+            save_as_path: String::new(),
+            show_save_as_fallback: false,
+            show_quit_dialog: false,
+            editor_undo: Vec::new(),
+            editor_redo: Vec::new(),
+            editor_edit_run: false,
+            find_open: false,
+            find_query: String::new(),
+            find_case_sensitive: false,
+            find_index: 0,
         }
     }
 
@@ -15492,7 +17061,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         app.profile_running = true;
         app.profile_stop = Some(stop.clone());
-        let _ = app.update(Message::Stop);
+        let _ = app.update(Message::RunStopToggle);
         assert!(stop.load(std::sync::atomic::Ordering::Relaxed));
     }
 
@@ -16061,6 +17630,289 @@ mod tests {
         assert!(bad.is_empty(), "stateless-state nodes after diff: {bad:?}");
     }
 
+    // --- Menu round: File/Edit/View, wizard, Find, Run/Stop ---
+
+    #[test]
+    fn menu_actions_map_to_real_messages() {
+        use cosmic::widget::menu::action::MenuAction as _;
+        assert!(matches!(
+            MenuAction::NewProject.message(),
+            Message::NewProjectDialog
+        ));
+        assert!(matches!(
+            MenuAction::ImportProject.message(),
+            Message::ImportProjectDialog
+        ));
+        assert!(matches!(
+            MenuAction::SaveAs.message(),
+            Message::SaveAsDialog
+        ));
+        assert!(matches!(MenuAction::Quit.message(), Message::Quit));
+        assert!(matches!(MenuAction::Find.message(), Message::FindOpen));
+        // View toggles carry the negated current value into
+        // the same Settings messages the dialog sends.
+        assert!(matches!(
+            MenuAction::ViewBottomPanel(false).message(),
+            Message::SettingsShowBottomPanelToggled(false)
+        ));
+        assert!(matches!(
+            MenuAction::ViewToolbox(true).message(),
+            Message::SettingsShowToolboxToggled(true)
+        ));
+        // Shortcut labels exist for the labelled items.
+        let binds = App::menu_key_binds();
+        assert!(binds.values().any(|a| *a == MenuAction::Find));
+        assert!(binds.values().any(|a| *a == MenuAction::Quit));
+        assert!(binds.values().any(|a| *a == MenuAction::SaveAs));
+    }
+
+    #[test]
+    fn wizard_steps_validation_cancel_and_create() {
+        let base = std::env::temp_dir().join(format!("rustide-wizard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut app = test_app();
+        app.np_location = base.display().to_string();
+        app.wizard_first_check = false;
+        let _ = app.update(Message::NewProjectDialog);
+        assert!(app.show_new_dialog);
+        assert_eq!(app.wizard_step, 0);
+        assert!(app.toolchain_report.is_some(), "toolchain detected on open");
+        // Empty name cannot advance.
+        let _ = app.update(Message::WizardNext);
+        assert_eq!(app.wizard_step, 0);
+        assert!(app.wizard_error.is_some());
+        let _ = app.update(Message::NewProjectNameChanged("Wizard App".to_string()));
+        let _ = app.update(Message::WizardNext);
+        assert_eq!(app.wizard_step, 1);
+        let _ = app.update(Message::WizardLicenseSelected(LicenseChoice::Mit));
+        let _ = app.update(Message::WizardReadmeToggled(false));
+        let _ = app.update(Message::WizardNext);
+        assert_eq!(app.wizard_step, 2);
+        let _ = app.update(Message::WizardToolchainSelected(Some("stable".to_string())));
+        let _ = app.update(Message::WizardNext);
+        assert_eq!(app.wizard_step, 3);
+        // Back works; cancel creates nothing.
+        let _ = app.update(Message::WizardBack);
+        assert_eq!(app.wizard_step, 2);
+        let _ = app.update(Message::NewProjectCancel);
+        assert!(!app.show_new_dialog);
+        assert!(!base.join("wizard-app").exists());
+        // Reopen and create for real with the chosen options.
+        let _ = app.update(Message::NewProjectDialog);
+        app.wizard_step = 3;
+        let _ = app.update(Message::NewProjectCreate);
+        let dir = base.join("wizard-app");
+        assert!(dir.join("Cargo.toml").exists());
+        assert!(dir.join("forms/FMain.form.json").exists());
+        assert!(dir.join("LICENSE").exists(), "MIT license written");
+        assert!(!dir.join("README.md").exists(), "README toggled off");
+        let toolchain = std::fs::read_to_string(dir.join("rust-toolchain.toml")).unwrap();
+        assert!(toolchain.contains("channel = \"stable\""));
+        let cargo = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        assert!(cargo.contains("license = \"MIT\""));
+        assert_eq!(app.project.as_ref().map(|p| p.path.clone()), Some(dir));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_flow_inspects_then_opens_with_agreed_additions() {
+        let base = std::env::temp_dir().join(format!("rustide-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::write(base.join("Cargo.toml"), "[package]\nname = \"imp\"\n").unwrap();
+        std::fs::write(base.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let mut app = test_app();
+        let _ = app.update(Message::ImportProjectPicked(Some(
+            base.display().to_string(),
+        )));
+        let report = app.import_report.clone().expect("report");
+        assert_eq!(report.kind, ProjectKind::Console);
+        assert!(report.refusal.is_none());
+        assert!(
+            !base.join("forms").exists(),
+            "nothing created before confirm"
+        );
+        let _ = app.update(Message::ImportConfirm);
+        assert!(base.join("forms").is_dir(), "agreed forms/ created");
+        assert_eq!(
+            app.project.as_ref().map(|p| p.path.clone()),
+            Some(base.clone())
+        );
+        // Plain folder is refused plainly.
+        let plain =
+            std::env::temp_dir().join(format!("rustide-import-plain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&plain);
+        std::fs::create_dir_all(&plain).unwrap();
+        let mut app = test_app();
+        let _ = app.update(Message::ImportProjectPicked(Some(
+            plain.display().to_string(),
+        )));
+        assert!(app
+            .import_report
+            .as_ref()
+            .and_then(|r| r.refusal.clone())
+            .is_some());
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    #[test]
+    fn save_as_switches_path_and_quit_guard() {
+        let base = std::env::temp_dir().join(format!("rustide-saveas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let old = base.join("old.rs");
+        std::fs::write(&old, "fn old() {}\n").unwrap();
+        let mut app = test_app();
+        app.load_code_file(&old);
+        app.editor = EditorContent::with_text("fn new() {}\n");
+        app.editor_dirty = true;
+        // Quit with unsaved changes asks first.
+        let _ = app.update(Message::Quit);
+        assert!(app.show_quit_dialog);
+        let _ = app.update(Message::QuitCancel);
+        assert!(!app.show_quit_dialog);
+        // Save As writes the new path and switches to it.
+        let new = base.join("new.rs");
+        app.save_as_to(new.clone());
+        assert_eq!(app.editor_path.as_ref(), Some(&new));
+        assert!(!app.editor_dirty);
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "fn new() {}\n");
+        assert!(app.open_files.contains(&new) && !app.open_files.contains(&old));
+        // Dirty again: Save-and-Quit saves (exit task itself
+        // is not observable headlessly; state is).
+        app.editor = EditorContent::with_text("fn newer() {}\n");
+        app.editor_dirty = true;
+        let _ = app.update(Message::Quit);
+        assert!(app.show_quit_dialog);
+        let _ = app.update(Message::QuitSaveAndQuit);
+        assert!(!app.show_quit_dialog);
+        assert!(!app.has_unsaved_changes());
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "fn newer() {}\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn edit_undo_redo_cut_paste_select_all() {
+        let mut app = test_app();
+        app.editor_path = Some(PathBuf::from("/tmp/edit.rs"));
+        app.editor = EditorContent::with_text("hello world\n");
+        // Typing coalesces into one undo step.
+        for c in ['!', '!'] {
+            let _ = app.update(Message::EditorAction(EditorAction::Edit(
+                EditorEdit::Insert(c),
+            )));
+        }
+        assert_eq!(app.editor.text(), "!!hello world\n");
+        assert_eq!(app.editor_undo.len(), 1);
+        let _ = app.update(Message::EditUndo);
+        assert_eq!(app.editor.text(), "hello world\n");
+        let _ = app.update(Message::EditRedo);
+        assert_eq!(app.editor.text(), "!!hello world\n");
+        // Select all + cut + undo.
+        let _ = app.update(Message::EditSelectAll);
+        assert!(app.editor.selection().is_some());
+        let _ = app.update(Message::EditCut);
+        assert_eq!(app.editor.text(), "");
+        let _ = app.update(Message::EditUndo);
+        assert_eq!(app.editor.text(), "!!hello world\n");
+        // Paste inserts at cursor; empty paste is a plain log.
+        let _ = app.update(Message::EditPasteText(Some(">> ".to_string())));
+        assert!(app.editor.text().contains(">> "));
+        let before = app.editor.text();
+        let _ = app.update(Message::EditPasteText(None));
+        assert_eq!(app.editor.text(), before);
+    }
+
+    #[test]
+    fn find_bar_count_next_previous_wrap_and_case() {
+        let mut app = test_app();
+        app.editor_path = Some(PathBuf::from("/tmp/find.rs"));
+        app.editor = EditorContent::with_text("Main main MAIN\nmain again\n");
+        let _ = app.update(Message::FindOpen);
+        assert!(app.find_open);
+        let _ = app.update(Message::FindChanged("main".to_string()));
+        // Case-insensitive by default: 4 matches.
+        assert_eq!(app.current_find_matches().len(), 4);
+        assert_eq!(app.find_index, 0);
+        assert_eq!(app.editor.selection().as_deref(), Some("Main"));
+        let _ = app.update(Message::FindNext);
+        assert_eq!(app.find_index, 1);
+        let _ = app.update(Message::FindPrevious);
+        assert_eq!(app.find_index, 0);
+        // Previous wraps to the last match.
+        let _ = app.update(Message::FindPrevious);
+        assert_eq!(app.find_index, 3);
+        // Case-sensitive narrows to the lowercase ones.
+        let _ = app.update(Message::FindCaseToggled(true));
+        assert_eq!(app.current_find_matches().len(), 2);
+        // No match: index resets, next is a no-op.
+        let _ = app.update(Message::FindChanged("zzz".to_string()));
+        assert!(app.current_find_matches().is_empty());
+        let _ = app.update(Message::FindNext);
+        assert_eq!(app.find_index, 0);
+        let _ = app.update(Message::FindClose);
+        assert!(!app.find_open);
+    }
+
+    #[test]
+    fn view_toggles_sync_with_settings_and_zoom_clamps() {
+        let mut app = test_app();
+        assert!(app.settings.show_bottom_panel);
+        // View menu sends the Settings message: one truth.
+        let _ = app.update(Message::SettingsShowBottomPanelToggled(false));
+        assert!(!app.settings.show_bottom_panel);
+        let loaded = settings::load_settings_from(&app.settings_path).unwrap();
+        assert!(!loaded.show_bottom_panel, "persisted like Settings");
+        let _ = app.update(Message::SettingsShowToolboxToggled(false));
+        assert!(!app.settings.show_toolbox);
+        // Zoom in/out/reset ride the font-size setting.
+        let start = app.settings.editor_font_size;
+        let _ = app.update(Message::ViewZoomIn);
+        assert_eq!(app.settings.editor_font_size, start + 1);
+        let _ = app.update(Message::ViewZoomOut);
+        assert_eq!(app.settings.editor_font_size, start);
+        app.settings.editor_font_size = settings::EDITOR_FONT_SIZE_MAX;
+        let _ = app.update(Message::ViewZoomIn);
+        assert_eq!(
+            app.settings.editor_font_size,
+            settings::EDITOR_FONT_SIZE_MAX,
+            "clamped at max"
+        );
+        let _ = app.update(Message::ViewZoomReset);
+        assert_eq!(
+            app.settings.editor_font_size,
+            settings::EDITOR_FONT_SIZE_DEFAULT
+        );
+    }
+
+    #[test]
+    fn run_stop_toggle_state_machine_and_f5() {
+        let mut app = test_app();
+        // Idle, no project: toggle tries to run, plain refusal,
+        // stays idle (button stays Run).
+        assert!(!app.run_stop_active());
+        let _ = app.update(Message::RunStopToggle);
+        assert!(!app.run_stop_active());
+        // Profiling: toggle stops it (kill switch set).
+        let stop = Arc::new(AtomicBool::new(false));
+        app.profile_running = true;
+        app.profile_stop = Some(stop.clone());
+        assert!(app.run_stop_active(), "button reads Stop");
+        let _ = app.update(Message::RunStopToggle);
+        assert!(stop.load(std::sync::atomic::Ordering::Relaxed));
+        // F5 takes the same path.
+        let stop2 = Arc::new(AtomicBool::new(false));
+        app.profile_stop = Some(stop2.clone());
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Named(keyboard::key::Named::F5),
+            keyboard::Modifiers::empty(),
+        );
+        assert!(stop2.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
     #[test]
     fn view_frames_never_leave_stateless_state_nodes() {
         // Regression test for Joel's 2026-12-13 startup panic
@@ -16196,13 +18048,42 @@ mod tests {
         let mut designer_tree = cosmic::iced::core::widget::Tree::empty();
         build_frame(&mut designer_tree, app.designer_view());
         build_frame(&mut designer_tree, app.designer_view());
-        // Dialog frames (Settings, then New Project).
+        // Find bar frames (menu round): open with a query,
+        // then closed again — editor tree must stay sound.
+        app.sidebar = Sidebar::Explorer;
+        app.editor_path = Some(PathBuf::from("/tmp/repo/src/file0.rs"));
+        app.editor = EditorContent::with_text("fn main() { main(); }\n");
+        app.find_open = true;
+        app.find_query = "main".to_string();
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        app.find_open = false;
+        build_frame(&mut tree, app.view());
+        // Dialog frames (Settings, wizard steps, quit guard,
+        // import, save-as fallback).
         let mut dialog_tree = cosmic::iced::core::widget::Tree::empty();
         app.show_settings_dialog = true;
         build_frame(&mut dialog_tree, app.dialog().unwrap());
         build_frame(&mut dialog_tree, app.dialog().unwrap());
         app.show_settings_dialog = false;
         app.show_new_dialog = true;
+        app.toolchain_report = Some(detect_toolchain());
+        for step in 0..4 {
+            app.wizard_step = step;
+            build_frame(&mut dialog_tree, app.dialog().unwrap());
+            build_frame(&mut dialog_tree, app.dialog().unwrap());
+        }
+        app.show_new_dialog = false;
+        app.editor_dirty = true;
+        app.show_quit_dialog = true;
+        build_frame(&mut dialog_tree, app.dialog().unwrap());
+        build_frame(&mut dialog_tree, app.dialog().unwrap());
+        app.show_quit_dialog = false;
+        app.import_report = Some(inspect_import(&PathBuf::from("/tmp")));
+        build_frame(&mut dialog_tree, app.dialog().unwrap());
+        build_frame(&mut dialog_tree, app.dialog().unwrap());
+        app.import_report = None;
+        app.show_save_as_fallback = true;
         build_frame(&mut dialog_tree, app.dialog().unwrap());
         build_frame(&mut dialog_tree, app.dialog().unwrap());
     }

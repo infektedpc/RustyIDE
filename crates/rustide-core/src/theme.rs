@@ -155,6 +155,14 @@ pub struct ThemePalette {
     /// Icon-editor pixel grid (with alpha).
     pub icon_grid: &'static str,
     pub icon_grid_alpha: f32,
+    /// Run button hover fill (Joel: green on hover, every
+    /// theme) and its text colour.
+    pub run_green: &'static str,
+    pub on_run_green: &'static str,
+    /// Stop button fill while something runs (Joel: the same
+    /// button turns red) and its text colour.
+    pub stop_red: &'static str,
+    pub on_stop_red: &'static str,
 }
 
 const PLUTO_DARK: ThemePalette = ThemePalette {
@@ -198,6 +206,10 @@ const PLUTO_DARK: ThemePalette = ThemePalette {
     checker_dark: "#292929",
     icon_grid: "#FFFFFF",
     icon_grid_alpha: 0.12,
+    run_green: "#1E7B34",
+    on_run_green: "#FFFFFF",
+    stop_red: "#C62828",
+    on_stop_red: "#FFFFFF",
 };
 
 const PLUTO_LIGHT: ThemePalette = ThemePalette {
@@ -241,6 +253,10 @@ const PLUTO_LIGHT: ThemePalette = ThemePalette {
     checker_dark: "#D9E1E8",
     icon_grid: "#17202A",
     icon_grid_alpha: 0.16,
+    run_green: "#177245",
+    on_run_green: "#FFFFFF",
+    stop_red: "#C62828",
+    on_stop_red: "#FFFFFF",
 };
 
 const PLUTO_PURPLE: ThemePalette = ThemePalette {
@@ -284,6 +300,10 @@ const PLUTO_PURPLE: ThemePalette = ThemePalette {
     checker_dark: "#292929",
     icon_grid: "#FFFFFF",
     icon_grid_alpha: 0.12,
+    run_green: "#1E7B34",
+    on_run_green: "#FFFFFF",
+    stop_red: "#C62828",
+    on_stop_red: "#FFFFFF",
 };
 
 const HIGH_CONTRAST_DARK: ThemePalette = ThemePalette {
@@ -325,6 +345,10 @@ const HIGH_CONTRAST_DARK: ThemePalette = ThemePalette {
     checker_dark: "#101010",
     icon_grid: "#FFFFFF",
     icon_grid_alpha: 0.30,
+    run_green: "#00A651",
+    on_run_green: "#000000",
+    stop_red: "#FF5252",
+    on_stop_red: "#000000",
 };
 
 /// Parse `#RRGGBB` into 0..=1 components; `None` on bad input.
@@ -399,6 +423,10 @@ mod tests {
             p.checker_light,
             p.checker_dark,
             p.icon_grid,
+            p.run_green,
+            p.on_run_green,
+            p.stop_red,
+            p.on_stop_red,
         ]
     }
 
@@ -468,6 +496,8 @@ mod tests {
                 ("diff_meta/background", p.diff_meta, p.background),
                 ("diff_context/background", p.diff_context, p.background),
                 ("status_text/status", p.status_text, p.status_background),
+                ("on_run_green/run_green", p.on_run_green, p.run_green),
+                ("on_stop_red/stop_red", p.on_stop_red, p.stop_red),
             ];
             for (name, fg, bg) in pairs {
                 let ratio = contrast_ratio(fg, bg).unwrap();

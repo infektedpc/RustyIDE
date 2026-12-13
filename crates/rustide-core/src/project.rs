@@ -225,10 +225,121 @@ fn crate_name(name: &str) -> String {
     }
 }
 
+/// License the New Project wizard can stamp into a project:
+/// a real `LICENSE` file plus the `license` field in
+/// Cargo.toml. `None` writes neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LicenseChoice {
+    None,
+    Mit,
+    Apache2,
+}
+
+impl LicenseChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            LicenseChoice::None => "No license",
+            LicenseChoice::Mit => "MIT",
+            LicenseChoice::Apache2 => "Apache-2.0",
+        }
+    }
+
+    pub fn all() -> [LicenseChoice; 3] {
+        [
+            LicenseChoice::None,
+            LicenseChoice::Mit,
+            LicenseChoice::Apache2,
+        ]
+    }
+
+    fn spdx(self) -> Option<&'static str> {
+        match self {
+            LicenseChoice::None => None,
+            LicenseChoice::Mit => Some("MIT"),
+            LicenseChoice::Apache2 => Some("Apache-2.0"),
+        }
+    }
+
+    fn text(self) -> Option<&'static str> {
+        match self {
+            LicenseChoice::None => None,
+            LicenseChoice::Mit => Some(concat!(
+                "MIT License\n\n",
+                "Permission is hereby granted, free of charge, to any person obtaining a copy\n",
+                "of this software and associated documentation files (the \"Software\"), to deal\n",
+                "in the Software without restriction, including without limitation the rights\n",
+                "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n",
+                "copies of the Software, and to permit persons to whom the Software is\n",
+                "furnished to do so, subject to the following conditions:\n\n",
+                "The above copyright notice and this permission notice shall be included in all\n",
+                "copies or substantial portions of the Software.\n\n",
+                "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n",
+                "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n",
+                "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n",
+                "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n",
+                "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n",
+                "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n",
+                "SOFTWARE.\n"
+            )),
+            LicenseChoice::Apache2 => Some(concat!(
+                "Apache License\n                           Version 2.0, January 2004\n",
+                "                        http://www.apache.org/licenses/\n\n",
+                "Licensed under the Apache License, Version 2.0 (the \"License\");\n",
+                "you may not use this file except in compliance with the License.\n",
+                "You may obtain a copy of the License at\n\n",
+                "    http://www.apache.org/licenses/LICENSE-2.0\n\n",
+                "Unless required by applicable law or agreed to in writing, software\n",
+                "distributed under the License is distributed on an \"AS IS\" BASIS,\n",
+                "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n",
+                "See the License for the specific language governing permissions and\n",
+                "limitations under the License.\n"
+            )),
+        }
+    }
+}
+
+/// The wizard's project-space choices. Every field has a real
+/// effect on what [`scaffold_project_with_options`] creates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectOptions {
+    /// Run `git init` in the new project.
+    pub git_init: bool,
+    /// Write the starter README.md.
+    pub readme: bool,
+    pub license: LicenseChoice,
+    /// Pin a toolchain channel in `rust-toolchain.toml`
+    /// (from rustup's installed list); `None` writes no file
+    /// and the system default toolchain applies.
+    pub toolchain_channel: Option<String>,
+}
+
+impl Default for ProjectOptions {
+    fn default() -> Self {
+        Self {
+            git_init: false,
+            readme: true,
+            license: LicenseChoice::None,
+            toolchain_channel: None,
+        }
+    }
+}
+
 /// Create a real on-disk Cargo project at `location/name`, with
 /// `src/main.rs` and — for graphical projects — `forms/FMain.form.json`
 /// (the HelloWorld form). Errors instead of overwriting a non-empty dir.
 pub fn scaffold_project(name: &str, kind: ProjectKind, location: &Path) -> Result<Project, String> {
+    scaffold_project_with_options(name, kind, location, &ProjectOptions::default())
+}
+
+/// [`scaffold_project`] plus the wizard's choices: git init,
+/// README on/off, LICENSE + Cargo.toml `license` field, and a
+/// `rust-toolchain.toml` channel pin.
+pub fn scaffold_project_with_options(
+    name: &str,
+    kind: ProjectKind,
+    location: &Path,
+    options: &ProjectOptions,
+) -> Result<Project, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("project name must not be empty".to_string());
@@ -245,7 +356,14 @@ pub fn scaffold_project(name: &str, kind: ProjectKind, location: &Path) -> Resul
         ));
     }
     fs::create_dir_all(dir.join("src")).map_err(|e| format!("cannot create src/: {e}"))?;
-    fs::write(dir.join("Cargo.toml"), cargo_toml_content(name, kind))
+    let mut cargo_toml = cargo_toml_content(name, kind);
+    if let Some(spdx) = options.license.spdx() {
+        cargo_toml = cargo_toml.replace(
+            "edition = \"2021\"\n",
+            &format!("edition = \"2021\"\nlicense = \"{spdx}\"\n"),
+        );
+    }
+    fs::write(dir.join("Cargo.toml"), cargo_toml)
         .map_err(|e| format!("cannot write Cargo.toml: {e}"))?;
     match kind {
         ProjectKind::Library => {
@@ -279,11 +397,29 @@ pub fn scaffold_project(name: &str, kind: ProjectKind, location: &Path) -> Resul
         )
         .map_err(|e| format!("cannot write f_main_ui.rs: {e}"))?;
     }
-    fs::write(
-        dir.join("README.md"),
-        format!("# {name}\n\nCreated by RustyIDE.\n"),
-    )
-    .map_err(|e| format!("cannot write README.md: {e}"))?;
+    if options.readme {
+        fs::write(
+            dir.join("README.md"),
+            format!("# {name}\n\nCreated by RustyIDE.\n"),
+        )
+        .map_err(|e| format!("cannot write README.md: {e}"))?;
+    }
+    if let Some(text) = options.license.text() {
+        fs::write(dir.join("LICENSE"), text).map_err(|e| format!("cannot write LICENSE: {e}"))?;
+    }
+    if let Some(channel) = &options.toolchain_channel {
+        let channel = channel.trim();
+        if !channel.is_empty() {
+            fs::write(
+                dir.join("rust-toolchain.toml"),
+                format!("[toolchain]\nchannel = \"{channel}\"\n"),
+            )
+            .map_err(|e| format!("cannot write rust-toolchain.toml: {e}"))?;
+        }
+    }
+    if options.git_init {
+        crate::setup::git_init(&dir)?;
+    }
     Ok(Project::new(name, kind, dir))
 }
 
