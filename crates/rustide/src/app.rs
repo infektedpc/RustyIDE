@@ -44,8 +44,8 @@ use rustide_core::db::{
 };
 use rustide_core::form::{format_items, format_number, parse_items, Control, ControlKind, Form};
 use rustide_core::git::{
-    self, BlameLine, Branch, CommitInfo, DiffFile, DiffLineKind, GitError, GitSnapshot, GitStatus,
-    Remote, StashEntry,
+    self, BlameLine, Branch, CommitInfo, DiffFile, DiffLineKind, FileStat, GitError, GitSnapshot,
+    GitStatus, Remote, StashEntry,
 };
 use rustide_core::history::{read_property, CommandHistory, EditCommand, PropertyValue};
 use rustide_core::i18n::{self, Catalog};
@@ -340,7 +340,11 @@ enum GitOp {
     Unstage(Vec<String>),
     StageAll,
     UnstageAll,
-    Commit(String),
+    Commit {
+        message: String,
+        amend: bool,
+        push: bool,
+    },
     Fetch,
     Pull,
     Push,
@@ -392,7 +396,17 @@ impl GitOp {
             GitOp::Unstage(p) => format!("git restore --staged -- {}", p.join(" ")),
             GitOp::StageAll => "git add -A".into(),
             GitOp::UnstageAll => "git restore --staged -- .".into(),
-            GitOp::Commit(_) => "git commit".into(),
+            GitOp::Commit { amend, push, .. } => {
+                let mut cmd = if *amend {
+                    "git commit --amend".to_string()
+                } else {
+                    "git commit".to_string()
+                };
+                if *push {
+                    cmd.push_str(" && git push");
+                }
+                cmd
+            }
             GitOp::Fetch => "git fetch --all --prune".into(),
             GitOp::Pull => "git pull --ff-only".into(),
             GitOp::Push => "git push".into(),
@@ -539,6 +553,14 @@ struct GitManagerState {
     remote_name: String,
     remote_url: String,
     confirm: Option<GitConfirm>,
+    /// Mockup resemblance round: per-file +/− stats and the
+    /// commit-box author, from the last snapshot.
+    staged_stats: Vec<FileStat>,
+    unstaged_stats: Vec<FileStat>,
+    untracked_stats: Vec<FileStat>,
+    author: Option<String>,
+    /// Commit-box "Amend last commit" checkbox.
+    amend: bool,
 }
 
 impl GitManagerState {
@@ -1143,6 +1165,9 @@ pub enum Message {
     /// Commit what is staged with the panel's message. Stages
     /// nothing implicitly.
     GitCommit,
+    /// Commit, then push (mockup commit box).
+    GitCommitAndPush,
+    GitAmendToggled(bool),
     // Git manager (full-featured round).
     GitTabSelected(GitTab),
     GitDiffModeSelected(GitDiffMode),
@@ -3802,7 +3827,7 @@ impl App {
         self.git_rx = Some(rx);
         self.git_busy = true;
         std::thread::spawn(move || {
-            let committed = matches!(op, GitOp::Commit(_));
+            let committed = matches!(op, GitOp::Commit { .. });
             let tx_out = tx.clone();
             let mut on_line = move |line: String| {
                 let _ = tx_out.send(GitEvent::Output(line));
@@ -3824,7 +3849,23 @@ impl App {
                     GitOp::Unstage(paths) => git::unstage(&git_bin, &dir, paths)?,
                     GitOp::StageAll => git::stage_all(&git_bin, &dir)?,
                     GitOp::UnstageAll => git::unstage_all(&git_bin, &dir)?,
-                    GitOp::Commit(message) => summary = Some(git::commit(&git_bin, &dir, message)?),
+                    GitOp::Commit {
+                        message,
+                        amend,
+                        push,
+                    } => {
+                        let mut text = if *amend {
+                            git::commit_amend(&git_bin, &dir, message)?
+                        } else {
+                            git::commit(&git_bin, &dir, message)?
+                        };
+                        if *push {
+                            let pushed = git::push(&git_bin, &dir, &mut on_line)?;
+                            text.push('\n');
+                            text.push_str(&pushed);
+                        }
+                        summary = Some(text);
+                    }
                     GitOp::Fetch => summary = Some(git::fetch(&git_bin, &dir, &mut on_line)?),
                     GitOp::Pull => summary = Some(git::pull(&git_bin, &dir, &mut on_line)?),
                     GitOp::Push => summary = Some(git::push(&git_bin, &dir, &mut on_line)?),
@@ -3933,6 +3974,36 @@ impl App {
         self.git_spawn(GitOp::Refresh);
     }
 
+    /// Commit (mockup commit box): validate first — plain
+    /// refusal in the panel, git never runs, nothing staged
+    /// implicitly. Amend and Commit & Push share the path.
+    fn git_commit(&mut self, push: bool) {
+        let staged = self
+            .git_status
+            .as_ref()
+            .map(|s| s.staged().len())
+            .unwrap_or(0);
+        let valid = if self.git_mgr.amend {
+            git::validate_amend(staged, &self.git_message)
+        } else {
+            git::validate_commit(staged, &self.git_message)
+        };
+        match valid {
+            Ok(()) => {
+                self.git_notice = None;
+                let message = self.git_message.trim().to_string();
+                self.git_spawn(GitOp::Commit {
+                    message,
+                    amend: self.git_mgr.amend,
+                    push,
+                });
+            }
+            Err(why) => {
+                self.git_notice = Some(why);
+            }
+        }
+    }
+
     /// The one-hunk patch for the diff centre's file/hunk
     /// indices, or None when the indices are stale.
     fn git_hunk_patch(&self, file_idx: usize, hunk_idx: usize) -> Option<String> {
@@ -3968,6 +4039,10 @@ impl App {
                             self.git_mgr.log = data.snapshot.log;
                             self.git_mgr.stashes = data.snapshot.stashes;
                             self.git_mgr.remotes = data.snapshot.remotes;
+                            self.git_mgr.staged_stats = data.snapshot.staged_stats;
+                            self.git_mgr.unstaged_stats = data.snapshot.unstaged_stats;
+                            self.git_mgr.untracked_stats = data.snapshot.untracked_stats;
+                            self.git_mgr.author = data.snapshot.author;
                             self.git_error = None;
                             if let Some((title, files)) = data.diff {
                                 self.git_mgr.diff_title = title;
@@ -3983,6 +4058,7 @@ impl App {
                             }
                             if outcome.committed {
                                 self.git_message.clear();
+                                self.git_mgr.amend = false;
                                 self.git_notice = None;
                             }
                             if let Some(summary) = data.summary {
@@ -6225,65 +6301,120 @@ impl Application for App {
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
-        // Single "RustyIDE" + the whole menubar on the left, in
-        // this order: RustyIDE, New Project, Open Folder, Save,
-        // Build, Run (F5), Debug, Package, Stop, Designer.
-        // libcosmic lays the start region out after reserving
-        // the end region's window controls, with what is left
-        // of the width — the row is wider since Package joined
-        // (backlog round 4), so below ~900px it can crowd the
-        // file tabs / window controls, and header_start has no
-        // shrink/scroll to offer there (on-box check owed).
-        // Run is the suggested (accent) button, like the
-        // mockup's prominent Run button.
-        let mut items: Vec<Element<'_, Self::Message>> =
-            vec![widget::text::heading("RustyIDE").into()];
-        for (label, message, suggested) in
-            Self::header_menu_items(self.running.is_some() || self.dap_status.is_active())
-        {
-            let button = if suggested {
-                widget::button::suggested(label)
-            } else {
+        // Interface mockup titlebar, adapted: the mockup's
+        // File/Edit/View/Run/Help menu has no dropdowns behind
+        // it in the real app, so the real actions sit here
+        // instead — short labels, left side only. Build/Debug/
+        // Package/Stop/Designer/Run moved to header_end
+        // (mockup: Designer + Run at the right), which is what
+        // un-squeezes the centre file tabs at ~1024px (Joel's
+        // grey-disc screenshot, 2026-12-13).
+        let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading("RustyIDE").into()];
+        for (label, message, _) in Self::header_start_items() {
+            items.push(
                 widget::button::text(label)
-            };
-            items.push(button.on_press(message).into());
+                    .padding([6, 8])
+                    .on_press(message)
+                    .into(),
+            );
         }
         items
     }
 
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
-        // Empty on purpose: the menubar lives in header_start().
-        // libcosmic still appends the window minimise / maximise /
-        // close controls at the far right.
-        Vec::new()
+        // Mockup right side: Designer (outline) + ▶ Run
+        // (primary), with Build/Debug/Package/Stop before
+        // them. libcosmic appends window controls after these.
+        let running = self.running.is_some() || self.dap_status.is_active();
+        Self::header_end_items(running)
+            .into_iter()
+            .map(|(label, message, suggested)| {
+                let button = if suggested {
+                    widget::button::suggested(label)
+                } else if label == "Designer" {
+                    widget::button::standard(label)
+                } else {
+                    widget::button::text(label)
+                };
+                button.padding([6, 10]).on_press(message).into()
+            })
+            .collect()
     }
 
-    /// File tabs in the title bar (UI restyle round, mockup):
-    /// every file open in the editor, the active one marked, plus
-    /// "+" for a new file. The tabs live in the header centre so
-    /// the main window's title bar reads like the mockup's — the
-    /// file name, not a tab row eating editor space. With very
-    /// many files open the centre can crowd the window controls
-    /// (same caveat as header_start); the Explorer always lists
-    /// every file, so no file is ever reachable only through a tab.
+    /// File tabs in the title bar (interface mockup): `rs`
+    /// chip, name, dirty dot, active tab filled. At most
+    /// four tabs render — a window around the active tab —
+    /// with a "+N" overflow button that jumps to the next
+    /// hidden file, so tabs can never squeeze to a grey disc
+    /// again. The Explorer always lists every file too.
     fn header_center(&self) -> Vec<Element<'_, Self::Message>> {
-        let mut items: Vec<Element<'_, Self::Message>> = Vec::new();
-        for path in &self.open_files {
+        let palette = self.palette();
+        let active_idx = self
+            .editor_path
+            .as_ref()
+            .and_then(|active| self.open_files.iter().position(|p| p == active));
+        let (visible, hidden_next) = visible_tab_window(self.open_files.len(), active_idx, 4);
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        for &i in &visible {
+            let path = &self.open_files[i];
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            let path = path.clone();
-            let active = Some(&path) == self.editor_path.as_ref();
-            let button = if active {
-                widget::button::standard(name)
+            let active = Some(path) == self.editor_path.as_ref();
+            let dirty = if active {
+                self.editor_dirty
             } else {
-                widget::button::text(name)
+                self.file_texts.get(path).map(|(_, d)| *d).unwrap_or(false)
             };
-            items.push(button.on_press(Message::FileTabSelected(path)).into());
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut tab_items: Vec<Element<'_, Message>> = Vec::new();
+            if !ext.is_empty() {
+                tab_items.push(
+                    widget::text(ext)
+                        .size(11)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.accent_text)))
+                        .into(),
+                );
+            }
+            tab_items.push(widget::text(truncate_middle(&name, 20)).size(13).into());
+            if dirty {
+                tab_items.push(
+                    widget::text("●")
+                        .size(9)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
+                        .into(),
+                );
+            }
+            let button = widget::button::custom(
+                widget::row(tab_items)
+                    .spacing(6)
+                    .align_y(cosmic::iced::Alignment::Center),
+            )
+            .class(if active {
+                cosmic::theme::Button::Standard
+            } else {
+                cosmic::theme::Button::Text
+            })
+            .padding([6, 10])
+            .on_press(Message::FileTabSelected(path.clone()));
+            items.push(button.into());
+        }
+        if let Some(next) = hidden_next {
+            let hidden = self.open_files.len() - visible.len();
+            items.push(
+                widget::button::text(format!("+{hidden} ›"))
+                    .padding([6, 8])
+                    .on_press(Message::FileTabSelected(self.open_files[next].clone()))
+                    .into(),
+            );
         }
         items.push(
             widget::button::text("+")
+                .padding([6, 8])
                 .on_press(Message::NewFileTab)
                 .into(),
         );
@@ -7902,24 +8033,15 @@ impl Application for App {
                 Task::none()
             }
             Message::GitCommit => {
-                let staged = self
-                    .git_status
-                    .as_ref()
-                    .map(|s| s.staged().len())
-                    .unwrap_or(0);
-                match git::validate_commit(staged, &self.git_message) {
-                    Ok(()) => {
-                        self.git_notice = None;
-                        let message = self.git_message.trim().to_string();
-                        self.git_spawn(GitOp::Commit(message));
-                    }
-                    Err(why) => {
-                        // Plain refusal in the panel; git is
-                        // never run and nothing is staged
-                        // implicitly.
-                        self.git_notice = Some(why);
-                    }
-                }
+                self.git_commit(false);
+                Task::none()
+            }
+            Message::GitCommitAndPush => {
+                self.git_commit(true);
+                Task::none()
+            }
+            Message::GitAmendToggled(amend) => {
+                self.git_mgr.amend = amend;
                 Task::none()
             }
             Message::GitTabSelected(tab) => {
@@ -8701,40 +8823,101 @@ impl Application for App {
         // not built, so the rail shows no dead icons for
         // them. Icons are bundled SVGs (Pluto's pattern),
         // not system-theme lookups.
+        // Rail buttons carry mockup active state (accent tint
+        // + left bar) and Source Control carries the change
+        // count badge, like both mockups. Search/Extensions
+        // from the mockup rail are not built features, so no
+        // dead icons for them.
+        let palette = self.palette();
+        let rail_button = |icon: &str,
+                           msg: Message,
+                           active: bool,
+                           badge: Option<usize>|
+         -> Element<'_, Message> {
+            let mut items: Vec<Element<'_, Message>> =
+                vec![widget::button::icon(Self::rail_icon(icon))
+                    .on_press(msg)
+                    .into()];
+            if let Some(count) = badge.filter(|c| *c > 0) {
+                items.push(
+                    widget::container(
+                        widget::text(count.to_string())
+                            .size(10)
+                            .class(cosmic::theme::Text::Color(hex_color(palette.on_accent))),
+                    )
+                    .padding([1, 5])
+                    .class(cosmic::theme::Container::custom(move |_theme| {
+                        surface_style(palette, palette.accent, 9.0, false)
+                    }))
+                    .into(),
+                );
+            }
+            widget::container(
+                widget::row(items)
+                    .spacing(0)
+                    .align_y(cosmic::iced::Alignment::Center),
+            )
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(move |_theme| {
+                if active {
+                    tint_style(palette, palette.accent, 0.18, 10.0)
+                } else {
+                    cosmic::iced::widget::container::Style::default()
+                }
+            }))
+            .into()
+        };
+        let git_changes = self
+            .git_status
+            .as_ref()
+            .map(|st| st.entries.len())
+            .unwrap_or(0);
         let rail = widget::column(vec![
-            widget::button::icon(Self::rail_icon("folder"))
-                .on_press(Message::RailFiles)
-                .into(),
-            widget::button::icon(Self::rail_icon("git"))
-                .on_press(Message::RailGit)
-                .into(),
-            widget::button::icon(Self::rail_icon("database"))
-                .on_press(Message::RailDatabase)
-                .into(),
-            widget::button::icon(Self::rail_icon("icon"))
-                .on_press(Message::RailIcon)
-                .into(),
-            widget::button::icon(Self::rail_icon("ai"))
-                .on_press(Message::RailAi)
-                .into(),
-            widget::button::icon(Self::rail_icon("design"))
-                .on_press(Message::ToggleDesignerWindow)
-                .into(),
-            widget::button::icon(Self::rail_icon("run"))
-                .on_press(Message::Run)
-                .into(),
+            rail_button(
+                "folder",
+                Message::RailFiles,
+                self.sidebar == Sidebar::Explorer && !self.explorer_collapsed,
+                None,
+            ),
+            rail_button(
+                "git",
+                Message::RailGit,
+                self.sidebar == Sidebar::Git && !self.explorer_collapsed,
+                Some(git_changes),
+            ),
+            rail_button(
+                "database",
+                Message::RailDatabase,
+                self.sidebar == Sidebar::Database && !self.explorer_collapsed,
+                None,
+            ),
+            rail_button(
+                "icon",
+                Message::RailIcon,
+                self.sidebar == Sidebar::Icon && !self.explorer_collapsed,
+                None,
+            ),
+            rail_button(
+                "ai",
+                Message::RailAi,
+                self.sidebar == Sidebar::Ai && !self.explorer_collapsed,
+                None,
+            ),
+            rail_button("design", Message::ToggleDesignerWindow, false, None),
+            rail_button("run", Message::Run, false, None),
             widget::Space::new().height(Length::Fill).into(),
-            widget::button::icon(Self::rail_icon("settings"))
-                .on_press(Message::SettingsOpen)
-                .into(),
+            rail_button("settings", Message::SettingsOpen, false, None),
         ])
-        .spacing(8)
-        .padding(8)
+        .spacing(6)
+        .padding([8, 6])
         .height(Length::Fill);
         row_items.push(
             widget::container(rail)
                 .width(Length::Fixed(ICON_RAIL_WIDTH))
                 .height(Length::Fill)
+                .class(cosmic::theme::Container::custom(move |_theme| {
+                    surface_style(palette, palette.status_background, 0.0, false)
+                }))
                 .into(),
         );
 
@@ -8744,14 +8927,14 @@ impl Application for App {
         // room. Files on the rail brings the editor back.
         if self.sidebar == Sidebar::Git && !self.explorer_collapsed {
             row_items.push(self.git_manager_view());
-            let middle = widget::row(row_items).spacing(8).height(Length::Fill);
+            let middle = widget::row(row_items).spacing(0).height(Length::Fill);
             let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
             if self.settings.show_status_bar {
                 column_items.push(self.status_bar_view());
             }
             return widget::column(column_items)
-                .spacing(8)
-                .padding(8)
+                .spacing(0)
+                .padding(0)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into();
@@ -8761,14 +8944,14 @@ impl Application for App {
         // the Git manager — the row grid needs the width.
         if self.sidebar == Sidebar::Database && !self.explorer_collapsed {
             row_items.push(self.db_manager_view());
-            let middle = widget::row(row_items).spacing(8).height(Length::Fill);
+            let middle = widget::row(row_items).spacing(0).height(Length::Fill);
             let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
             if self.settings.show_status_bar {
                 column_items.push(self.status_bar_view());
             }
             return widget::column(column_items)
-                .spacing(8)
-                .padding(8)
+                .spacing(0)
+                .padding(0)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into();
@@ -8778,14 +8961,14 @@ impl Application for App {
         // tools / canvas / previews+AI need the width.
         if self.sidebar == Sidebar::Icon && !self.explorer_collapsed {
             row_items.push(self.icon_editor_view());
-            let middle = widget::row(row_items).spacing(8).height(Length::Fill);
+            let middle = widget::row(row_items).spacing(0).height(Length::Fill);
             let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
             if self.settings.show_status_bar {
                 column_items.push(self.status_bar_view());
             }
             return widget::column(column_items)
-                .spacing(8)
-                .padding(8)
+                .spacing(0)
+                .padding(0)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into();
@@ -8795,14 +8978,14 @@ impl Application for App {
         // transcript / diff / settings+MCP need the width.
         if self.sidebar == Sidebar::Ai && !self.explorer_collapsed {
             row_items.push(self.ai_panel_view());
-            let middle = widget::row(row_items).spacing(8).height(Length::Fill);
+            let middle = widget::row(row_items).spacing(0).height(Length::Fill);
             let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
             if self.settings.show_status_bar {
                 column_items.push(self.status_bar_view());
             }
             return widget::column(column_items)
-                .spacing(8)
-                .padding(8)
+                .spacing(0)
+                .padding(0)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into();
@@ -8820,8 +9003,8 @@ impl Application for App {
         }
         centre_items.push(self.code_view());
         let centre = widget::column(centre_items)
-            .spacing(8)
-            .padding(8)
+            .spacing(0)
+            .padding(0)
             .width(Length::Fill)
             .height(Length::Fill);
         row_items.push(centre.into());
@@ -8837,7 +9020,7 @@ impl Application for App {
         // collects in the Terminal — re-enable the panel in
         // Settings (gear) to see it; nothing is discarded.
         let middle = widget::row(row_items)
-            .spacing(8)
+            .spacing(0)
             .height(if self.settings.show_bottom_panel {
                 Length::FillPortion(3)
             } else {
@@ -8852,8 +9035,8 @@ impl Application for App {
             column_items.push(self.status_bar_view());
         }
         widget::column(column_items)
-            .spacing(8)
-            .padding(8)
+            .spacing(0)
+            .padding(0)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -9210,15 +9393,31 @@ impl App {
     /// active file marked, the Open-path fallback row, and the
     /// Outline of the open file below. Fixed 230px, scrolling.
     fn explorer_view(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading(
-            self.project
-                .as_ref()
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "No project".to_string()),
-        )
-        .into()];
+        let palette = self.palette();
+        let mut items: Vec<Element<'_, Message>> = vec![
+            widget::container(self.caps_head("Explorer"))
+                .padding([12, 12, 2, 12])
+                .width(Length::Fill)
+                .into(),
+            widget::container(
+                widget::text(
+                    self.project
+                        .as_ref()
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| "No project".to_string()),
+                )
+                .size(14),
+            )
+            .padding([0, 12, 8, 12])
+            .width(Length::Fill)
+            .into(),
+        ];
         if self.project.is_none() {
-            items.push(widget::text("Open a folder or create a project.").into());
+            items.push(
+                widget::container(widget::text("Open a folder or create a project."))
+                    .padding([0, 12, 8, 12])
+                    .into(),
+            );
         }
         // Group the flat `tree_files()` list by parent directory,
         // keeping first-seen order (Cargo.toml first, then src/,
@@ -9239,7 +9438,16 @@ impl App {
         }
         for (dir, files) in groups {
             if !dir.is_empty() {
-                items.push(widget::text(dir).into());
+                items.push(
+                    widget::container(
+                        widget::text(format!("▾ {dir}"))
+                            .size(13)
+                            .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
+                    )
+                    .padding([6, 12, 2, 12])
+                    .width(Length::Fill)
+                    .into(),
+                );
             }
             for path in files {
                 let name = path
@@ -9248,17 +9456,56 @@ impl App {
                     .unwrap_or_else(|| path.display().to_string());
                 let active = Some(path) == self.editor_path.as_ref()
                     || Some(path) == self.form_path.as_ref();
-                let path = (*path).clone();
-                let button = if active {
-                    widget::button::standard(name)
+                let dirty = if Some(path) == self.editor_path.as_ref() {
+                    self.editor_dirty
                 } else {
-                    widget::button::text(name)
+                    self.file_texts.get(path).map(|(_, d)| *d).unwrap_or(false)
                 };
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let path = (*path).clone();
+                let mut row_items: Vec<Element<'_, Message>> = Vec::new();
+                if !ext.is_empty() {
+                    row_items.push(
+                        widget::text(ext)
+                            .size(11)
+                            .class(cosmic::theme::Text::Color(hex_color(palette.accent_text)))
+                            .into(),
+                    );
+                }
+                row_items.push(widget::text(truncate_middle(&name, 26)).size(13).into());
+                if dirty {
+                    row_items.push(
+                        widget::text("●")
+                            .size(9)
+                            .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
+                            .into(),
+                    );
+                }
                 items.push(
-                    button
+                    widget::container(
+                        widget::button::custom(
+                            widget::row(row_items)
+                                .spacing(8)
+                                .align_y(cosmic::iced::Alignment::Center),
+                        )
+                        .class(cosmic::theme::Button::Text)
+                        .padding([5, 10])
                         .on_press(Message::TreeFileClicked(path))
-                        .width(Length::Fill)
-                        .into(),
+                        .width(Length::Fill),
+                    )
+                    .padding([0, 6])
+                    .width(Length::Fill)
+                    .class(cosmic::theme::Container::custom(move |_theme| {
+                        if active {
+                            tint_style(palette, palette.accent, 0.16, 8.0)
+                        } else {
+                            cosmic::iced::widget::container::Style::default()
+                        }
+                    }))
+                    .into(),
                 );
             }
         }
@@ -9268,46 +9515,69 @@ impl App {
         // parse yet (mid-typing) gets one honest line, not a
         // stale list.
         if self.settings.show_outline {
-            items.push(widget::text::heading("Outline").into());
-        }
-        if self.settings.show_outline && self.outline.is_empty() {
-            let is_rs = self
-                .editor_path
-                .as_ref()
-                .is_some_and(|p| p.extension().is_some_and(|e| e == "rs"));
-            if is_rs && !self.editor.text().is_empty() {
-                items.push(widget::text("(no outline — file does not parse yet)").into());
-            }
-        } else if self.settings.show_outline {
-            for item in &self.outline {
-                let line = item.line;
-                items.push(
-                    widget::button::text(format!("{} {}", item.kind.label(), item.name))
-                        .on_press(Message::OutlineItemClicked(line))
+            items.push(self.divider());
+            items.push(
+                widget::container(self.caps_head("Outline"))
+                    .padding([10, 12, 4, 12])
+                    .width(Length::Fill)
+                    .into(),
+            );
+            if self.outline.is_empty() {
+                let is_rs = self
+                    .editor_path
+                    .as_ref()
+                    .is_some_and(|p| p.extension().is_some_and(|e| e == "rs"));
+                if is_rs && !self.editor.text().is_empty() {
+                    items.push(
+                        widget::container(
+                            widget::text("(no outline — file does not parse yet)")
+                                .size(12)
+                                .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
+                        )
+                        .padding([0, 12, 8, 12])
+                        .into(),
+                    );
+                }
+            } else {
+                for item in &self.outline {
+                    let line = item.line;
+                    items.push(
+                        widget::container(
+                            widget::button::text(format!("{} {}", item.kind.label(), item.name))
+                                .padding([3, 10])
+                                .on_press(Message::OutlineItemClicked(line))
+                                .width(Length::Fill),
+                        )
+                        .padding([0, 6])
                         .width(Length::Fill)
                         .into(),
-                );
+                    );
+                }
             }
         }
         items.push(
-            widget::row(vec![
-                widget::text_input("/path/to/project", self.open_path.as_str())
-                    .on_input(Message::OpenPathChanged)
-                    .on_submit(|_| Message::OpenPathSubmit)
-                    .width(Length::Fill)
-                    .into(),
-                widget::button::text("Open")
-                    .on_press(Message::OpenPathSubmit)
-                    .into(),
-            ])
-            .spacing(6)
+            widget::container(
+                widget::row(vec![
+                    widget::text_input("/path/to/project", self.open_path.as_str())
+                        .on_input(Message::OpenPathChanged)
+                        .on_submit(|_| Message::OpenPathSubmit)
+                        .width(Length::Fill)
+                        .into(),
+                    widget::button::text("Open")
+                        .on_press(Message::OpenPathSubmit)
+                        .into(),
+                ])
+                .spacing(6),
+            )
+            .padding([10, 12])
+            .width(Length::Fill)
             .into(),
         );
         widget::container(
             widget::scrollable(
                 widget::column(items)
-                    .spacing(4)
-                    .padding(8)
+                    .spacing(2)
+                    .padding([0, 0, 12, 0])
                     .width(Length::Fill),
             )
             .height(Length::Fill)
@@ -9315,138 +9585,329 @@ impl App {
         )
         .width(Length::Fixed(SIDE_LEFT_WIDTH))
         .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 0.0, false)
+        }))
         .into()
     }
 
-    /// One Git manager file row: status letter + label (click
-    /// shows the diff in the centre), open-in-editor, discard
-    /// (unstaged/untracked only, confirm banner), and the
-    /// stage/unstage button.
+    // --- Mockup resemblance helpers (Git Manager + interface
+    // mockups, Joel 2026-12-13). The mockups separate regions
+    // with panel surfaces, 1px borders, caps section heads,
+    // pills/chips and underline tabs; these build those from
+    // the active theme palette so every theme follows.
+
+    /// Caps section head, mockup style: 11px, dim. (Letter
+    /// spacing is not exposed by pinned libcosmic text.)
+    fn caps_head(&self, label: &str) -> Element<'_, Message> {
+        widget::text(label.to_uppercase())
+            .size(11)
+            .class(cosmic::theme::Text::Color(hex_color(
+                self.palette().muted_text,
+            )))
+            .into()
+    }
+
+    /// 1px divider in the palette border colour.
+    fn divider(&self) -> Element<'_, Message> {
+        let palette = self.palette();
+        widget::container(widget::Space::new().height(Length::Fixed(1.0)))
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(move |_theme| {
+                surface_style(palette, palette.border, 0.0, false)
+            }))
+            .into()
+    }
+
+    /// Rounded pill (branch / ahead / behind / diff chips).
+    fn pill(
+        &self,
+        label: String,
+        fg: &'static str,
+        bg: &'static str,
+        alpha: f32,
+    ) -> Element<'_, Message> {
+        let palette = self.palette();
+        widget::container(
+            widget::text(label)
+                .size(12)
+                .class(cosmic::theme::Text::Color(hex_color(fg))),
+        )
+        .padding([4, 9])
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            tint_style(palette, bg, alpha, 20.0)
+        }))
+        .into()
+    }
+
+    /// Underline tab, mockup style: label + 2px accent bar
+    /// under the active tab, transparent bar otherwise so the
+    /// row height never jumps.
+    fn underline_tab(&self, label: String, active: bool, msg: Message) -> Element<'_, Message> {
+        let palette = self.palette();
+        let bar = widget::container(widget::Space::new().height(Length::Fixed(2.0)))
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(move |_theme| {
+                if active {
+                    surface_style(palette, palette.accent, 0.0, false)
+                } else {
+                    cosmic::iced::widget::container::Style::default()
+                }
+            }));
+        widget::column(vec![
+            widget::button::text(label).on_press(msg).into(),
+            bar.into(),
+        ])
+        .spacing(2)
+        .into()
+    }
+
+    /// Status chip for a Git file row: 18px rounded square,
+    /// tinted by status letter, letter centred.
+    fn git_chip(&self, letter: char) -> Element<'_, Message> {
+        let palette = self.palette();
+        let colour = match letter {
+            'A' => palette.diff_add,
+            'D' => palette.diff_remove,
+            'U' | '?' => palette.highlight,
+            'R' | 'C' => palette.secondary_text,
+            _ => palette.accent_text,
+        };
+        widget::container(
+            widget::text(letter.to_string())
+                .size(10)
+                .class(cosmic::theme::Text::Color(hex_color(colour))),
+        )
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(18.0))
+        .align_x(cosmic::iced::alignment::Horizontal::Center)
+        .align_y(cosmic::iced::alignment::Vertical::Center)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            tint_style(palette, colour, 0.18, 5.0)
+        }))
+        .into()
+    }
+
+    fn git_stat<'a>(stats: &'a [FileStat], path: &str) -> Option<&'a FileStat> {
+        stats.iter().find(|s| s.path == path)
+    }
+
+    /// One Git manager file row, mockup style: status chip,
+    /// filename over dim directory, +/− stats, stage/unstage
+    /// icon button. Open/Discard live in the diff head now —
+    /// the row stays one line like the mockup.
     fn git_row(
         &self,
         letter: char,
-        label: &str,
         path: &str,
         staged: bool,
+        stat: Option<&FileStat>,
         action_label: &str,
         action: Message,
     ) -> Element<'_, Message> {
+        let palette = self.palette();
         let selected = self.git_mgr.selected.as_ref() == Some(&(path.to_string(), staged));
-        let text = format!("{letter}  {}", truncate_middle(label, 26));
-        let open = if selected {
-            widget::button::standard(text)
-        } else {
-            widget::button::text(text)
-        }
-        .on_press(Message::GitShowDiff(path.to_string(), staged))
-        .width(Length::Fill);
-        let mut row_items: Vec<Element<'_, Message>> = vec![open.into()];
-        row_items.push(
-            widget::button::text("Open")
-                .on_press(Message::GitOpenFile(path.to_string()))
-                .into(),
-        );
-        if !staged {
-            let untracked = letter == '?';
-            row_items.push(
-                widget::button::text("Discard")
-                    .on_press_maybe(
-                        (!self.git_busy)
-                            .then_some(Message::GitDiscardFile(path.to_string(), untracked)),
-                    )
+        let (dir, name) = match path.rsplit_once('/') {
+            Some((d, n)) => (format!("{d}/"), n.to_string()),
+            None => ("root".to_string(), path.to_string()),
+        };
+        let mut row_items: Vec<Element<'_, Message>> = vec![
+            self.git_chip(letter),
+            widget::button::custom(widget::column(vec![
+                widget::text(truncate_middle(&name, 24)).size(13).into(),
+                widget::text(truncate_middle(&dir, 28))
+                    .size(11)
+                    .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
                     .into(),
-            );
+            ]))
+            .class(cosmic::theme::Button::Text)
+            .padding([2, 4])
+            .on_press(Message::GitShowDiff(path.to_string(), staged))
+            .width(Length::Fill)
+            .into(),
+        ];
+        if let Some(stat) = stat {
+            if let Some(add) = stat.additions {
+                row_items.push(
+                    widget::text(format!("+{add}"))
+                        .size(11)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.diff_add)))
+                        .into(),
+                );
+            }
+            if let Some(del) = stat.deletions {
+                if del > 0 {
+                    row_items.push(
+                        widget::text(format!("−{del}"))
+                            .size(11)
+                            .class(cosmic::theme::Text::Color(hex_color(palette.diff_remove)))
+                            .into(),
+                    );
+                }
+            }
         }
         row_items.push(
-            widget::button::text(action_label.to_string())
+            widget::button::standard(action_label.to_string())
+                .padding([2, 8])
                 .on_press_maybe((!self.git_busy).then_some(action))
                 .into(),
         );
-        widget::row(row_items).spacing(4).into()
+        widget::container(
+            widget::row(row_items)
+                .spacing(6)
+                .align_y(cosmic::iced::Alignment::Center),
+        )
+        .padding([4, 6])
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            if selected {
+                tint_style(palette, palette.accent, 0.16, 8.0)
+            } else {
+                cosmic::iced::widget::container::Style::default()
+            }
+        }))
+        .into()
     }
 
-    /// Left column of the Git manager: repo strip, commit box,
-    /// staged / changes / untracked lists (round-3 panel,
-    /// extended). Fixed 300px, scrolling.
-    fn git_panel_view(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = vec![widget::row(vec![
-            widget::text::heading("Source Control").into(),
+    /// Mockup section head: divider + caps title with count
+    /// + optional Stage/Unstage-all link on the right.
+    fn git_section_head(
+        &self,
+        title: &str,
+        count: usize,
+        all: Option<(&str, Message)>,
+    ) -> Vec<Element<'_, Message>> {
+        let mut head: Vec<Element<'_, Message>> = vec![
+            self.caps_head(&format!("{title}  {count}")),
             widget::text("").width(Length::Fill).into(),
-            widget::button::text("Refresh")
-                .on_press_maybe((!self.git_busy).then_some(Message::GitRefresh))
+        ];
+        if let Some((label, msg)) = all {
+            head.push(
+                widget::button::text(label.to_string())
+                    .padding([2, 6])
+                    .on_press_maybe((!self.git_busy).then_some(msg))
+                    .into(),
+            );
+        }
+        vec![
+            self.divider(),
+            widget::container(widget::row(head).align_y(cosmic::iced::Alignment::Center))
+                .padding([8, 12, 4, 12])
+                .width(Length::Fill)
                 .into(),
-        ])
-        .spacing(4)
+        ]
+    }
+
+    /// Left column of the Git manager (mockup: 308px panel):
+    /// SOURCE CONTROL head, commit-box card, then STAGED /
+    /// CHANGES / UNTRACKED sections with caps heads, counts
+    /// and Stage/Unstage-all, merge section when conflicted.
+    fn git_panel_view(&self) -> Element<'_, Message> {
+        let palette = self.palette();
+        let mut items: Vec<Element<'_, Message>> = vec![widget::container(
+            widget::row(vec![
+                self.caps_head("Source Control"),
+                widget::text("").width(Length::Fill).into(),
+                widget::button::text("Refresh")
+                    .padding([2, 6])
+                    .on_press_maybe((!self.git_busy).then_some(Message::GitRefresh))
+                    .into(),
+            ])
+            .align_y(cosmic::iced::Alignment::Center),
+        )
+        .padding([10, 12])
+        .width(Length::Fill)
         .into()];
 
         if self.project.is_none() {
             items.push(
-                widget::text("Open a project first — or clone one from the Clone tab.").into(),
+                widget::container(widget::text(
+                    "Open a project first — or clone one from the Clone tab.",
+                ))
+                .padding([0, 12])
+                .into(),
             );
         } else if let Some(status) = &self.git_status {
-            if let Some(branch) = &status.branch {
-                let mut strip = format!("⎇ {branch}");
-                if status.ahead > 0 {
-                    strip.push_str(&format!(" ↑{}", status.ahead));
-                }
-                if status.behind > 0 {
-                    strip.push_str(&format!(" ↓{}", status.behind));
-                }
-                if let Some(up) = &status.upstream {
-                    strip.push_str(&format!(" vs {up}"));
-                }
-                items.push(
-                    widget::text(strip)
-                        .class(cosmic::theme::Text::Color(hex_color(
-                            self.palette().accent_text,
-                        )))
-                        .into(),
-                );
+            // Commit box card.
+            let staged_count = status.staged().len();
+            let mut author_line = format!(
+                "{} {} staged",
+                staged_count,
+                plural(staged_count, "file", "files")
+            );
+            if let Some(author) = &self.git_mgr.author {
+                author_line.push_str(&format!(" · author {author}"));
             }
-            let conflicts = status.conflicts();
-            if !conflicts.is_empty() {
-                items.push(
-                    widget::text(format!(
-                        "⚠ {} conflict{}: {}",
-                        conflicts.len(),
-                        if conflicts.len() == 1 { "" } else { "s" },
-                        conflicts
-                            .iter()
-                            .map(|e| e.path.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ))
-                    .class(cosmic::theme::Text::Color(hex_color(
-                        self.palette().highlight,
-                    )))
-                    .into(),
-                );
-            }
-            if self.git_busy {
-                items.push(widget::text("Working…").into());
-            }
-            if let Some(error) = &self.git_error {
-                items.push(widget::text(error.clone()).into());
-            }
-            items.push(
-                widget::text_input("Commit message", self.git_message.as_str())
+            let card = widget::container(
+                widget::column(vec![
+                    widget::text_input(
+                        "Message — e.g. Wire Git panel diff view",
+                        self.git_message.as_str(),
+                    )
                     .on_input(Message::GitCommitMessageChanged)
                     .on_submit(|_| Message::GitCommit)
                     .width(Length::Fill)
                     .into(),
-            );
+                    widget::row(vec![
+                        widget::button::suggested("✓ Commit")
+                            .on_press_maybe((!self.git_busy).then_some(Message::GitCommit))
+                            .width(Length::FillPortion(1))
+                            .into(),
+                        widget::button::standard("Commit & Push")
+                            .on_press_maybe((!self.git_busy).then_some(Message::GitCommitAndPush))
+                            .width(Length::FillPortion(1))
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .into(),
+                    widget::row(vec![
+                        widget::checkbox(self.git_mgr.amend)
+                            .on_toggle(Message::GitAmendToggled)
+                            .into(),
+                        widget::text("Amend last commit").size(13).into(),
+                    ])
+                    .spacing(6)
+                    .align_y(cosmic::iced::Alignment::Center)
+                    .into(),
+                    widget::text(author_line)
+                        .size(12)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                        .into(),
+                ])
+                .spacing(8),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(move |_theme| {
+                surface_style(palette, palette.background, 11.0, true)
+            }));
             items.push(
-                widget::button::suggested("Commit")
-                    .on_press_maybe((!self.git_busy).then_some(Message::GitCommit))
+                widget::container(card)
+                    .padding([0, 12, 12, 12])
                     .width(Length::Fill)
                     .into(),
             );
+            if self.git_busy {
+                items.push(
+                    widget::container(widget::text("Working…"))
+                        .padding([0, 12, 8, 12])
+                        .into(),
+                );
+            }
             if let Some(notice) = &self.git_notice {
                 items.push(
-                    widget::text(notice.clone())
-                        .class(cosmic::theme::Text::Color(hex_color(
-                            self.palette().highlight,
-                        )))
+                    widget::container(
+                        widget::text(notice.clone())
+                            .class(cosmic::theme::Text::Color(hex_color(palette.highlight))),
+                    )
+                    .padding([0, 12, 8, 12])
+                    .into(),
+                );
+            }
+            if let Some(error) = &self.git_error {
+                items.push(
+                    widget::container(widget::text(error.clone()))
+                        .padding([0, 12, 8, 12])
                         .into(),
                 );
             }
@@ -9454,91 +9915,143 @@ impl App {
             let staged = status.staged();
             let unstaged = status.unstaged();
             let untracked = status.untracked();
+            let conflicts = status.conflicts();
             if status.is_clean() {
-                items.push(widget::text("No changes — working tree clean.").into());
+                items.push(
+                    widget::container(widget::text("No changes — working tree clean."))
+                        .padding([4, 12])
+                        .into(),
+                );
             }
             if !staged.is_empty() {
-                items.push(
-                    widget::row(vec![
-                        widget::text::heading(format!("Staged Changes ({})", staged.len())).into(),
-                        widget::text("").width(Length::Fill).into(),
-                        widget::button::text("Unstage all")
-                            .on_press_maybe((!self.git_busy).then_some(Message::GitUnstageAll))
-                            .into(),
-                    ])
-                    .spacing(4)
-                    .into(),
-                );
+                items.extend(self.git_section_head(
+                    "Staged Changes",
+                    staged.len(),
+                    Some(("Unstage all", Message::GitUnstageAll)),
+                ));
                 for entry in staged {
-                    let label = match &entry.orig_path {
-                        Some(orig) => format!("{} <- {}", entry.path, orig),
-                        None => entry.path.clone(),
-                    };
-                    items.push(self.git_row(
-                        entry.index,
-                        &label,
-                        &entry.path,
-                        true,
-                        "−",
-                        Message::GitUnstage(entry.path.clone()),
-                    ));
+                    items.push(
+                        widget::container(self.git_row(
+                            entry.index,
+                            &entry.path,
+                            true,
+                            Self::git_stat(&self.git_mgr.staged_stats, &entry.path),
+                            "−",
+                            Message::GitUnstage(entry.path.clone()),
+                        ))
+                        .padding([0, 6])
+                        .width(Length::Fill)
+                        .into(),
+                    );
                 }
             }
-            if !unstaged.is_empty() || !untracked.is_empty() {
-                items.push(
-                    widget::row(vec![
-                        widget::text::heading(format!(
-                            "Changes ({})",
-                            unstaged.len() + untracked.len()
+            if !unstaged.is_empty() {
+                items.extend(self.git_section_head(
+                    "Changes",
+                    unstaged.len(),
+                    Some(("Stage all", Message::GitStageAll)),
+                ));
+                for entry in unstaged {
+                    items.push(
+                        widget::container(self.git_row(
+                            entry.worktree,
+                            &entry.path,
+                            false,
+                            Self::git_stat(&self.git_mgr.unstaged_stats, &entry.path),
+                            "+",
+                            Message::GitStage(entry.path.clone()),
                         ))
+                        .padding([0, 6])
+                        .width(Length::Fill)
                         .into(),
-                        widget::text("").width(Length::Fill).into(),
-                        widget::button::text("Stage all")
-                            .on_press_maybe((!self.git_busy).then_some(Message::GitStageAll))
-                            .into(),
-                    ])
-                    .spacing(4)
+                    );
+                }
+            }
+            if !untracked.is_empty() {
+                items.extend(self.git_section_head("Untracked", untracked.len(), None));
+                for entry in untracked {
+                    items.push(
+                        widget::container(self.git_row(
+                            '?',
+                            &entry.path,
+                            false,
+                            Self::git_stat(&self.git_mgr.untracked_stats, &entry.path),
+                            "+",
+                            Message::GitStage(entry.path.clone()),
+                        ))
+                        .padding([0, 6])
+                        .width(Length::Fill)
+                        .into(),
+                    );
+                }
+            }
+            if !conflicts.is_empty() {
+                items.extend(self.git_section_head("Merge in Progress", conflicts.len(), None));
+                items.push(
+                    widget::container(
+                        widget::text(format!(
+                            "{} {} — resolve, then stage the file. Open shows it in the editor.",
+                            conflicts.len(),
+                            plural(conflicts.len(), "conflict", "conflicts")
+                        ))
+                        .size(12)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.highlight))),
+                    )
+                    .padding([2, 12])
                     .into(),
                 );
-                for entry in unstaged {
-                    items.push(self.git_row(
-                        entry.worktree,
-                        &entry.path,
-                        &entry.path,
-                        false,
-                        "+",
-                        Message::GitStage(entry.path.clone()),
-                    ));
-                }
-                for entry in untracked {
-                    items.push(self.git_row(
-                        '?',
-                        &entry.path,
-                        &entry.path,
-                        false,
-                        "+",
-                        Message::GitStage(entry.path.clone()),
-                    ));
+                for entry in conflicts {
+                    items.push(
+                        widget::container(
+                            widget::row(vec![
+                                self.git_chip('U'),
+                                widget::text(truncate_middle(&entry.path, 30))
+                                    .size(13)
+                                    .width(Length::Fill)
+                                    .into(),
+                                widget::button::standard("Open")
+                                    .padding([2, 8])
+                                    .on_press(Message::GitOpenFile(entry.path.clone()))
+                                    .into(),
+                            ])
+                            .spacing(6)
+                            .align_y(cosmic::iced::Alignment::Center),
+                        )
+                        .padding([4, 12])
+                        .width(Length::Fill)
+                        .into(),
+                    );
                 }
             }
         } else if let Some(error) = &self.git_error {
-            items.push(widget::text(error.clone()).into());
+            items.push(
+                widget::container(widget::text(error.clone()))
+                    .padding([0, 12])
+                    .into(),
+            );
         } else {
-            items.push(widget::text("Reading git status…").into());
+            items.push(
+                widget::container(widget::text("Reading git status…"))
+                    .padding([0, 12])
+                    .into(),
+            );
         }
 
         widget::container(
             widget::scrollable(
                 widget::column(items)
-                    .spacing(4)
-                    .padding(8)
+                    .spacing(2)
+                    .padding([0, 0, 12, 0])
                     .width(Length::Fill),
             )
             .height(Length::Fill)
             .width(Length::Fill),
         )
-        .width(Length::Fixed(300.0))
+        .width(Length::Fixed(308.0))
         .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 0.0, false)
+        }))
         .into()
     }
 
@@ -10867,7 +11380,15 @@ impl App {
             .into()
     }
 
+    /// The dedicated Git view, rebuilt to Joel's approved
+    /// mockup (2026-12-13 resemblance round): action bar
+    /// (Clone/Fetch/Pull/Push primary/Sync, right-aligned),
+    /// repo strip (name, slug, branch pill, ahead/behind
+    /// pills), then 308px lists | centre (underline tabs,
+    /// diff, Git Output) | 292px branches/history/stashes/
+    /// remotes. Other tabs replace the centre column.
     fn git_manager_view(&self) -> Element<'_, Message> {
+        let palette = self.palette();
         let (ahead, behind) = self
             .git_status
             .as_ref()
@@ -10875,124 +11396,270 @@ impl App {
             .unwrap_or((0, 0));
         let busy = self.git_busy;
         let has_project = self.project.is_some();
-        let action = |label: String, msg: Message, enabled: bool| -> Element<'_, Message> {
-            widget::button::text(label)
+        let repo_name = self
+            .project
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Git".to_string());
+        // --- Action bar (mockup titlebar right) ---
+        let action = |label: String, msg: Message, enabled: bool, primary: bool| {
+            let button = if primary {
+                widget::button::suggested(label)
+            } else {
+                widget::button::standard(label)
+            };
+            button
+                .padding([6, 13])
                 .on_press_maybe((enabled && !busy).then_some(msg))
                 .into()
         };
-        let mut top: Vec<Element<'_, Message>> = vec![
-            action("Clone".into(), Message::GitTabSelected(GitTab::Clone), true),
-            action("Fetch".into(), Message::GitFetch, has_project),
-            action(
-                if behind > 0 {
-                    format!("Pull ↓{behind}")
-                } else {
-                    "Pull".into()
-                },
-                Message::GitPull,
-                has_project,
-            ),
-            action(
-                if ahead > 0 {
-                    format!("Push ↑{ahead}")
-                } else {
-                    "Push".into()
-                },
-                Message::GitPush,
-                has_project,
-            ),
-            action("Sync".into(), Message::GitSync, has_project),
-            widget::text("").width(Length::Fill).into(),
-        ];
-        for (label, tab) in [
-            ("Changes", GitTab::Changes),
+        let action_bar = widget::container(
+            widget::row(vec![
+                widget::text(format!("⎇ Git — {repo_name}"))
+                    .size(13)
+                    .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                    .into(),
+                widget::text("").width(Length::Fill).into(),
+                action(
+                    "⬇ Clone".into(),
+                    Message::GitTabSelected(GitTab::Clone),
+                    true,
+                    false,
+                ),
+                action("Fetch".into(), Message::GitFetch, has_project, false),
+                action(
+                    if behind > 0 {
+                        format!("Pull ↓{behind}")
+                    } else {
+                        "Pull".into()
+                    },
+                    Message::GitPull,
+                    has_project,
+                    false,
+                ),
+                action(
+                    if ahead > 0 {
+                        format!("Push ↑{ahead}")
+                    } else {
+                        "Push".into()
+                    },
+                    Message::GitPush,
+                    has_project,
+                    true,
+                ),
+                action("⇅ Sync".into(), Message::GitSync, has_project, false),
+            ])
+            .spacing(8)
+            .align_y(cosmic::iced::Alignment::Center),
+        )
+        .padding([8, 14])
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.status_background, 0.0, false)
+        }));
+
+        let mut items: Vec<Element<'_, Message>> = vec![action_bar.into(), self.divider()];
+
+        // --- Repo strip ---
+        if let Some(status) = &self.git_status {
+            let slug = self
+                .git_mgr
+                .remotes
+                .iter()
+                .find(|r| r.name == "origin")
+                .or_else(|| self.git_mgr.remotes.first())
+                .map(|r| git::remote_slug(&r.fetch_url));
+            let branch_label = match &status.branch {
+                Some(b) => format!("⎇ {b} ▾"),
+                None => "detached HEAD".to_string(),
+            };
+            let mut strip: Vec<Element<'_, Message>> =
+                vec![widget::text(repo_name.clone()).size(14).into()];
+            if let Some(slug) = slug {
+                strip.push(
+                    widget::text(slug)
+                        .size(12)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                        .into(),
+                );
+            }
+            strip.push(
+                widget::button::standard(branch_label)
+                    .padding([4, 10])
+                    .on_press(Message::GitTabSelected(GitTab::Branches))
+                    .into(),
+            );
+            if ahead > 0 {
+                strip.push(self.pill(
+                    format!("↑ {ahead} ahead"),
+                    palette.accent_text,
+                    palette.accent,
+                    0.18,
+                ));
+            }
+            if behind > 0 {
+                strip.push(self.pill(
+                    format!("↓ {behind} behind"),
+                    palette.highlight,
+                    palette.highlight,
+                    0.16,
+                ));
+            }
+            let conflicts = status.conflicts().len();
+            if conflicts > 0 {
+                strip.push(self.pill(
+                    format!("⚠ {conflicts} conflict(s)"),
+                    palette.highlight,
+                    palette.highlight,
+                    0.16,
+                ));
+            }
+            strip.push(widget::text("").width(Length::Fill).into());
+            let right = match &status.upstream {
+                Some(up) => up.clone(),
+                None => "no upstream".to_string(),
+            };
+            strip.push(
+                widget::text(right)
+                    .size(12)
+                    .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                    .into(),
+            );
+            items.push(
+                widget::container(
+                    widget::row(strip)
+                        .spacing(10)
+                        .align_y(cosmic::iced::Alignment::Center),
+                )
+                .padding([8, 14])
+                .width(Length::Fill)
+                .class(cosmic::theme::Container::custom(move |_theme| {
+                    surface_style(palette, palette.background, 0.0, false)
+                }))
+                .into(),
+            );
+            items.push(self.divider());
+        } else if let Some(error) = &self.git_error {
+            items.push(
+                widget::container(
+                    widget::text(error.clone())
+                        .class(cosmic::theme::Text::Color(hex_color(palette.highlight))),
+                )
+                .padding([8, 14])
+                .width(Length::Fill)
+                .into(),
+            );
+            items.push(self.divider());
+        }
+
+        // Confirm banner for destructive actions (kept;
+        // mockup has no modal, native keeps the safeguard).
+        if let Some(confirm) = &self.git_mgr.confirm {
+            items.push(
+                widget::container(
+                    widget::row(vec![
+                        widget::text(confirm.prompt())
+                            .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
+                            .width(Length::Fill)
+                            .into(),
+                        widget::button::suggested("Yes, do it")
+                            .on_press(Message::GitConfirmYes)
+                            .into(),
+                        widget::button::standard("Cancel")
+                            .on_press(Message::GitConfirmNo)
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center),
+                )
+                .padding([8, 14])
+                .width(Length::Fill)
+                .class(cosmic::theme::Container::custom(move |_theme| {
+                    tint_style(palette, palette.highlight, 0.12, 0.0)
+                }))
+                .into(),
+            );
+            items.push(self.divider());
+        }
+
+        // --- Centre column: underline tabs + body + output ---
+        let tab = self.git_mgr.tab();
+        let mut tab_row: Vec<Element<'_, Message>> = Vec::new();
+        for (label, t) in [
+            ("Diff", GitTab::Changes),
             ("History", GitTab::History),
             ("Branches & Tags", GitTab::Branches),
             ("Remotes", GitTab::Remotes),
             ("Clone", GitTab::Clone),
         ] {
-            let button = if self.git_mgr.tab() == tab {
-                widget::button::standard(label)
-            } else {
-                widget::button::text(label)
-            };
-            top.push(button.on_press(Message::GitTabSelected(tab)).into());
+            tab_row.push(self.underline_tab(
+                label.to_string(),
+                tab == t,
+                Message::GitTabSelected(t),
+            ));
         }
-        let mut items: Vec<Element<'_, Message>> = vec![widget::row(top).spacing(4).into()];
-        // Repo strip.
-        if let Some(status) = &self.git_status {
-            let mut strip = match &status.branch {
-                Some(b) => format!("⎇ {b}"),
-                None => "detached HEAD".to_string(),
-            };
-            if ahead > 0 {
-                strip.push_str(&format!(" ↑{ahead}"));
+        tab_row.push(widget::text("").width(Length::Fill).into());
+        if matches!(tab, GitTab::Changes | GitTab::History) {
+            // Segmented Unified | Split (mockup): active is
+            // the solid accent button.
+            for (label, mode) in [
+                ("Unified", GitDiffMode::Unified),
+                ("Split", GitDiffMode::Split),
+            ] {
+                let button = if self.git_mgr.diff_mode() == mode {
+                    widget::button::suggested(label)
+                } else {
+                    widget::button::standard(label)
+                };
+                tab_row.push(
+                    button
+                        .padding([4, 12])
+                        .on_press(Message::GitDiffModeSelected(mode))
+                        .into(),
+                );
             }
-            if behind > 0 {
-                strip.push_str(&format!(" ↓{behind}"));
-            }
-            if let Some(up) = &status.upstream {
-                strip.push_str(&format!(" vs {up}"));
-            } else {
-                strip.push_str(" (no upstream)");
-            }
-            let conflicts = status.conflicts().len();
-            if conflicts > 0 {
-                strip.push_str(&format!("  ⚠ {conflicts} conflict(s)"));
-            }
-            items.push(
-                widget::text(strip)
-                    .class(cosmic::theme::Text::Color(hex_color(
-                        self.palette().accent_text,
-                    )))
-                    .into(),
-            );
-        } else if let Some(error) = &self.git_error {
-            items.push(
-                widget::text(error.clone())
-                    .class(cosmic::theme::Text::Color(hex_color(
-                        self.palette().highlight,
-                    )))
-                    .into(),
-            );
         }
-        // Confirm banner for destructive actions.
-        if let Some(confirm) = &self.git_mgr.confirm {
-            items.push(
-                widget::row(vec![
-                    widget::text(confirm.prompt())
-                        .class(cosmic::theme::Text::Color(hex_color(
-                            self.palette().highlight,
-                        )))
-                        .width(Length::Fill)
-                        .into(),
-                    widget::button::suggested("Yes, do it")
-                        .on_press(Message::GitConfirmYes)
-                        .into(),
-                    widget::button::text("Cancel")
-                        .on_press(Message::GitConfirmNo)
-                        .into(),
-                ])
-                .spacing(6)
-                .into(),
-            );
-        }
-        let body: Element<'_, Message> = match self.git_mgr.tab() {
-            GitTab::Changes => widget::row(vec![
-                self.git_panel_view(),
-                self.git_diff_view(),
-                self.git_right_view(),
-            ])
-            .spacing(8)
-            .height(Length::Fill)
-            .into(),
+        let centre_body: Element<'_, Message> = match tab {
+            GitTab::Changes => self.git_diff_view(),
             GitTab::History => widget::row(vec![self.git_history_view(), self.git_diff_view()])
-                .spacing(8)
+                .spacing(0)
                 .height(Length::Fill)
                 .into(),
             GitTab::Branches => self.git_branches_view(),
             GitTab::Remotes => self.git_remotes_view(),
             GitTab::Clone => self.git_clone_view(),
+        };
+        let centre = widget::column(vec![
+            widget::container(
+                widget::row(tab_row)
+                    .spacing(14)
+                    .align_y(cosmic::iced::Alignment::Center),
+            )
+            .padding([8, 12, 0, 12])
+            .width(Length::Fill)
+            .into(),
+            self.divider(),
+            widget::container(centre_body)
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into(),
+            self.git_output_view(),
+        ])
+        .spacing(0)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let body: Element<'_, Message> = if tab == GitTab::Changes {
+            widget::row(vec![
+                self.git_panel_view(),
+                centre.into(),
+                self.git_right_view(),
+            ])
+            .spacing(0)
+            .height(Length::Fill)
+            .into()
+        } else {
+            centre.into()
         };
         items.push(
             widget::container(body)
@@ -11000,132 +11667,270 @@ impl App {
                 .width(Length::Fill)
                 .into(),
         );
-        items.push(self.git_output_view());
         widget::column(items)
-            .spacing(6)
-            .padding(8)
+            .spacing(0)
+            .padding(0)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
     }
 
-    /// Git Output: the transcript of real git commands and
-    /// their output (streamed for clone/fetch/pull/push).
+    /// Git Output (mockup: under the centre, underline tab,
+    /// mono transcript). Terminal/Problems tabs in the mockup
+    /// are dead there; the real ones live in the bottom panel,
+    /// so only Git Output is shown here — no dead tabs.
     fn git_output_view(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading("Git Output").into()];
+        let palette = self.palette();
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
         if self.git_mgr.output.is_empty() {
-            items.push(widget::text("Git commands and their output appear here.").into());
+            items.push(
+                widget::text("Git commands and their output appear here.")
+                    .size(12)
+                    .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                    .into(),
+            );
         } else {
             for line in self.git_mgr.output.iter().rev().take(60).rev() {
                 let colour = if line.starts_with("$ ") {
-                    hex_color(self.palette().secondary_text)
+                    palette.text
+                } else if line.starts_with("✓") || line.contains("ahead") {
+                    palette.diff_add
                 } else {
-                    hex_color(self.palette().text)
+                    palette.muted_text
                 };
                 items.push(
                     widget::text(line.clone())
-                        .class(cosmic::theme::Text::Color(colour))
+                        .font(cosmic::iced::Font::MONOSPACE)
+                        .size(12)
+                        .class(cosmic::theme::Text::Color(hex_color(colour)))
                         .into(),
                 );
             }
         }
-        widget::container(
-            widget::scrollable(
-                widget::column(items)
-                    .spacing(2)
-                    .padding(8)
-                    .width(Length::Fill),
+        widget::column(vec![
+            self.divider(),
+            widget::container(self.underline_tab(
+                "Git Output".to_string(),
+                true,
+                Message::GitRefresh,
+            ))
+            .padding([6, 12, 0, 12])
+            .width(Length::Fill)
+            .into(),
+            widget::container(
+                widget::scrollable(
+                    widget::column(items)
+                        .spacing(2)
+                        .padding([6, 14])
+                        .width(Length::Fill),
+                )
+                .height(Length::Fill)
+                .width(Length::Fill),
             )
-            .height(Length::Fill)
-            .width(Length::Fill),
-        )
-        .height(Length::Fixed(130.0))
+            .height(Length::Fixed(140.0))
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(move |_theme| {
+                surface_style(palette, palette.background, 0.0, false)
+            }))
+            .into(),
+        ])
+        .spacing(0)
         .width(Length::Fill)
         .into()
     }
 
-    /// Diff centre: Unified/Split toggle, per-file sections,
-    /// per-hunk stage/unstage/discard, blame + file history
-    /// for the selected file. Additions in Pluto blue,
-    /// removals in highlight purple, context white, hunk
-    /// headers glow trail.
+    /// Diff centre, mockup style: file head (path, breadcrumb,
+    /// status + stats chips, Stage/Discard/Open), mono diff
+    /// with old/new line-number gutters, sign column and
+    /// tinted add/remove rows, hunk header tinted with
+    /// per-hunk actions, foot with Blame / File history.
+    /// Additions/removals follow the theme palette (Pluto
+    /// blue/purple), not the mockup's green/red tokens.
     fn git_diff_view(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = Vec::new();
-        let title = if self.git_mgr.diff_title.is_empty() {
-            "Diff — click a changed file or a commit".to_string()
-        } else {
-            format!("Diff — {}", self.git_mgr.diff_title)
+        let palette = self.palette();
+        let selected = self.git_mgr.selected.clone();
+        // --- Diff head ---
+        let (head_title, breadcrumb) = match &selected {
+            Some((path, staged)) => {
+                let crumbs = path.replace('/', " › ");
+                let direction = if self.git_mgr.selected_untracked {
+                    "untracked → index"
+                } else if *staged {
+                    "index → HEAD"
+                } else {
+                    "working tree → index"
+                };
+                (path.clone(), format!("{crumbs} · {direction}"))
+            }
+            None if !self.git_mgr.diff_title.is_empty() => {
+                (self.git_mgr.diff_title.clone(), "commit diff".to_string())
+            }
+            None => (
+                "Diff".to_string(),
+                "click a changed file or a commit".to_string(),
+            ),
         };
-        let mut head: Vec<Element<'_, Message>> =
-            vec![widget::text::heading(truncate_middle(&title, 56))
-                .width(Length::Fill)
+        let mut head_row: Vec<Element<'_, Message>> =
+            vec![widget::text(truncate_middle(&head_title, 48))
+                .size(14)
                 .into()];
-        for (label, mode) in [
-            ("Unified", GitDiffMode::Unified),
-            ("Split", GitDiffMode::Split),
-        ] {
-            let button = if self.git_mgr.diff_mode() == mode {
-                widget::button::standard(label)
+        if let Some((path, staged)) = &selected {
+            let chip_label = if self.git_mgr.selected_untracked {
+                "Untracked"
+            } else if *staged {
+                "Staged"
             } else {
-                widget::button::text(label)
+                "Modified"
             };
-            head.push(button.on_press(Message::GitDiffModeSelected(mode)).into());
-        }
-        if let Some((path, _)) = &self.git_mgr.selected {
-            head.push(
-                widget::button::text("Blame")
-                    .on_press_maybe((!self.git_busy).then_some(Message::GitBlame(path.clone())))
+            head_row.push(self.pill(
+                chip_label.to_string(),
+                palette.accent_text,
+                palette.accent,
+                0.14,
+            ));
+            let stats = if self.git_mgr.selected_untracked {
+                &self.git_mgr.untracked_stats
+            } else if *staged {
+                &self.git_mgr.staged_stats
+            } else {
+                &self.git_mgr.unstaged_stats
+            };
+            if let Some(stat) = Self::git_stat(stats, path) {
+                let mut label = String::new();
+                if let Some(add) = stat.additions {
+                    label.push_str(&format!("+{add}"));
+                }
+                if let Some(del) = stat.deletions {
+                    if del > 0 {
+                        label.push_str(&format!(" −{del}"));
+                    }
+                }
+                if !label.is_empty() {
+                    head_row.push(self.pill(label, palette.text, palette.surface_alt, 1.0));
+                }
+            }
+            head_row.push(widget::text("").width(Length::Fill).into());
+            if *staged {
+                head_row.push(
+                    widget::button::standard("Unstage file")
+                        .padding([4, 10])
+                        .on_press_maybe(
+                            (!self.git_busy).then_some(Message::GitUnstage(path.clone())),
+                        )
+                        .into(),
+                );
+            } else {
+                head_row.push(
+                    widget::button::standard("Stage file")
+                        .padding([4, 10])
+                        .on_press_maybe((!self.git_busy).then_some(Message::GitStage(path.clone())))
+                        .into(),
+                );
+                head_row.push(
+                    widget::button::standard("Discard")
+                        .padding([4, 10])
+                        .on_press_maybe((!self.git_busy).then_some(Message::GitDiscardFile(
+                            path.clone(),
+                            self.git_mgr.selected_untracked,
+                        )))
+                        .into(),
+                );
+            }
+            head_row.push(
+                widget::button::standard("Open")
+                    .padding([4, 10])
+                    .on_press(Message::GitOpenFile(path.clone()))
                     .into(),
             );
-            head.push(
-                widget::button::text("File history")
-                    .on_press_maybe(
-                        (!self.git_busy).then_some(Message::GitFileHistory(path.clone())),
-                    )
-                    .into(),
-            );
         }
-        items.push(widget::row(head).spacing(4).into());
+        let head = widget::container(
+            widget::column(vec![
+                widget::row(head_row)
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center)
+                    .into(),
+                widget::text(breadcrumb)
+                    .size(12)
+                    .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                    .into(),
+            ])
+            .spacing(3),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 0.0, false)
+        }));
 
+        // --- Diff body ---
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
         if self.git_mgr.diff_files.is_empty() {
-            items.push(widget::text(
-                "No diff to show — the file matches the index/HEAD, or nothing is selected yet.",
-            )
-            .into());
-        }
-        let selected_staged = self.git_mgr.selected.as_ref().map(|(_, s)| *s);
-        for (fi, file) in self.git_mgr.diff_files.iter().enumerate() {
             items.push(
-                widget::text(format!(
-                    "{}  (+{} −{})",
-                    file.display_path(),
-                    file.additions(),
-                    file.deletions()
+                widget::container(widget::text(
+                    "No diff to show — the file matches the index/HEAD, or nothing is selected yet.",
                 ))
-                .class(cosmic::theme::Text::Color(hex_color(
-                    self.palette().accent_text,
-                )))
+                .padding(14)
                 .into(),
             );
+        }
+        let selected_staged = selected.as_ref().map(|(_, s)| *s);
+        let mono = |text: String, colour: &'static str| {
+            widget::text(text)
+                .font(cosmic::iced::Font::MONOSPACE)
+                .size(12)
+                .class(cosmic::theme::Text::Color(hex_color(colour)))
+        };
+        let gutter = |no: Option<usize>| {
+            widget::container(
+                widget::text(no.map(|n| n.to_string()).unwrap_or_default())
+                    .font(cosmic::iced::Font::MONOSPACE)
+                    .size(11)
+                    .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
+            )
+            .width(Length::Fixed(42.0))
+            .align_x(cosmic::iced::alignment::Horizontal::Right)
+            .padding([0, 6, 0, 0])
+        };
+        for (fi, file) in self.git_mgr.diff_files.iter().enumerate() {
+            if self.git_mgr.diff_files.len() > 1 {
+                items.push(
+                    widget::container(
+                        widget::text(format!(
+                            "{}  (+{} −{})",
+                            file.display_path(),
+                            file.additions(),
+                            file.deletions()
+                        ))
+                        .size(13)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.accent_text))),
+                    )
+                    .padding([8, 14, 4, 14])
+                    .width(Length::Fill)
+                    .class(cosmic::theme::Container::custom(move |_theme| {
+                        surface_style(palette, palette.surface, 0.0, false)
+                    }))
+                    .into(),
+                );
+            }
             if file.binary {
-                items.push(widget::text("Binary file — no text diff.").into());
+                items.push(
+                    widget::container(widget::text("Binary file — no text diff."))
+                        .padding(14)
+                        .into(),
+                );
                 continue;
             }
             for (hi, hunk) in file.hunks.iter().enumerate() {
                 let mut hunk_head: Vec<Element<'_, Message>> =
-                    vec![widget::text(hunk.header.clone())
-                        .class(cosmic::theme::Text::Color(hex_color(
-                            self.palette().secondary_text,
-                        )))
+                    vec![mono(format!("… … {}", hunk.header), palette.secondary_text)
                         .width(Length::Fill)
                         .into()];
-                // Per-hunk actions only for a working-tree file
-                // diff (not a commit diff, not untracked).
                 if let Some(staged) = selected_staged {
                     if !self.git_mgr.selected_untracked {
                         if staged {
                             hunk_head.push(
                                 widget::button::text("Unstage hunk")
+                                    .padding([2, 6])
                                     .on_press_maybe(
                                         (!self.git_busy).then_some(Message::GitUnstageHunk(fi, hi)),
                                     )
@@ -11134,6 +11939,7 @@ impl App {
                         } else {
                             hunk_head.push(
                                 widget::button::text("Stage hunk")
+                                    .padding([2, 6])
                                     .on_press_maybe(
                                         (!self.git_busy).then_some(Message::GitStageHunk(fi, hi)),
                                     )
@@ -11141,6 +11947,7 @@ impl App {
                             );
                             hunk_head.push(
                                 widget::button::text("Discard hunk")
+                                    .padding([2, 6])
                                     .on_press_maybe(
                                         (!self.git_busy).then_some(Message::GitDiscardHunk(fi, hi)),
                                     )
@@ -11149,41 +11956,130 @@ impl App {
                         }
                     }
                 }
-                items.push(widget::row(hunk_head).spacing(4).into());
+                items.push(
+                    widget::container(
+                        widget::row(hunk_head)
+                            .spacing(4)
+                            .align_y(cosmic::iced::Alignment::Center),
+                    )
+                    .padding([4, 8])
+                    .width(Length::Fill)
+                    .class(cosmic::theme::Container::custom(move |_theme| {
+                        tint_style(palette, palette.accent, 0.12, 0.0)
+                    }))
+                    .into(),
+                );
                 match self.git_mgr.diff_mode() {
                     GitDiffMode::Unified => {
-                        for line in &hunk.lines {
-                            let colour = match line.kind {
-                                DiffLineKind::Add => hex_color(self.palette().diff_add),
-                                DiffLineKind::Remove => hex_color(self.palette().diff_remove),
-                                DiffLineKind::Meta => hex_color(self.palette().diff_meta),
-                                DiffLineKind::Context => hex_color(self.palette().diff_context),
+                        let numbers = git::unified_line_numbers(hunk);
+                        for (line, (old_no, new_no)) in hunk.lines.iter().zip(numbers) {
+                            let (colour, sign, tint) = match line.kind {
+                                DiffLineKind::Add => {
+                                    (palette.diff_add, "+", Some(palette.diff_add))
+                                }
+                                DiffLineKind::Remove => {
+                                    (palette.diff_remove, "−", Some(palette.diff_remove))
+                                }
+                                DiffLineKind::Meta => (palette.diff_meta, " ", None),
+                                DiffLineKind::Context => (palette.diff_context, " ", None),
                             };
+                            let row = widget::row(vec![
+                                gutter(old_no).into(),
+                                gutter(new_no).into(),
+                                widget::container(mono(sign.to_string(), colour))
+                                    .width(Length::Fixed(20.0))
+                                    .align_x(cosmic::iced::alignment::Horizontal::Center)
+                                    .into(),
+                                mono(line.content().to_string(), colour)
+                                    .width(Length::Fill)
+                                    .into(),
+                            ])
+                            .spacing(0)
+                            .align_y(cosmic::iced::Alignment::Center);
                             items.push(
-                                widget::text(line.text.clone())
-                                    .class(cosmic::theme::Text::Color(colour))
+                                widget::container(row)
+                                    .padding([1, 0])
+                                    .width(Length::Fill)
+                                    .class(cosmic::theme::Container::custom(
+                                        move |_theme| match tint {
+                                            Some(bg) => tint_style(palette, bg, 0.13, 0.0),
+                                            None => {
+                                                cosmic::iced::widget::container::Style::default()
+                                            }
+                                        },
+                                    ))
                                     .into(),
                             );
                         }
                     }
                     GitDiffMode::Split => {
-                        for (old, new) in git::split_hunk_rows(hunk) {
+                        items.push(
+                            widget::row(vec![
+                                widget::container(self.caps_head("Original — HEAD"))
+                                    .width(Length::FillPortion(1))
+                                    .padding([6, 12])
+                                    .into(),
+                                widget::container(self.caps_head("Modified — Working Tree"))
+                                    .width(Length::FillPortion(1))
+                                    .padding([6, 12])
+                                    .into(),
+                            ])
+                            .spacing(0)
+                            .into(),
+                        );
+                        for (old_no, old, new_no, new) in git::split_hunk_numbered_rows(hunk) {
+                            let half =
+                                |no: Option<usize>,
+                                 text: Option<String>,
+                                 colour: &'static str,
+                                 tint: Option<&'static str>| {
+                                    let row = widget::row(vec![
+                                        gutter(no).into(),
+                                        mono(text.unwrap_or_default(), colour)
+                                            .width(Length::Fill)
+                                            .into(),
+                                    ])
+                                    .spacing(0)
+                                    .align_y(cosmic::iced::Alignment::Center);
+                                    widget::container(row)
+                                        .padding([1, 0])
+                                        .width(Length::FillPortion(1))
+                                        .class(cosmic::theme::Container::custom(move |_theme| {
+                                            match tint {
+                                                Some(bg) => tint_style(palette, bg, 0.13, 0.0),
+                                                None => {
+                                                    cosmic::iced::widget::container::Style::default(
+                                                    )
+                                                }
+                                            }
+                                        }))
+                                };
+                            let old_tint = if old.is_some() && old != new {
+                                Some(palette.diff_remove)
+                            } else {
+                                None
+                            };
+                            let new_tint = if new.is_some() && old != new {
+                                Some(palette.diff_add)
+                            } else {
+                                None
+                            };
+                            let old_colour = if old_tint.is_some() {
+                                palette.diff_remove
+                            } else {
+                                palette.diff_context
+                            };
+                            let new_colour = if new_tint.is_some() {
+                                palette.diff_add
+                            } else {
+                                palette.diff_context
+                            };
                             items.push(
                                 widget::row(vec![
-                                    widget::text(old.unwrap_or_default())
-                                        .class(cosmic::theme::Text::Color(hex_color(
-                                            self.palette().diff_remove,
-                                        )))
-                                        .width(Length::FillPortion(1))
-                                        .into(),
-                                    widget::text(new.unwrap_or_default())
-                                        .class(cosmic::theme::Text::Color(hex_color(
-                                            self.palette().accent_text,
-                                        )))
-                                        .width(Length::FillPortion(1))
-                                        .into(),
+                                    half(old_no, old, old_colour, old_tint).into(),
+                                    half(new_no, new, new_colour, new_tint).into(),
                                 ])
-                                .spacing(8)
+                                .spacing(0)
                                 .into(),
                             );
                         }
@@ -11191,141 +12087,439 @@ impl App {
                 }
             }
         }
-        // Blame / file history for the selected file, under
-        // the diff.
+        // Blame / file history under the diff (kept).
         if let Some(path) = &self.git_mgr.blame_path {
-            items.push(widget::text::heading(format!("Blame — {path}")).into());
+            items.push(
+                widget::container(widget::text::heading(format!("Blame — {path}")))
+                    .padding([10, 14, 4, 14])
+                    .into(),
+            );
             for line in self.git_mgr.blame.iter().take(200) {
                 items.push(
-                    widget::text(format!(
-                        "{} {} {:>4} {}",
-                        line.hash,
-                        truncate_middle(&line.author, 16),
-                        line.line_no,
-                        line.text
+                    widget::container(mono(
+                        format!(
+                            "{} {} {:>4} {}",
+                            line.hash,
+                            truncate_middle(&line.author, 16),
+                            line.line_no,
+                            line.text
+                        ),
+                        palette.diff_context,
                     ))
+                    .padding([0, 14])
                     .into(),
                 );
             }
         }
         if let Some(path) = &self.git_mgr.file_history_path {
-            items.push(widget::text::heading(format!("History — {path}")).into());
+            items.push(
+                widget::container(widget::text::heading(format!("History — {path}")))
+                    .padding([10, 14, 4, 14])
+                    .into(),
+            );
             for commit in &self.git_mgr.file_history {
-                items.push(self.git_commit_row(commit));
+                items.push(
+                    widget::container(self.git_commit_row(commit))
+                        .padding([0, 8])
+                        .width(Length::Fill)
+                        .into(),
+                );
             }
         }
-        widget::container(
-            widget::scrollable(
-                widget::column(items)
-                    .spacing(2)
-                    .padding(8)
-                    .width(Length::Fill),
+
+        // --- Diff foot (mockup): Blame / File history + hunk info.
+        // Per-hunk stage/discard stay in each hunk header (the
+        // mockup foot only ever shows one hunk; with several
+        // hunks a foot button would be ambiguous).
+        let hunk_total: usize = self.git_mgr.diff_files.iter().map(|f| f.hunks.len()).sum();
+        let mut foot: Vec<Element<'_, Message>> = Vec::new();
+        if let Some((path, _)) = &selected {
+            foot.push(
+                widget::button::standard("Blame")
+                    .padding([4, 10])
+                    .on_press_maybe((!self.git_busy).then_some(Message::GitBlame(path.clone())))
+                    .into(),
+            );
+            foot.push(
+                widget::button::standard("File history")
+                    .padding([4, 10])
+                    .on_press_maybe(
+                        (!self.git_busy).then_some(Message::GitFileHistory(path.clone())),
+                    )
+                    .into(),
+            );
+        }
+        foot.push(widget::text("").width(Length::Fill).into());
+        if hunk_total > 0 {
+            let first = self
+                .git_mgr
+                .diff_files
+                .first()
+                .and_then(|f| f.hunks.first())
+                .map(|h| h.header.clone())
+                .unwrap_or_default();
+            foot.push(
+                widget::text(format!(
+                    "{} {} · {first}",
+                    hunk_total,
+                    plural(hunk_total, "hunk", "hunks")
+                ))
+                .size(12)
+                .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                .into(),
+            );
+        }
+        let foot = widget::container(
+            widget::row(foot)
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center),
+        )
+        .padding([8, 14])
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 0.0, false)
+        }));
+
+        widget::column(vec![
+            head.into(),
+            self.divider(),
+            widget::container(
+                widget::scrollable(
+                    widget::column(items)
+                        .spacing(0)
+                        .padding([0, 0, 12, 0])
+                        .width(Length::Fill),
+                )
+                .height(Length::Fill)
+                .width(Length::Fill),
             )
             .height(Length::Fill)
-            .width(Length::Fill),
-        )
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(move |_theme| {
+                surface_style(palette, palette.background, 0.0, false)
+            }))
+            .into(),
+            self.divider(),
+            foot.into(),
+        ])
+        .spacing(0)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
     }
 
+    /// History row, mockup style: graph dot, subject over
+    /// author · date, short hash on the right. Click shows
+    /// the commit diff.
     fn git_commit_row(&self, commit: &CommitInfo) -> Element<'_, Message> {
-        let mut label = format!(
-            "{} {} — {} ({})",
-            commit.short, commit.subject, commit.author, commit.date
-        );
+        let palette = self.palette();
+        let is_head = commit.decorations.contains("HEAD");
+        let dot = widget::container(
+            widget::Space::new()
+                .width(Length::Fixed(7.0))
+                .height(Length::Fixed(7.0)),
+        )
+        .width(Length::Fixed(11.0))
+        .height(Length::Fixed(11.0))
+        .align_x(cosmic::iced::alignment::Horizontal::Center)
+        .align_y(cosmic::iced::alignment::Vertical::Center)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            if is_head {
+                surface_style(palette, palette.accent, 6.0, false)
+            } else {
+                tint_style(palette, palette.highlight, 0.55, 6.0)
+            }
+        }));
+        let mut sub = format!("{} · {}", commit.author, commit.date);
         if !commit.decorations.is_empty() {
-            label.push_str(&format!("  [{}]", commit.decorations));
+            sub.push_str(&format!("  [{}]", commit.decorations));
         }
-        widget::button::text(truncate_middle(&label, 72))
-            .on_press(Message::GitShowCommit(
-                commit.hash.clone(),
-                format!("{} {}", commit.short, commit.subject),
-            ))
-            .width(Length::Fill)
-            .into()
-    }
-
-    /// Right column of the Changes tab: branches, recent
-    /// history, stashes, remotes (compact; full views are
-    /// their own tabs).
-    fn git_right_view(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading("Branches").into()];
-        if self.git_mgr.branches.is_empty() {
-            items.push(widget::text("No branches yet.").into());
-        }
-        for branch in self.git_mgr.branches.iter().filter(|b| !b.remote) {
-            items.push(self.git_branch_row(branch));
-        }
-        for branch in self.git_mgr.branches.iter().filter(|b| b.remote).take(8) {
-            items.push(self.git_branch_row(branch));
-        }
-        items.push(widget::text::heading("History").into());
-        if self.git_mgr.log.is_empty() {
-            items.push(widget::text("No commits yet.").into());
-        }
-        for commit in self.git_mgr.log.iter().take(8) {
-            items.push(self.git_commit_row(commit));
-        }
-        items.push(widget::text::heading("Stashes").into());
-        items.push(
+        widget::button::custom(
             widget::row(vec![
-                widget::text_input("Stash message", self.git_mgr.stash_message.as_str())
-                    .on_input(Message::GitStashMessageChanged)
-                    .width(Length::Fill)
-                    .into(),
-                widget::button::text("Stash")
-                    .on_press_maybe((!self.git_busy).then_some(Message::GitStashPush))
+                dot.into(),
+                widget::column(vec![
+                    widget::text(truncate_middle(&commit.subject, 44))
+                        .size(13)
+                        .into(),
+                    widget::text(truncate_middle(&sub, 48))
+                        .size(11)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                        .into(),
+                ])
+                .width(Length::Fill)
+                .into(),
+                widget::text(commit.short.clone())
+                    .font(cosmic::iced::Font::MONOSPACE)
+                    .size(11)
+                    .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
                     .into(),
             ])
-            .spacing(4)
+            .spacing(8)
+            .align_y(cosmic::iced::Alignment::Center),
+        )
+        .class(cosmic::theme::Button::Text)
+        .padding([5, 8])
+        .on_press(Message::GitShowCommit(
+            commit.hash.clone(),
+            format!("{} {}", commit.short, commit.subject),
+        ))
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn git_right_section_head(&self, title: &str, first: bool) -> Vec<Element<'_, Message>> {
+        let mut out: Vec<Element<'_, Message>> = Vec::new();
+        if !first {
+            out.push(self.divider());
+        }
+        out.push(
+            widget::container(self.caps_head(title))
+                .padding([12, 12, 6, 12])
+                .width(Length::Fill)
+                .into(),
+        );
+        out
+    }
+
+    /// Right column of the Diff tab (mockup: 292px panel):
+    /// BRANCHES / HISTORY / STASHES / REMOTES & SYNC sections
+    /// with caps heads and dividers. Branch delete/force live
+    /// in the Branches & Tags tab (mockup right rows are
+    /// checkout-only).
+    fn git_right_view(&self) -> Element<'_, Message> {
+        let palette = self.palette();
+        let (ahead, behind) = self
+            .git_status
+            .as_ref()
+            .map(|s| (s.ahead, s.behind))
+            .unwrap_or((0, 0));
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        items.extend(self.git_right_section_head("Branches", true));
+        if self.git_mgr.branches.is_empty() {
+            items.push(
+                widget::container(widget::text("No branches yet."))
+                    .padding([0, 12, 8, 12])
+                    .into(),
+            );
+        }
+        for branch in self.git_mgr.branches.iter().filter(|b| !b.remote) {
+            items.push(self.git_branch_row(branch, false));
+        }
+        for branch in self.git_mgr.branches.iter().filter(|b| b.remote).take(8) {
+            items.push(self.git_branch_row(branch, false));
+        }
+        items.push(
+            widget::container(
+                widget::button::text("+ New branch")
+                    .padding([4, 8])
+                    .on_press(Message::GitTabSelected(GitTab::Branches))
+                    .width(Length::Fill),
+            )
+            .padding([2, 6, 10, 6])
+            .width(Length::Fill)
             .into(),
         );
+
+        items.extend(self.git_right_section_head("History", false));
+        if self.git_mgr.log.is_empty() {
+            items.push(
+                widget::container(widget::text("No commits yet."))
+                    .padding([0, 12, 8, 12])
+                    .into(),
+            );
+        }
+        for commit in self.git_mgr.log.iter().take(8) {
+            items.push(
+                widget::container(self.git_commit_row(commit))
+                    .padding([0, 6])
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        items.push(
+            widget::container(
+                widget::button::text("View full graph →")
+                    .padding([4, 8])
+                    .on_press(Message::GitTabSelected(GitTab::History))
+                    .width(Length::Fill),
+            )
+            .padding([2, 6, 10, 6])
+            .width(Length::Fill)
+            .into(),
+        );
+
+        items.extend(self.git_right_section_head("Stashes", false));
         if self.git_mgr.stashes.is_empty() {
-            items.push(widget::text("No stashes.").into());
+            items.push(
+                widget::container(widget::text("No stashes."))
+                    .padding([0, 12, 8, 12])
+                    .into(),
+            );
         }
         for stash in &self.git_mgr.stashes {
             items.push(self.git_stash_row(stash));
         }
-        items.push(widget::text::heading("Remotes").into());
+        items.push(
+            widget::container(
+                widget::row(vec![
+                    widget::text_input("Stash message", self.git_mgr.stash_message.as_str())
+                        .on_input(Message::GitStashMessageChanged)
+                        .width(Length::Fill)
+                        .into(),
+                    widget::button::standard("Stash changes…")
+                        .padding([4, 10])
+                        .on_press_maybe((!self.git_busy).then_some(Message::GitStashPush))
+                        .into(),
+                ])
+                .spacing(6),
+            )
+            .padding([6, 12, 12, 12])
+            .width(Length::Fill)
+            .into(),
+        );
+
+        items.extend(self.git_right_section_head("Remotes & Sync", false));
         if self.git_mgr.remotes.is_empty() {
-            items.push(widget::text("No remotes — add one in the Remotes tab.").into());
+            items.push(
+                widget::container(widget::text("No remotes — add one in the Remotes tab."))
+                    .padding([0, 12, 8, 12])
+                    .into(),
+            );
         }
         for remote in &self.git_mgr.remotes {
-            items.push(widget::text(format!("{} — {}", remote.name, remote.fetch_url)).into());
+            items.push(
+                widget::container(
+                    widget::row(vec![
+                        widget::container(
+                            widget::Space::new()
+                                .width(Length::Fixed(7.0))
+                                .height(Length::Fixed(7.0)),
+                        )
+                        .width(Length::Fixed(11.0))
+                        .height(Length::Fixed(11.0))
+                        .align_x(cosmic::iced::alignment::Horizontal::Center)
+                        .align_y(cosmic::iced::alignment::Vertical::Center)
+                        .class(cosmic::theme::Container::custom(move |_theme| {
+                            surface_style(palette, palette.diff_add, 6.0, false)
+                        }))
+                        .into(),
+                        widget::text(format!(
+                            "{} · {}",
+                            remote.name,
+                            truncate_middle(&git::remote_slug(&remote.fetch_url), 30)
+                        ))
+                        .size(13)
+                        .width(Length::Fill)
+                        .into(),
+                    ])
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center),
+                )
+                .padding([4, 12])
+                .width(Length::Fill)
+                .into(),
+            );
         }
+        items.push(
+            widget::container(
+                widget::row(vec![
+                    widget::button::standard("Fetch")
+                        .padding([4, 10])
+                        .on_press_maybe((!self.git_busy).then_some(Message::GitFetch))
+                        .width(Length::FillPortion(1))
+                        .into(),
+                    widget::button::standard(if behind > 0 {
+                        format!("Pull ↓{behind}")
+                    } else {
+                        "Pull".to_string()
+                    })
+                    .padding([4, 10])
+                    .on_press_maybe((!self.git_busy).then_some(Message::GitPull))
+                    .width(Length::FillPortion(1))
+                    .into(),
+                    widget::button::suggested(if ahead > 0 {
+                        format!("Push ↑{ahead}")
+                    } else {
+                        "Push".to_string()
+                    })
+                    .padding([4, 10])
+                    .on_press_maybe((!self.git_busy).then_some(Message::GitPush))
+                    .width(Length::FillPortion(1))
+                    .into(),
+                ])
+                .spacing(6),
+            )
+            .padding([6, 12, 12, 12])
+            .width(Length::Fill)
+            .into(),
+        );
+
         widget::container(
             widget::scrollable(
                 widget::column(items)
-                    .spacing(4)
-                    .padding(8)
+                    .spacing(2)
+                    .padding([0, 0, 12, 0])
                     .width(Length::Fill),
             )
             .height(Length::Fill)
             .width(Length::Fill),
         )
-        .width(Length::Fixed(300.0))
+        .width(Length::Fixed(292.0))
         .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 0.0, false)
+        }))
         .into()
     }
 
-    fn git_branch_row(&self, branch: &Branch) -> Element<'_, Message> {
-        let marker = if branch.current { "● " } else { "  " };
-        let mut label = format!("{marker}{}", branch.name);
-        if let Some(up) = &branch.upstream {
-            label.push_str(&format!(" → {up}"));
-        }
-        let mut row_items: Vec<Element<'_, Message>> =
-            vec![widget::button::text(truncate_middle(&label, 34))
+    /// Branch row: current dot + name (click = checkout,
+    /// remote creates tracking) + dim upstream/local/remote.
+    /// `with_delete` adds Delete/Force (Branches tab only).
+    fn git_branch_row(&self, branch: &Branch, with_delete: bool) -> Element<'_, Message> {
+        let palette = self.palette();
+        let current = branch.current;
+        let dot = widget::container(
+            widget::Space::new()
+                .width(Length::Fixed(7.0))
+                .height(Length::Fixed(7.0)),
+        )
+        .width(Length::Fixed(11.0))
+        .height(Length::Fixed(11.0))
+        .align_x(cosmic::iced::alignment::Horizontal::Center)
+        .align_y(cosmic::iced::alignment::Vertical::Center)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            if current {
+                surface_style(palette, palette.accent, 6.0, false)
+            } else {
+                cosmic::iced::widget::container::Style::default()
+            }
+        }));
+        let meta = if let Some(up) = &branch.upstream {
+            format!("→ {up}")
+        } else if branch.remote {
+            "remote".to_string()
+        } else {
+            "local".to_string()
+        };
+        let mut row_items: Vec<Element<'_, Message>> = vec![
+            dot.into(),
+            widget::button::text(truncate_middle(&branch.name, 30))
+                .padding([4, 4])
                 .on_press_maybe(
                     (!self.git_busy && !branch.current)
                         .then_some(Message::GitCheckout(branch.name.clone())),
                 )
                 .width(Length::Fill)
-                .into()];
-        if !branch.remote && !branch.current {
+                .into(),
+            widget::text(meta)
+                .size(11)
+                .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                .into(),
+        ];
+        if with_delete && !branch.remote && !branch.current {
             row_items.push(
                 widget::button::text("Delete")
+                    .padding([4, 6])
                     .on_press_maybe(
                         (!self.git_busy)
                             .then_some(Message::GitDeleteBranch(branch.name.clone(), false)),
@@ -11334,6 +12528,7 @@ impl App {
             );
             row_items.push(
                 widget::button::text("Force")
+                    .padding([4, 6])
                     .on_press_maybe(
                         (!self.git_busy)
                             .then_some(Message::GitDeleteBranch(branch.name.clone(), true)),
@@ -11341,63 +12536,103 @@ impl App {
                     .into(),
             );
         }
-        widget::row(row_items).spacing(4).into()
-    }
-
-    fn git_stash_row(&self, stash: &StashEntry) -> Element<'_, Message> {
-        widget::row(vec![
-            widget::text(truncate_middle(
-                &format!("stash@{{{}}} {}", stash.index, stash.message),
-                30,
-            ))
-            .width(Length::Fill)
-            .into(),
-            widget::button::text("Pop")
-                .on_press_maybe((!self.git_busy).then_some(Message::GitStashPop(stash.index)))
-                .into(),
-            widget::button::text("Apply")
-                .on_press_maybe((!self.git_busy).then_some(Message::GitStashApply(stash.index)))
-                .into(),
-            widget::button::text("Drop")
-                .on_press_maybe((!self.git_busy).then_some(Message::GitStashDrop(stash.index)))
-                .into(),
-        ])
-        .spacing(4)
+        widget::container(
+            widget::row(row_items)
+                .spacing(6)
+                .align_y(cosmic::iced::Alignment::Center),
+        )
+        .padding([2, 12])
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            if current {
+                tint_style(palette, palette.accent, 0.14, 8.0)
+            } else {
+                cosmic::iced::widget::container::Style::default()
+            }
+        }))
         .into()
     }
 
-    /// History tab: the full log list (decorations included);
-    /// clicking a commit shows its diff in the centre. A clean
-    /// list, not a drawn graph — the floor from the brief.
+    fn git_stash_row(&self, stash: &StashEntry) -> Element<'_, Message> {
+        widget::container(
+            widget::row(vec![
+                widget::text(truncate_middle(
+                    &format!("stash@{{{}}} — {}", stash.index, stash.message),
+                    26,
+                ))
+                .size(13)
+                .width(Length::Fill)
+                .into(),
+                widget::button::text("Pop")
+                    .padding([4, 6])
+                    .on_press_maybe((!self.git_busy).then_some(Message::GitStashPop(stash.index)))
+                    .into(),
+                widget::button::text("Apply")
+                    .padding([4, 6])
+                    .on_press_maybe((!self.git_busy).then_some(Message::GitStashApply(stash.index)))
+                    .into(),
+                widget::button::text("Drop")
+                    .padding([4, 6])
+                    .on_press_maybe((!self.git_busy).then_some(Message::GitStashDrop(stash.index)))
+                    .into(),
+            ])
+            .spacing(4)
+            .align_y(cosmic::iced::Alignment::Center),
+        )
+        .padding([2, 12])
+        .width(Length::Fill)
+        .into()
+    }
+
+    /// History tab: full log list; clicking a commit shows
+    /// its diff beside it. A clean list with graph dots, not
+    /// a drawn graph (mockup dots, native data).
     fn git_history_view(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading("History").into()];
+        let palette = self.palette();
+        let mut items: Vec<Element<'_, Message>> =
+            vec![widget::container(self.caps_head("History"))
+                .padding([12, 12, 6, 12])
+                .width(Length::Fill)
+                .into()];
         if self.git_mgr.log.is_empty() {
-            items.push(widget::text("No commits yet.").into());
+            items.push(
+                widget::container(widget::text("No commits yet."))
+                    .padding([0, 12, 8, 12])
+                    .into(),
+            );
         }
         for commit in &self.git_mgr.log {
-            items.push(self.git_commit_row(commit));
+            items.push(
+                widget::container(self.git_commit_row(commit))
+                    .padding([0, 6])
+                    .width(Length::Fill)
+                    .into(),
+            );
         }
         widget::container(
             widget::scrollable(
                 widget::column(items)
-                    .spacing(4)
-                    .padding(8)
+                    .spacing(2)
+                    .padding([0, 0, 12, 0])
                     .width(Length::Fill),
             )
             .height(Length::Fill)
             .width(Length::Fill),
         )
-        .width(Length::Fixed(420.0))
+        .width(Length::Fixed(380.0))
         .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 0.0, false)
+        }))
         .into()
     }
 
     /// Branches & Tags tab: create, checkout, delete (confirm
     /// banner; force is its own explicit button), tags listed
-    /// read-only this round.
+    /// read-only.
     fn git_branches_view(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = vec![
-            widget::text::heading("Branches").into(),
+        let palette = self.palette();
+        let mut items: Vec<Element<'_, Message>> = vec![widget::container(
             widget::row(vec![
                 widget::text_input("New branch name", self.git_mgr.new_branch.as_str())
                     .on_input(Message::GitNewBranchChanged)
@@ -11408,38 +12643,62 @@ impl App {
                     .on_press_maybe((!self.git_busy).then_some(Message::GitCreateBranch))
                     .into(),
             ])
-            .spacing(4)
-            .into(),
-        ];
+            .spacing(8),
+        )
+        .padding([12, 14])
+        .width(Length::Fill)
+        .into()];
         if let Some(notice) = &self.git_notice {
             items.push(
-                widget::text(notice.clone())
-                    .class(cosmic::theme::Text::Color(hex_color(
-                        self.palette().highlight,
-                    )))
+                widget::container(
+                    widget::text(notice.clone())
+                        .class(cosmic::theme::Text::Color(hex_color(palette.highlight))),
+                )
+                .padding([0, 14, 8, 14])
+                .into(),
+            );
+        }
+        items.extend(self.git_section_head(
+            "Local",
+            self.git_mgr.branches.iter().filter(|b| !b.remote).count(),
+            None,
+        ));
+        for branch in self.git_mgr.branches.iter().filter(|b| !b.remote) {
+            items.push(self.git_branch_row(branch, true));
+        }
+        items.extend(self.git_section_head(
+            "Remote",
+            self.git_mgr.branches.iter().filter(|b| b.remote).count(),
+            None,
+        ));
+        for branch in self.git_mgr.branches.iter().filter(|b| b.remote) {
+            items.push(self.git_branch_row(branch, true));
+        }
+        items.extend(self.git_section_head("Tags (read-only)", self.git_mgr.tags.len(), None));
+        if self.git_mgr.tags.is_empty() {
+            items.push(
+                widget::container(widget::text("No tags."))
+                    .padding([0, 12, 8, 12])
                     .into(),
             );
         }
-        items.push(widget::text::heading("Local").into());
-        for branch in self.git_mgr.branches.iter().filter(|b| !b.remote) {
-            items.push(self.git_branch_row(branch));
-        }
-        items.push(widget::text::heading("Remote").into());
-        for branch in self.git_mgr.branches.iter().filter(|b| b.remote) {
-            items.push(self.git_branch_row(branch));
-        }
-        items.push(widget::text::heading("Tags (read-only)").into());
-        if self.git_mgr.tags.is_empty() {
-            items.push(widget::text("No tags.").into());
-        }
+        let mut tag_row: Vec<Element<'_, Message>> = Vec::new();
         for tag in &self.git_mgr.tags {
-            items.push(widget::text(tag.clone()).into());
+            tag_row.push(self.pill(tag.clone(), palette.text, palette.surface_alt, 1.0));
+        }
+        if !tag_row.is_empty() {
+            items.push(
+                widget::container(widget::row(tag_row).spacing(6))
+                    .padding([4, 12, 12, 12])
+                    .width(Length::Fill)
+                    .into(),
+            );
         }
         widget::container(
             widget::scrollable(
                 widget::column(items)
-                    .spacing(4)
-                    .padding(8)
+                    .spacing(2)
+                    .padding([0, 0, 12, 0])
                     .width(Length::Fill),
             )
             .height(Length::Fill)
@@ -11447,13 +12706,16 @@ impl App {
         )
         .width(Length::Fill)
         .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.background, 0.0, false)
+        }))
         .into()
     }
 
     /// Remotes tab: list with fetch/push URLs, add, remove.
     fn git_remotes_view(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = vec![
-            widget::text::heading("Remotes").into(),
+        let palette = self.palette();
+        let mut items: Vec<Element<'_, Message>> = vec![widget::container(
             widget::row(vec![
                 widget::text_input("Name (origin)", self.git_mgr.remote_name.as_str())
                     .on_input(Message::GitRemoteNameChanged)
@@ -11467,46 +12729,86 @@ impl App {
                     .on_press_maybe((!self.git_busy).then_some(Message::GitRemoteAdd))
                     .into(),
             ])
-            .spacing(4)
-            .into(),
-        ];
+            .spacing(8),
+        )
+        .padding([12, 14])
+        .width(Length::Fill)
+        .into()];
         if let Some(notice) = &self.git_notice {
             items.push(
-                widget::text(notice.clone())
-                    .class(cosmic::theme::Text::Color(hex_color(
-                        self.palette().highlight,
-                    )))
-                    .into(),
+                widget::container(
+                    widget::text(notice.clone())
+                        .class(cosmic::theme::Text::Color(hex_color(palette.highlight))),
+                )
+                .padding([0, 14, 8, 14])
+                .into(),
             );
         }
+        items.extend(self.git_section_head("Remotes", self.git_mgr.remotes.len(), None));
         if self.git_mgr.remotes.is_empty() {
-            items.push(widget::text("No remotes configured.").into());
+            items.push(
+                widget::container(widget::text("No remotes configured."))
+                    .padding([0, 12, 8, 12])
+                    .into(),
+            );
         }
         for remote in &self.git_mgr.remotes {
             items.push(
-                widget::row(vec![
-                    widget::text(format!(
-                        "{} — fetch {} · push {}",
-                        remote.name, remote.fetch_url, remote.push_url
-                    ))
-                    .width(Length::Fill)
-                    .into(),
-                    widget::button::text("Remove")
-                        .on_press_maybe(
-                            (!self.git_busy)
-                                .then_some(Message::GitRemoteRemove(remote.name.clone())),
+                widget::container(
+                    widget::row(vec![
+                        widget::container(
+                            widget::Space::new()
+                                .width(Length::Fixed(7.0))
+                                .height(Length::Fixed(7.0)),
                         )
+                        .width(Length::Fixed(11.0))
+                        .height(Length::Fixed(11.0))
+                        .align_x(cosmic::iced::alignment::Horizontal::Center)
+                        .align_y(cosmic::iced::alignment::Vertical::Center)
+                        .class(cosmic::theme::Container::custom(move |_theme| {
+                            surface_style(palette, palette.diff_add, 6.0, false)
+                        }))
                         .into(),
-                ])
-                .spacing(4)
+                        widget::column(vec![
+                            widget::text(format!(
+                                "{} · {}",
+                                remote.name,
+                                git::remote_slug(&remote.fetch_url)
+                            ))
+                            .size(13)
+                            .into(),
+                            widget::text(format!(
+                                "fetch {} · push {}",
+                                remote.fetch_url, remote.push_url
+                            ))
+                            .size(11)
+                            .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                            .into(),
+                        ])
+                        .width(Length::Fill)
+                        .into(),
+                        widget::button::standard("Remove")
+                            .padding([4, 10])
+                            .on_press_maybe(
+                                (!self.git_busy)
+                                    .then_some(Message::GitRemoteRemove(remote.name.clone())),
+                            )
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center),
+                )
+                .padding([6, 14])
+                .width(Length::Fill)
                 .into(),
             );
+            items.push(self.divider());
         }
         widget::container(
             widget::scrollable(
                 widget::column(items)
-                    .spacing(4)
-                    .padding(8)
+                    .spacing(2)
+                    .padding([0, 0, 12, 0])
                     .width(Length::Fill),
             )
             .height(Length::Fill)
@@ -11514,16 +12816,21 @@ impl App {
         )
         .width(Length::Fill)
         .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.background, 0.0, false)
+        }))
         .into()
     }
 
-    /// Clone tab: URL, destination, shallow/submodules, real
-    /// `git clone` streamed to Git Output; on success the
-    /// cloned project opens. Works with no project open.
+    /// Clone tab (mockup card): URL, destination,
+    /// shallow/submodules, real `git clone` streamed to Git
+    /// Output; on success the cloned project opens. Works
+    /// with no project open.
     fn git_clone_view(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = vec![
+        let palette = self.palette();
+        let mut card_items: Vec<Element<'_, Message>> = vec![
             widget::text::heading("Clone a repository").into(),
-            widget::text("Repository URL").into(),
+            self.caps_head("Repository URL"),
             widget::text_input(
                 "https://github.com/you/project.git",
                 self.git_mgr.clone_url.as_str(),
@@ -11531,7 +12838,7 @@ impl App {
             .on_input(Message::GitCloneUrlChanged)
             .width(Length::Fill)
             .into(),
-            widget::text("Destination folder (empty = derive from the URL)").into(),
+            self.caps_head("Destination folder (empty = derive from the URL)"),
             widget::text_input("/home/you/project", self.git_mgr.clone_dest.as_str())
                 .on_input(Message::GitCloneDestChanged)
                 .width(Length::Fill)
@@ -11547,33 +12854,40 @@ impl App {
                 widget::text("Recurse submodules").into(),
             ])
             .spacing(6)
+            .align_y(cosmic::iced::Alignment::Center)
             .into(),
             widget::button::suggested(if self.git_busy {
                 "Cloning…"
             } else {
-                "Clone"
+                "Clone repository"
             })
             .on_press_maybe((!self.git_busy).then_some(Message::GitCloneStart))
             .into(),
             widget::text(
                 "Progress streams to Git Output below. RustyIDE never prompts for or stores credentials — a private repo needs your git credential helper or SSH key already configured; without one, git's own error is shown.",
             )
+            .size(12)
+            .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
             .into(),
         ];
         if let Some(notice) = &self.git_notice {
-            items.push(
+            card_items.push(
                 widget::text(notice.clone())
-                    .class(cosmic::theme::Text::Color(hex_color(
-                        self.palette().highlight,
-                    )))
+                    .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
                     .into(),
             );
         }
+        let card = widget::container(widget::column(card_items).spacing(10))
+            .padding(16)
+            .width(Length::Fixed(640.0))
+            .class(cosmic::theme::Container::custom(move |_theme| {
+                surface_style(palette, palette.surface, 12.0, true)
+            }));
         widget::container(
             widget::scrollable(
-                widget::column(items)
-                    .spacing(6)
-                    .padding(8)
+                widget::column(vec![card.into()])
+                    .spacing(8)
+                    .padding(16)
                     .width(Length::Fill),
             )
             .height(Length::Fill)
@@ -11581,6 +12895,9 @@ impl App {
         )
         .width(Length::Fill)
         .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.background, 0.0, false)
+        }))
         .into()
     }
 
@@ -11610,7 +12927,18 @@ impl App {
         // A long path used to wrap the old tab row onto two lines
         // (see normal.png): truncate it in the middle so the row
         // stays on one line.
-        widget::text(truncate_middle(&label, 72)).into()
+        let palette = self.palette();
+        widget::container(
+            widget::text(truncate_middle(&label, 72))
+                .size(12)
+                .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
+        )
+        .padding([8, 14])
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.background, 0.0, false)
+        }))
+        .into()
     }
 
     /// Status bar (UI restyle round, mockup): branch, error /
@@ -11654,7 +12982,7 @@ impl App {
                 left.push(
                     widget::text(label)
                         .class(cosmic::theme::Text::Color(hex_color(
-                            self.palette().accent_text,
+                            self.palette().on_accent,
                         )))
                         .into(),
                 );
@@ -11662,14 +12990,12 @@ impl App {
         }
         left.push(
             widget::text(format!("⊘ {errors}  ⚠ {warnings}",))
-                .class(cosmic::theme::Text::Color(if errors > 0 {
-                    hex_color(self.palette().accent_text)
-                } else {
-                    hex_color(self.palette().status_text)
-                }))
+                .class(cosmic::theme::Text::Color(hex_color(
+                    self.palette().on_accent,
+                )))
                 .into(),
         );
-        let (lsp_label, lsp_live) = match &self.lsp_status {
+        let (lsp_label, _lsp_live) = match &self.lsp_status {
             LspStatus::NotStarted => ("rust-analyzer —", false),
             LspStatus::Starting => ("rust-analyzer …", false),
             LspStatus::Running => ("rust-analyzer ✓", true),
@@ -11678,11 +13004,9 @@ impl App {
         };
         left.push(
             widget::text(lsp_label)
-                .class(cosmic::theme::Text::Color(if lsp_live {
-                    hex_color(self.palette().accent_text)
-                } else {
-                    hex_color(self.palette().status_text)
-                }))
+                .class(cosmic::theme::Text::Color(hex_color(
+                    self.palette().on_accent,
+                )))
                 .into(),
         );
         let cursor = self.editor.cursor().position;
@@ -11774,32 +13098,24 @@ impl App {
     /// Fill centre, same v4 rule as the main window, so
     /// maximise -> un-maximise cannot overlap the panels.
     fn designer_view(&self) -> Element<'_, Message> {
-        let mut tabs: Vec<Element<'_, Message>> = Vec::new();
+        // Mockup designer title row: "Designer" label, form
+        // tabs with accent underline on the active one, "+".
+        let mut tabs: Vec<Element<'_, Message>> = vec![widget::text::heading("Designer").into()];
         for (i, path) in self.designer_form_tabs.iter().enumerate() {
             let label = form_tab_label(path);
             let active = self.designer_active == DesignerActive::Form(i);
-            let button = if active {
-                widget::button::standard(label)
-            } else {
-                widget::button::text(label)
-            };
-            tabs.push(
-                button
-                    .on_press(Message::DesignerTabSelected(DesignerActive::Form(i)))
-                    .into(),
-            );
+            tabs.push(self.underline_tab(
+                label,
+                active,
+                Message::DesignerTabSelected(DesignerActive::Form(i)),
+            ));
         }
         let flex_active = self.designer_active == DesignerActive::Flex;
-        let flex_button = if flex_active {
-            widget::button::standard("Flex")
-        } else {
-            widget::button::text("Flex")
-        };
-        tabs.push(
-            flex_button
-                .on_press(Message::DesignerTabSelected(DesignerActive::Flex))
-                .into(),
-        );
+        tabs.push(self.underline_tab(
+            "Flex".to_string(),
+            flex_active,
+            Message::DesignerTabSelected(DesignerActive::Flex),
+        ));
         tabs.push(
             widget::button::text("+")
                 .on_press(Message::DesignerNewForm)
@@ -11828,7 +13144,13 @@ impl App {
                     .into(),
             );
         }
-        let tab_row = widget::row(tabs).spacing(8);
+        let tab_row = widget::container(
+            widget::row(tabs)
+                .spacing(14)
+                .align_y(cosmic::iced::Alignment::Center),
+        )
+        .padding([8, 12, 0, 12])
+        .width(Length::Fill);
 
         // Body: [toolbox | canvas | properties] in absolute mode,
         // [schema picker | flex canvas | flex inspector] in Flex.
@@ -11863,7 +13185,7 @@ impl App {
             )
         };
         let body = widget::row(vec![left, centre, right])
-            .spacing(8)
+            .spacing(0)
             .height(Length::Fill);
 
         // Designer status bar: control count + sync state.
@@ -11903,15 +13225,15 @@ impl App {
                     "Grid snap off"
                 })
                 .into(),
+                widget::text("").width(Length::Fill).into(),
                 widget::text(sync_label)
                     .class(cosmic::theme::Text::Color(
                         if self.flex_codegen_dirty || self.form_dirty {
-                            hex_color(self.palette().accent_text)
+                            hex_color(self.palette().highlight)
                         } else {
-                            hex_color(self.palette().status_text)
+                            hex_color(self.palette().diff_add)
                         },
                     ))
-                    .width(Length::Fill)
                     .into(),
             ])
             .spacing(16),
@@ -11919,7 +13241,7 @@ impl App {
         .padding(6)
         .width(Length::Fill)
         .class(cosmic::theme::Container::custom(move |_theme| {
-            status_bar_style(palette)
+            designer_status_bar_style(palette)
         }));
 
         // The designer window bypasses libcosmic's main-window
@@ -11927,14 +13249,15 @@ impl App {
         // window's dark background — without this container the
         // window renders transparent and the desktop shows
         // through (same trap as rv64-emu-gui's display window).
-        let mut column_items: Vec<Element<'_, Message>> = vec![tab_row.into(), body.into()];
+        let mut column_items: Vec<Element<'_, Message>> =
+            vec![tab_row.into(), self.divider(), body.into()];
         if self.settings.show_status_bar {
             column_items.push(status.into());
         }
         widget::container(
             widget::column(column_items)
-                .spacing(8)
-                .padding(8)
+                .spacing(0)
+                .padding(0)
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
@@ -11950,8 +13273,9 @@ impl App {
     /// tree mode), so the left column holds the controls that
     /// do exist instead of an empty panel.
     fn flex_left_view(&self) -> Element<'_, Message> {
+        let palette = self.palette();
         let items: Vec<Element<'_, Message>> = vec![
-            widget::text::heading("Form").into(),
+            self.caps_head("Form"),
             widget::button::standard(if self.flex_schema_choice == FlexSchemaChoice::Empty {
                 "Empty ✓"
             } else {
@@ -11991,6 +13315,9 @@ impl App {
         )
         .width(Length::Fixed(SIDE_LEFT_WIDTH))
         .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 0.0, false)
+        }))
         .into()
     }
 
@@ -12000,7 +13327,12 @@ impl App {
     /// state). Absolute mode only — the flex canvas has no
     /// placement, so it gets the schema picker instead.
     fn toolbox_view(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading("Toolbox").into()];
+        let palette = self.palette();
+        let mut items: Vec<Element<'_, Message>> =
+            vec![widget::container(self.caps_head("Toolbox"))
+                .padding([12, 12, 6, 12])
+                .width(Length::Fill)
+                .into()];
         // Nineteen controls, grouped Gambas-style under category
         // headers (`ControlKind::ALL` is in category order), each
         // with its glyph. The column scrolls, so no search
@@ -12009,7 +13341,12 @@ impl App {
         for kind in ControlKind::ALL {
             if kind.category() != last_category {
                 last_category = kind.category();
-                items.push(widget::text::heading(last_category).into());
+                items.push(
+                    widget::container(self.caps_head(last_category))
+                        .padding([10, 12, 4, 12])
+                        .width(Length::Fill)
+                        .into(),
+                );
             }
             let label = if self.toolbox_pending == Some(kind) {
                 format!("{} {} ✓ placing", kind.glyph(), kind.label())
@@ -12026,8 +13363,8 @@ impl App {
         widget::container(
             widget::scrollable(
                 widget::column(items)
-                    .spacing(8)
-                    .padding(8)
+                    .spacing(6)
+                    .padding([0, 10, 12, 10])
                     .width(Length::Fill),
             )
             .height(Length::Fill)
@@ -12035,6 +13372,9 @@ impl App {
         )
         .width(Length::Fixed(SIDE_LEFT_WIDTH))
         .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 0.0, false)
+        }))
         .into()
     }
 
@@ -12174,29 +13514,32 @@ impl App {
     /// centre and the heading on the left.)
     const HEADER_TITLE: &str = "";
 
-    /// Menu buttons in the header bar, in order, as (label,
-    /// message, suggested). Pure function of whether a process is
-    /// running, so the order is unit-testable without an `App`
-    /// instance. The "RustyIDE" heading is NOT in this list — it
-    /// is the first element of `header_start()` — so the header
-    /// shows RustyIDE exactly once. `suggested` marks the Run
-    /// button: the mockup's prominent Run button, in the theme
-    /// accent.
-    fn header_menu_items(running: bool) -> [(&'static str, Message, bool); 9] {
+    /// Header actions split start/end (mockup resemblance
+    /// round): New/Open/Save left, Build/Debug/Package/Stop/
+    /// Designer/▶Run right, file tabs in the centre between
+    /// them. Pure functions so order is unit-testable. The
+    /// "RustyIDE" heading is NOT in these lists — it is the
+    /// first element of `header_start()`.
+    fn header_start_items() -> [(&'static str, Message, bool); 3] {
         [
-            ("New Project", Message::NewProjectDialog, false),
-            ("Open Folder", Message::OpenFolderDialog, false),
+            ("New", Message::NewProjectDialog, false),
+            ("Open", Message::OpenFolderDialog, false),
             ("Save", Message::Save, false),
+        ]
+    }
+
+    fn header_end_items(running: bool) -> [(&'static str, Message, bool); 6] {
+        [
             ("Build", Message::Build, false),
-            (
-                if running { "Running…" } else { "Run (F5)" },
-                Message::Run,
-                true,
-            ),
             ("Debug", Message::Debug, false),
             ("Package", Message::Package, false),
             ("Stop", Message::Stop, false),
             ("Designer", Message::ToggleDesignerWindow, false),
+            (
+                if running { "Running…" } else { "▶ Run" },
+                Message::Run,
+                true,
+            ),
         ]
     }
 
@@ -12232,7 +13575,12 @@ impl App {
     /// flex inspector (`flex_inspector_view`) is hosted directly
     /// by `designer_view`.
     fn properties_view(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading("Properties").into()];
+        let palette = self.palette();
+        let mut items: Vec<Element<'_, Message>> =
+            vec![widget::container(self.caps_head("Properties"))
+                .padding([12, 12, 6, 12])
+                .width(Length::Fill)
+                .into()];
         match self.selected_control() {
             Some(control) => {
                 let defaults = Control::new("default", control.kind, "x", 0, 0);
@@ -12435,7 +13783,7 @@ impl App {
             widget::scrollable(
                 widget::column(items)
                     .spacing(8)
-                    .padding(8)
+                    .padding([0, 12, 12, 12])
                     .width(Length::Fill),
             )
             .height(Length::Fill)
@@ -12443,57 +13791,73 @@ impl App {
         )
         .width(Length::Fixed(SIDE_RIGHT_WIDTH))
         .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 0.0, false)
+        }))
         .into()
     }
 
     fn bottom_view(&self) -> Element<'_, Message> {
-        let tabs = widget::row(vec![
-            widget::button::text("Terminal")
-                .on_press(Message::BottomTabSelected(BottomTab::Console))
+        // Underline tabs (interface mockup: Problems/Terminal/
+        // Output; native keeps its real tabs, same look).
+        let palette = self.palette();
+        let tab = |label: String, t: BottomTab| {
+            self.underline_tab(label, self.bottom_tab == t, Message::BottomTabSelected(t))
+        };
+        let tabs = widget::container(
+            widget::row(vec![
+                tab("Terminal".to_string(), BottomTab::Console),
+                tab(format!("Tasks ({})", self.tasks.len()), BottomTab::Tasks),
+                tab(
+                    format!("Breakpoints ({})", self.breakpoints.len()),
+                    BottomTab::Breakpoints,
+                ),
+                tab(
+                    format!("Problems ({})", self.lsp_diagnostics.len()),
+                    BottomTab::Diagnostics,
+                ),
+                tab(
+                    if matches!(self.dap_status, DapStatus::Paused { .. }) {
+                        "Debug — paused".to_string()
+                    } else {
+                        "Debug".to_string()
+                    },
+                    BottomTab::Debug,
+                ),
+                tab(
+                    if self.profile_running {
+                        "Profile — sampling…".to_string()
+                    } else {
+                        "Profile".to_string()
+                    },
+                    BottomTab::Profile,
+                ),
+                tab(
+                    format!(
+                        "Translations ({})",
+                        self.i18n_catalog.current_entries().count()
+                    ),
+                    BottomTab::Translations,
+                ),
+                widget::text("").width(Length::Fill).into(),
+                widget::button::text("Clear terminal")
+                    .padding([4, 8])
+                    .on_press(Message::ClearConsole)
+                    .into(),
+                widget::button::text(if self.console_errors_only {
+                    "Errors only ✓"
+                } else {
+                    "Errors only"
+                })
+                .padding([4, 8])
+                .on_press(Message::ConsoleErrorsOnlyToggled(!self.console_errors_only))
                 .into(),
-            widget::button::text(format!("Tasks ({})", self.tasks.len()))
-                .on_press(Message::BottomTabSelected(BottomTab::Tasks))
-                .into(),
-            widget::button::text(format!("Breakpoints ({})", self.breakpoints.len()))
-                .on_press(Message::BottomTabSelected(BottomTab::Breakpoints))
-                .into(),
-            widget::button::text(format!("Problems ({})", self.lsp_diagnostics.len()))
-                .on_press(Message::BottomTabSelected(BottomTab::Diagnostics))
-                .into(),
-            widget::button::text(if matches!(self.dap_status, DapStatus::Paused { .. }) {
-                "Debug — paused"
-            } else {
-                "Debug"
-            })
-            .on_press(Message::BottomTabSelected(BottomTab::Debug))
-            .into(),
-            widget::button::text(if self.profile_running {
-                "Profile — sampling…"
-            } else {
-                "Profile"
-            })
-            .on_press(Message::BottomTabSelected(BottomTab::Profile))
-            .into(),
-            widget::button::text(format!(
-                "Translations ({})",
-                self.i18n_catalog.current_entries().count()
-            ))
-            .on_press(Message::BottomTabSelected(BottomTab::Translations))
-            .into(),
-            widget::button::text("Clear terminal")
-                .on_press(Message::ClearConsole)
-                .into(),
-            // Milestone 4: console filter — show only stderr /
-            // panic rows, hide plain stdout/system chatter.
-            widget::button::text(if self.console_errors_only {
-                "Errors only ✓"
-            } else {
-                "Errors only"
-            })
-            .on_press(Message::ConsoleErrorsOnlyToggled(!self.console_errors_only))
-            .into(),
-        ])
-        .spacing(8);
+            ])
+            .spacing(14)
+            .align_y(cosmic::iced::Alignment::Center),
+        )
+        .padding([6, 12, 0, 12])
+        .width(Length::Fill);
         let content: Element<'_, Message> = match self.bottom_tab {
             BottomTab::Console => {
                 // Milestone 4: structured lines. Rows with a
@@ -13118,12 +14482,26 @@ impl App {
         // console line (~750px) instead of the window, so its
         // scrollbar sat mid-window after maximise -> un-maximise
         // (2026-12-08 v4 screenshot).
-        widget::column(vec![tabs.into(), content])
-            .spacing(8)
-            .padding(8)
+        widget::container(
+            widget::column(vec![
+                self.divider(),
+                tabs.into(),
+                widget::container(content)
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+            ])
+            .spacing(0)
             .width(Length::Fill)
-            .height(Length::FillPortion(1))
-            .into()
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::FillPortion(1))
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 0.0, false)
+        }))
+        .into()
     }
 }
 
@@ -13144,7 +14522,79 @@ fn form_tab_label(path: &std::path::Path) -> String {
 /// Status-bar style from the theme palette (Pluto Dark:
 /// #232323, a shade under the #2E2E2E base; Pluto Light: a
 /// pale blue-grey with dark text).
+/// Panel surface from the palette (mockup resemblance
+/// round): solid fill, optional 1px palette border, corner
+/// radius. Regions in both mockups are separated by these
+/// surfaces and lines, not by gaps.
+/// Which file tabs render in the header centre: at most
+/// `max` tabs in a window around the active one, plus the
+/// index the "+N" overflow button jumps to (the first
+/// hidden tab after the window, wrapping). Pure, so the
+/// narrow-window behaviour is unit-tested — this is the fix
+/// for the tab pill squeezing to a grey disc at ~1024px.
+fn visible_tab_window(
+    total: usize,
+    active: Option<usize>,
+    max: usize,
+) -> (Vec<usize>, Option<usize>) {
+    if total <= max {
+        return ((0..total).collect(), None);
+    }
+    let active = active.unwrap_or(0).min(total - 1);
+    let start = active.saturating_sub(max / 2).min(total - max);
+    let visible: Vec<usize> = (start..start + max).collect();
+    let next = if start + max < total { start + max } else { 0 };
+    (visible, Some(next))
+}
+
+fn surface_style(
+    palette: ThemePalette,
+    bg: &'static str,
+    radius: f32,
+    border: bool,
+) -> cosmic::iced::widget::container::Style {
+    cosmic::iced::widget::container::Style {
+        background: Some(cosmic::iced::Background::Color(hex_color(bg))),
+        border: cosmic::iced::Border {
+            color: hex_color(palette.border),
+            width: if border { 1.0 } else { 0.0 },
+            radius: radius.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Tinted surface: a palette colour at low alpha (mockup
+/// pills, chips, selected rows, diff add/remove rows).
+fn tint_style(
+    _palette: ThemePalette,
+    bg: &'static str,
+    alpha: f32,
+    radius: f32,
+) -> cosmic::iced::widget::container::Style {
+    cosmic::iced::widget::container::Style {
+        background: Some(cosmic::iced::Background::Color(hex_color_alpha(bg, alpha))),
+        border: cosmic::iced::Border {
+            radius: radius.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 fn status_bar_style(palette: ThemePalette) -> cosmic::iced::widget::container::Style {
+    // Interface mockup: solid accent bar (mockup orange ->
+    // theme accent), on-accent text.
+    cosmic::iced::widget::container::Style {
+        background: Some(cosmic::iced::Background::Color(hex_color(palette.accent))),
+        text_color: Some(hex_color(palette.on_accent)),
+        ..Default::default()
+    }
+}
+
+/// Designer status bar: dark strip like the mockup designer
+/// window, not the accent bar.
+fn designer_status_bar_style(palette: ThemePalette) -> cosmic::iced::widget::container::Style {
     cosmic::iced::widget::container::Style {
         background: Some(cosmic::iced::Background::Color(hex_color(
             palette.status_background,
@@ -13218,46 +14668,58 @@ mod tests {
 
     #[test]
     fn header_shows_rustyide_exactly_once_on_the_left() {
-        // The centre title must be empty (libcosmic renders no
-        // centre element at all then), and the menu must not
-        // contain the name either — the single "RustyIDE" is the
-        // heading in header_start().
+        // Mockup resemblance round: actions split start/end so
+        // centre tabs keep their width. The centre title stays
+        // empty and neither list contains the name — the single
+        // "RustyIDE" is the heading in header_start().
         assert!(App::HEADER_TITLE.is_empty());
-        let labels: Vec<&str> = App::header_menu_items(false)
+        let start: Vec<&str> = App::header_start_items()
+            .iter()
+            .map(|(label, _, _)| *label)
+            .collect();
+        assert_eq!(start, ["New", "Open", "Save"]);
+        let end: Vec<&str> = App::header_end_items(false)
             .iter()
             .map(|(label, _, _)| *label)
             .collect();
         assert_eq!(
-            labels,
-            [
-                "New Project",
-                "Open Folder",
-                "Save",
-                "Build",
-                "Run (F5)",
-                "Debug",
-                "Package",
-                "Stop",
-                "Designer"
-            ]
+            end,
+            ["Build", "Debug", "Package", "Stop", "Designer", "▶ Run"]
         );
-        assert!(!labels.contains(&"RustyIDE"));
-        let mut all = vec!["RustyIDE"];
-        all.extend(labels);
-        assert_eq!(all.iter().filter(|label| **label == "RustyIDE").count(), 1);
-        // While running, only the Run label changes; the order and
-        // the messages do not. Run is the suggested (accent)
-        // button; the rest are plain.
-        let running = App::header_menu_items(true);
-        assert_eq!(running[4].0, "Running…");
-        assert!(matches!(running[4].1, Message::Run));
-        assert!(running[4].2);
-        assert!(matches!(running[0].1, Message::NewProjectDialog));
-        assert!(matches!(running[5].1, Message::Debug));
-        assert!(matches!(running[6].1, Message::Package));
-        assert!(matches!(running[7].1, Message::Stop));
-        assert!(matches!(running[8].1, Message::ToggleDesignerWindow));
-        assert!(!running[8].2);
+        assert!(!start.contains(&"RustyIDE") && !end.contains(&"RustyIDE"));
+        // While running, only the Run label changes. Run is the
+        // suggested (accent) button; the rest are plain.
+        let running = App::header_end_items(true);
+        assert_eq!(running[5].0, "Running…");
+        assert!(matches!(running[5].1, Message::Run));
+        assert!(running[5].2);
+        assert!(matches!(
+            App::header_start_items()[0].1,
+            Message::NewProjectDialog
+        ));
+        assert!(matches!(running[4].1, Message::ToggleDesignerWindow));
+        assert!(!running[4].2);
+    }
+
+    #[test]
+    fn header_tabs_overflow_window() {
+        // Few tabs: all render, no overflow button.
+        assert_eq!(visible_tab_window(3, Some(1), 4), (vec![0, 1, 2], None));
+        // Many tabs: window around active, overflow jumps ahead.
+        assert_eq!(
+            visible_tab_window(9, Some(0), 4),
+            (vec![0, 1, 2, 3], Some(4))
+        );
+        assert_eq!(
+            visible_tab_window(9, Some(5), 4),
+            (vec![3, 4, 5, 6], Some(7))
+        );
+        // Active at the end: window clamps, overflow wraps.
+        assert_eq!(
+            visible_tab_window(9, Some(8), 4),
+            (vec![5, 6, 7, 8], Some(0))
+        );
+        assert_eq!(visible_tab_window(0, None, 4), (vec![], None));
     }
 
     fn sample_form() -> Form {
@@ -13792,6 +15254,10 @@ mod tests {
                     log: Vec::new(),
                     stashes: Vec::new(),
                     remotes: Vec::new(),
+                    staged_stats: Vec::new(),
+                    unstaged_stats: Vec::new(),
+                    untracked_stats: Vec::new(),
+                    author: None,
                 },
                 summary: Some("[main abc1234] done".to_string()),
                 diff: None,
@@ -14656,6 +16122,76 @@ mod tests {
         app.settings.show_breadcrumbs = true;
         build_frame(&mut tree, app.view());
         build_frame(&mut tree, app.view());
+        // Git manager states (mockup resemblance round):
+        // every tab, both diff modes, populated lists/diff,
+        // confirm banner on/off — the rebuilt view must not
+        // leave stateless nodes on any swap.
+        app.sidebar = Sidebar::Git;
+        app.git_status = Some(GitStatus {
+            root: PathBuf::from("/tmp/repo"),
+            branch: Some("main".to_string()),
+            entries: vec![
+                git::GitEntry {
+                    path: "src/app.rs".to_string(),
+                    orig_path: None,
+                    index: 'M',
+                    worktree: ' ',
+                },
+                git::GitEntry {
+                    path: "notes.md".to_string(),
+                    orig_path: None,
+                    index: '?',
+                    worktree: '?',
+                },
+            ],
+            upstream: Some("origin/main".to_string()),
+            ahead: 3,
+            behind: 2,
+        });
+        app.git_mgr.diff_files = git::parse_unified_diff(
+            "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n",
+        );
+        app.git_mgr.selected = Some(("src/app.rs".to_string(), true));
+        app.git_mgr.output = vec!["$ git status".to_string()];
+        for tab in [
+            GitTab::Changes,
+            GitTab::History,
+            GitTab::Branches,
+            GitTab::Remotes,
+            GitTab::Clone,
+            GitTab::Changes,
+        ] {
+            app.git_mgr.tab = Some(tab);
+            build_frame(&mut tree, app.view());
+            build_frame(&mut tree, app.view());
+        }
+        app.git_mgr.diff_mode = Some(GitDiffMode::Split);
+        build_frame(&mut tree, app.view());
+        app.git_mgr.diff_mode = Some(GitDiffMode::Unified);
+        app.git_mgr.confirm = Some(GitConfirm::DiscardFile("src/app.rs".to_string(), false));
+        build_frame(&mut tree, app.view());
+        app.git_mgr.confirm = None;
+        build_frame(&mut tree, app.view());
+        // Header regions (interface mockup round): start /
+        // centre tabs / end, with many open files (overflow).
+        app.sidebar = Sidebar::Explorer;
+        for i in 0..7 {
+            app.open_files
+                .push(PathBuf::from(format!("/tmp/repo/src/file{i}.rs")));
+        }
+        app.editor_path = Some(PathBuf::from("/tmp/repo/src/file5.rs"));
+        let mut header_tree = cosmic::iced::core::widget::Tree::empty();
+        for _ in 0..2 {
+            let mut parts = app.header_start();
+            parts.extend(app.header_center());
+            parts.extend(app.header_end());
+            build_frame(&mut header_tree, widget::row(parts).into());
+        }
+        app.editor_path = Some(PathBuf::from("/tmp/repo/src/file0.rs"));
+        let mut parts = app.header_start();
+        parts.extend(app.header_center());
+        parts.extend(app.header_end());
+        build_frame(&mut header_tree, widget::row(parts).into());
         // Designer window frames (own cache in the real app).
         let mut designer_tree = cosmic::iced::core::widget::Tree::empty();
         build_frame(&mut designer_tree, app.designer_view());

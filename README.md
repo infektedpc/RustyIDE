@@ -12,7 +12,7 @@ project — with a form open, its window (see the Run rule below).
 
 | Gambas IDE | RustyIDE |
 |---|---|
-| Menu + toolbar | Header bar: RustyIDE, New Project, Open Folder, Save, Build, Run (F5, accent), Debug, Package, Stop, Designer — plus file tabs in the header centre (`main.rs`, `app.rs`, …) and `+` for a new file |
+| Menu + toolbar | Header bar (interface mockup): RustyIDE, New, Open, Save left; file tabs centre (`rs main.rs` chip, dirty dot, max four + `+N ›` overflow, `+` new file); Build, Debug, Package, Stop, Designer, ▶ Run (accent) right |
 | Project Browser (Sources/Data tree) | Left panel: real files of the open project, grouped by directory (`Cargo.toml`, `src/`, `forms/`) — click a `.rs` file to edit it, a `.form.json` to design it (opens the designer window); Outline below lists the open file's structs/fns — click one to jump the cursor there |
 | Form designer + Toolbox | **Designer window** (its own window, closes without quitting the IDE): form tabs in the title row, Toolbox on the left (19 controls, grouped: Basic / Input / Choice / Numeric / Status / Display / Containers — Button, Label, TextBox, SearchBox, CheckBox, Toggler, RadioGroup, Dropdown, ListBox, Slider, SpinBox, ProgressBar, Spinner, Image, Divider, Panel, Frame, ScrollArea, Tabs), dotted-grid canvas in the centre, Properties on the right; Flex tab shows the v5 tree-schema preview with its own inspector; `+` creates a new form |
 | Properties panel (changed = bold) | Designer window, right panel: Name, Text/Label/Placeholder/Title/Content, Items / page titles + page texts (`|` separated), Value/Min/Max/Step, Selected index, Checked, Image path, X, Y, W, H, Bg colour, Visible, Enabled — only the fields the selected control actually has — edits apply live; properties that differ from a fresh control's default are shown **bold** |
@@ -145,12 +145,17 @@ Every visible button is wired — there are no decorative controls:
   working. No conditional/data breakpoints, no disassembly, no
   remote debugging.
 - Git manager (backlog round 3, made fully featured to Joel's approved
-  mockup): the Source Control rail button swaps the code window's centre
-  for a dedicated Git view — Clone / Fetch / Pull (↓n) / Push (↑n) / Sync
-  action bar, repo strip (branch ↑ahead ↓behind vs upstream, conflicts
-  flagged), and tabs: Changes (staged / changes / untracked lists +
-  commit box left, diff centre, branches / history / stashes / remotes
-  right), History, Branches & Tags, Remotes, Clone. Clicking a changed
+  mockup; presentation rebuilt to the mockup 2026-12-13): the Source
+  Control rail button swaps the code window's centre for a dedicated
+  Git view — action bar right (Clone / Fetch / Pull ↓n / Push ↑n
+  primary / Sync), repo strip (name, remote slug, branch pill,
+  ahead/behind pills), 308px lists left (commit-box card with Commit /
+  Commit & Push / Amend, STAGED / CHANGES / UNTRACKED sections with
+  status chips and +/− stats), centre underline tabs (Diff / History /
+  Branches & Tags / Remotes / Clone, Unified|Split segmented), mono
+  diff with line-number gutters, sign column and tinted rows, Git
+  Output under the centre, 292px BRANCHES / HISTORY / STASHES /
+  REMOTES & SYNC right. Clicking a changed
   file shows its diff (Unified or Split; additions Pluto blue, removals
   highlight purple) with stage/unstage/discard per file and per hunk
   (`git apply --cached` / `--reverse` on a rebuilt one-hunk patch),
@@ -398,7 +403,7 @@ Every visible button is wired — there are no decorative controls:
 scripts/run-gate.sh   # cargo test + clippy + fmt --check
 ```
 
-Gate: `cargo test --workspace` (322 tests: 237 in rustide-core + 85 in rustide,
+Gate: `cargo test --workspace` (327 tests: 241 in rustide-core + 86 in rustide,
 plus 12 ignored live tests — run them explicitly with
 `cargo test -p rustide --bin rustide live_gdb_breakpoint_round_trip -- --ignored`,
 `cargo test -p rustide-core live_git_round_trip -- --ignored`,
@@ -451,10 +456,11 @@ layout code:
   panel is fixed 260px with a Fill-width vertical-only
   scrollable, and a `widget::divider::horizontal::default()` rule
   separates Toolbox from Properties.
-- Header: "RustyIDE" appears exactly once, on the left, with the
-  menubar immediately to its right (`header_start`); the centre
-  title is empty (libcosmic renders no centre element then).
-  `header_menu_items` is unit-tested for order and messages.
+- Header: "RustyIDE" appears exactly once, on the left. Actions split
+  start/end (`header_start_items` / `header_end_items`, unit-tested)
+  so centre file tabs keep their width at ~1024px; at most four tabs
+  render around the active one with a "+N ›" overflow button
+  (`visible_tab_window`, unit-tested).
 - Drag/select/place math is untouched (v3, Joel confirmed
   "the mouse is perfect").
 
@@ -477,7 +483,7 @@ layout code:
 - New Project dialog creates a Graphical project that opens with FMain.
 - Open Folder portal picker opens a project.
 - **Resize check (v4 fix):** maximise, then un-maximise to ~1024x700 — the form's blue title bar stops at the form's right edge, no panel is clipped, the Console spans the full window width with its scrollbar at the right edge, nothing overlaps; then maximise again, same. At ~800x600 the same must hold.
-- **Header check (v4):** the header shows "RustyIDE" exactly once, on the left, with New Project / Open Folder / Save / Build / Run (F5) / Stop immediately to its right, and no centre title.
+- **Header check:** "RustyIDE" once, New/Open/Save left, file tabs centre readable at ~1024px (no grey disc), Build/Debug/Package/Stop/Designer/▶ Run right; open 7+ files and check the +N overflow.
 - **Right-panel check (v4):** Toolbox and Properties are visibly two sections with a divider between them; Properties inputs shrink with the panel, no input is clipped at the right edge.
 - **Polish check (v1.1):** open Design and Code tabs at 1024x700 and maximised — the tab row stays on one line (path truncated with …), Toolbox items look like buttons, "Form FMain — 1 control" reads right, editor text is not jammed against its border.
 - **Drag check (v3 fix):** drag a control across the form — it must stay under the cursor with no jump on the first move. (Was: `CursorMoved` carried window-absolute coordinates into the canvas-relative mapping, so a drag jumped by bounds.x/scale right and bounds.y/scale down.) Click-to-place a control — it must land where clicked.

@@ -246,6 +246,16 @@ pub fn commit_args(message: &str) -> Vec<String> {
     args(&["commit", "-m", message])
 }
 
+/// Amend the last commit (mockup commit box checkbox). An
+/// empty message keeps the existing one (`--no-edit`).
+pub fn commit_amend_args(message: &str) -> Vec<String> {
+    if message.trim().is_empty() {
+        args(&["commit", "--amend", "--no-edit"])
+    } else {
+        args(&["commit", "--amend", "-m", message.trim()])
+    }
+}
+
 /// The panel's commit rules, checked before git is ever run:
 /// Commit stages nothing implicitly, so an empty index or an
 /// empty message is a plain refusal, not a surprise.
@@ -255,6 +265,17 @@ pub fn validate_commit(staged_count: usize, message: &str) -> Result<(), String>
     }
     if message.trim().is_empty() {
         return Err("Write a commit message first.".to_string());
+    }
+    Ok(())
+}
+
+/// Amend validation: amending with nothing staged and no new
+/// message would be a no-op git refuses; say so plainly.
+/// A message alone (reword) or staged changes alone
+/// (--no-edit) are both real amends.
+pub fn validate_amend(staged_count: usize, message: &str) -> Result<(), String> {
+    if staged_count == 0 && message.trim().is_empty() {
+        return Err("Nothing to amend — stage a change or write a new message first.".to_string());
     }
     Ok(())
 }
@@ -392,6 +413,19 @@ pub fn unstage_all(git: &Path, dir: &Path) -> Result<(), GitError> {
 pub fn commit(git: &Path, dir: &Path, message: &str) -> Result<String, GitError> {
     let root = repo_root(git, dir)?;
     let out = run_git(git, &root, &commit_args(message.trim()))?;
+    let summary = String::from_utf8_lossy(&out)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    Ok(summary)
+}
+
+/// Amend the last commit; returns git's summary line.
+pub fn commit_amend(git: &Path, dir: &Path, message: &str) -> Result<String, GitError> {
+    let root = repo_root(git, dir)?;
+    let out = run_git(git, &root, &commit_amend_args(message))?;
     let summary = String::from_utf8_lossy(&out)
         .lines()
         .next()
@@ -676,6 +710,99 @@ pub fn split_hunk_rows(hunk: &DiffHunk) -> Vec<(Option<String>, Option<String>)>
     rows
 }
 
+/// One Split-view row with real line numbers (mockup diff
+/// gutters): (old line no, old text, new line no, new text).
+/// Pairing matches [`split_hunk_rows`]; numbers come from the
+/// hunk header starts, so they are the file's real numbers,
+/// never restarted per file.
+pub type SplitRow = (Option<usize>, Option<String>, Option<usize>, Option<String>);
+
+pub fn split_hunk_numbered_rows(hunk: &DiffHunk) -> Vec<SplitRow> {
+    let mut rows: Vec<SplitRow> = Vec::new();
+    let mut removes: Vec<(usize, String)> = Vec::new();
+    let mut adds: Vec<(usize, String)> = Vec::new();
+    let mut old_no = hunk.old_start;
+    let mut new_no = hunk.new_start;
+    fn flush(
+        rows: &mut Vec<SplitRow>,
+        removes: &mut Vec<(usize, String)>,
+        adds: &mut Vec<(usize, String)>,
+    ) {
+        let n = removes.len().max(adds.len());
+        for i in 0..n {
+            let (on, ot) = match removes.get(i) {
+                Some((no, t)) => (Some(*no), Some(t.clone())),
+                None => (None, None),
+            };
+            let (nn, nt) = match adds.get(i) {
+                Some((no, t)) => (Some(*no), Some(t.clone())),
+                None => (None, None),
+            };
+            rows.push((on, ot, nn, nt));
+        }
+        removes.clear();
+        adds.clear();
+    }
+    for line in &hunk.lines {
+        match line.kind {
+            DiffLineKind::Remove => {
+                removes.push((old_no, line.content().to_string()));
+                old_no += 1;
+            }
+            DiffLineKind::Add => {
+                adds.push((new_no, line.content().to_string()));
+                new_no += 1;
+            }
+            DiffLineKind::Context => {
+                flush(&mut rows, &mut removes, &mut adds);
+                rows.push((
+                    Some(old_no),
+                    Some(line.content().to_string()),
+                    Some(new_no),
+                    Some(line.content().to_string()),
+                ));
+                old_no += 1;
+                new_no += 1;
+            }
+            DiffLineKind::Meta => {
+                flush(&mut rows, &mut removes, &mut adds);
+                rows.push((None, Some(line.text.clone()), None, None));
+            }
+        }
+    }
+    flush(&mut rows, &mut removes, &mut adds);
+    rows
+}
+
+/// Unified-view line numbers for one hunk: (old, new) per
+/// line, `None` on the side the line does not exist.
+pub fn unified_line_numbers(hunk: &DiffHunk) -> Vec<(Option<usize>, Option<usize>)> {
+    let mut old_no = hunk.old_start;
+    let mut new_no = hunk.new_start;
+    hunk.lines
+        .iter()
+        .map(|line| match line.kind {
+            DiffLineKind::Remove => {
+                let n = old_no;
+                old_no += 1;
+                (Some(n), None)
+            }
+            DiffLineKind::Add => {
+                let n = new_no;
+                new_no += 1;
+                (None, Some(n))
+            }
+            DiffLineKind::Context => {
+                let pair = (Some(old_no), Some(new_no));
+                old_no += 1;
+                new_no += 1;
+                pair
+            }
+            DiffLineKind::Meta => (None, None),
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Branch {
     pub name: String,
@@ -728,6 +855,82 @@ pub struct GitSnapshot {
     pub log: Vec<CommitInfo>,
     pub stashes: Vec<StashEntry>,
     pub remotes: Vec<Remote>,
+    /// Per-file +/− counts for the mockup file rows
+    /// (`git diff --numstat`, staged and unstaged), plus
+    /// untracked line counts. Binary files carry `None`.
+    pub staged_stats: Vec<FileStat>,
+    pub unstaged_stats: Vec<FileStat>,
+    pub untracked_stats: Vec<FileStat>,
+    /// `git config user.name`, for the commit box author
+    /// line; `None` when unset (the line then omits it).
+    pub author: Option<String>,
+}
+
+/// One file's diffstat. `None` counts = binary (git prints
+/// `-` in numstat), shown as no stats rather than fake zeros.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStat {
+    pub path: String,
+    pub additions: Option<usize>,
+    pub deletions: Option<usize>,
+}
+
+pub fn numstat_args(staged: bool) -> Vec<String> {
+    let mut out = args(&["diff", "--numstat"]);
+    if staged {
+        out.push("--cached".to_string());
+    }
+    out
+}
+
+/// Parse `git diff --numstat` output: `add<TAB>del<TAB>path`
+/// per line, `-` for binary. Rename rows print
+/// `old => new` (or the brace form); the new path wins.
+pub fn parse_numstat(text: &str) -> Vec<FileStat> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(add), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let parse = |v: &str| v.parse::<usize>().ok();
+        // Rename forms: `old => new` and `dir/{old => new}/f`.
+        let path = match path.split_once(" => ") {
+            Some((old, new)) => {
+                let prefix = old.rsplit_once('{').map(|(p, _)| p).unwrap_or("");
+                let (new, suffix) = match new.split_once('}') {
+                    Some((n, rest)) => (n, rest),
+                    None => (new, ""),
+                };
+                format!("{prefix}{new}{suffix}")
+            }
+            None => path.to_string(),
+        };
+        out.push(FileStat {
+            path,
+            additions: parse(add),
+            deletions: parse(del),
+        });
+    }
+    out
+}
+
+/// Display slug for a remote URL, as the mockup repo strip
+/// shows it: `github.com/infektedpc/rustide` from either the
+/// SSH or HTTPS form, `.git` stripped. Anything unrecognised
+/// comes back trimmed but otherwise verbatim — never invented.
+pub fn remote_slug(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    if let Some(rest) = url.strip_prefix("git@") {
+        return rest.replacen(':', "/", 1);
+    }
+    for scheme in ["https://", "http://", "ssh://git@", "git://"] {
+        if let Some(rest) = url.strip_prefix(scheme) {
+            return rest.to_string();
+        }
+    }
+    url.to_string()
 }
 
 // --- Command construction (pure, unit-tested) ---
@@ -1468,12 +1671,51 @@ pub fn upstream_of(git: &Path, dir: &Path) -> Option<String> {
 pub fn snapshot(git: &Path, dir: &Path) -> Result<GitSnapshot, GitError> {
     let status = status(git, dir)?;
     let root = status.root.clone();
+    let numstat = |staged: bool| {
+        run_git(git, &root, &numstat_args(staged))
+            .map(|out| parse_numstat(&String::from_utf8_lossy(&out)))
+            .unwrap_or_default()
+    };
+    // Untracked stats: line count of the file itself (the
+    // mockup shows +48 on a new notes file). Capped read;
+    // binary (NUL byte) or unreadable files get no stats.
+    let untracked_stats = status
+        .untracked()
+        .iter()
+        .map(|entry| {
+            let additions = std::fs::read(root.join(&entry.path))
+                .ok()
+                .and_then(|bytes| {
+                    if bytes.len() > 1_000_000 || bytes.contains(&0) {
+                        None
+                    } else {
+                        Some(
+                            bytes.iter().filter(|b| **b == b'\n').count()
+                                + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n")),
+                        )
+                    }
+                });
+            FileStat {
+                path: entry.path.clone(),
+                additions,
+                deletions: additions.map(|_| 0),
+            }
+        })
+        .collect();
+    let author = run_git(git, &root, &args(&["config", "user.name"]))
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+        .filter(|name| !name.is_empty());
     Ok(GitSnapshot {
         branches: branches(git, &root).unwrap_or_default(),
         tags: tags(git, &root).unwrap_or_default(),
         log: log(git, &root, 50, None).unwrap_or_default(),
         stashes: stashes(git, &root).unwrap_or_default(),
         remotes: remotes(git, &root).unwrap_or_default(),
+        staged_stats: numstat(true),
+        unstaged_stats: numstat(false),
+        untracked_stats,
+        author,
         status,
     })
 }
@@ -1608,6 +1850,70 @@ mod tests {
         assert!(validate_commit(2, "").is_err());
         assert!(validate_commit(2, "   ").is_err());
         assert!(validate_commit(1, "msg").is_ok());
+    }
+
+    #[test]
+    fn amend_args_and_validation() {
+        assert_eq!(
+            commit_amend_args(""),
+            vec!["commit", "--amend", "--no-edit"]
+        );
+        assert_eq!(
+            commit_amend_args(" new subject "),
+            vec!["commit", "--amend", "-m", "new subject"]
+        );
+        assert!(validate_amend(0, "").is_err());
+        assert!(validate_amend(0, "reword").is_ok());
+        assert!(validate_amend(2, "").is_ok());
+    }
+
+    #[test]
+    fn numstat_parsing_binary_and_rename() {
+        let stats = parse_numstat(
+            "36\t8\tsrc/app.rs\n-\t-\tassets/icon.png\n2\t1\tsrc/{old.rs => new.rs}\n",
+        );
+        assert_eq!(stats.len(), 3);
+        assert_eq!(stats[0].additions, Some(36));
+        assert_eq!(stats[0].deletions, Some(8));
+        assert_eq!(stats[1].additions, None);
+        assert_eq!(stats[2].path, "src/new.rs");
+        assert_eq!(numstat_args(true), vec!["diff", "--numstat", "--cached"]);
+        assert_eq!(numstat_args(false), vec!["diff", "--numstat"]);
+    }
+
+    #[test]
+    fn remote_slug_forms() {
+        assert_eq!(
+            remote_slug("git@github.com:infektedpc/RustyIDE.git"),
+            "github.com/infektedpc/RustyIDE"
+        );
+        assert_eq!(
+            remote_slug("https://github.com/infektedpc/rustide.git"),
+            "github.com/infektedpc/rustide"
+        );
+        assert_eq!(remote_slug("/home/joel/repo"), "/home/joel/repo");
+    }
+
+    #[test]
+    fn diff_line_numbers_are_real() {
+        let raw = "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -412,3 +412,4 @@ fn git_panel()\n context\n-old\n+new one\n+new two\n tail\n";
+        let files = parse_unified_diff(raw);
+        let hunk = &files[0].hunks[0];
+        assert_eq!(
+            unified_line_numbers(hunk),
+            vec![
+                (Some(412), Some(412)),
+                (Some(413), None),
+                (None, Some(413)),
+                (None, Some(414)),
+                (Some(414), Some(415)),
+            ]
+        );
+        let rows = split_hunk_numbered_rows(hunk);
+        assert_eq!(rows[1].0, Some(413));
+        assert_eq!(rows[1].2, Some(413));
+        assert_eq!(rows[2].0, None);
+        assert_eq!(rows[2].2, Some(414));
     }
 
     #[test]

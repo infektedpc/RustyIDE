@@ -84,6 +84,10 @@ pub struct ThemePalette {
     pub surface: &'static str,
     /// Secondary container surface.
     pub surface_alt: &'static str,
+    /// Panel borders / dividers (mockup resemblance round:
+    /// the Git manager and interface mockups separate their
+    /// regions with 1px lines, not gaps).
+    pub border: &'static str,
     /// Main text on `background` / `surface`.
     pub text: &'static str,
     /// Secondary text on `background` / `surface`.
@@ -159,6 +163,7 @@ const PLUTO_DARK: ThemePalette = ThemePalette {
     background: "#1B1B1B",
     surface: "#262626",
     surface_alt: "#2E2E2E",
+    border: "#3D3D3D",
     text: "#FFFFFF",
     muted_text: "#BEBEBE",
     accent: "#3E88FF",
@@ -201,6 +206,7 @@ const PLUTO_LIGHT: ThemePalette = ThemePalette {
     background: "#F4F6F8",
     surface: "#FFFFFF",
     surface_alt: "#E8EEF5",
+    border: "#C9D4E0",
     text: "#17202A",
     muted_text: "#435364",
     accent: "#3E88FF",
@@ -243,6 +249,7 @@ const PLUTO_PURPLE: ThemePalette = ThemePalette {
     background: "#1B1B1B",
     surface: "#262626",
     surface_alt: "#2E2E2E",
+    border: "#3D3D3D",
     text: "#FFFFFF",
     muted_text: "#BEBEBE",
     accent: "#CF7DFF",
@@ -283,6 +290,7 @@ const HIGH_CONTRAST_DARK: ThemePalette = ThemePalette {
     background: "#000000",
     surface: "#111111",
     surface_alt: "#1C1C1C",
+    border: "#5A5A5A",
     text: "#FFFFFF",
     muted_text: "#E6E6E6",
     accent: "#7FB3FF",
