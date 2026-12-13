@@ -57,7 +57,8 @@ the Designer button (header, and the icon rail) raises it again if closed.
 - Main window: icon rail (Files / Source Control / Design / Run — bundled
   SVG icons, Pluto's pattern, not system-theme lookups), Explorer tree
   grouped by directory with the Outline below (the Source Control rail
-  button swaps it for the Git panel), breadcrumbs above the editor, bottom
+  button swaps the centre for the full Git manager view), breadcrumbs
+  above the editor, bottom
   panel Terminal | Tasks | Breakpoints | Problems | Debug, status bar
   (branch + change count, diagnostics, rust-analyzer, Ln/Col).
 - Designer window: form tabs in the title row (one per opened `.form.json`,
@@ -134,16 +135,32 @@ Every visible button is wired — there are no decorative controls:
   (`sudo apt install gdb`); without it the IDE says so and keeps
   working. No conditional/data breakpoints, no disassembly, no
   remote debugging.
-- Git panel (backlog round 3): the Source Control rail button swaps the
-  Explorer for branch, commit box, and Staged / Changes / Untracked lists
-  (status letters, rename shown as `new <- old`). `+`/`−` stage and
-  unstage per file, Stage all / Unstage all, clicking a file opens it in
-  the editor (a `.form.json` goes to the designer window). Commit commits
-  what is staged and stages nothing implicitly; nothing staged or an
-  empty message is refused in the panel. Backend shells out to the user's
-  `git` (porcelain v1 `-z` status; core `git.rs`), on a worker thread so
-  typing never waits; not a repo or no `git` installed is said plainly in
-  the panel. No push/pull, no diff view yet.
+- Git manager (backlog round 3, made fully featured to Joel's approved
+  mockup): the Source Control rail button swaps the code window's centre
+  for a dedicated Git view — Clone / Fetch / Pull (↓n) / Push (↑n) / Sync
+  action bar, repo strip (branch ↑ahead ↓behind vs upstream, conflicts
+  flagged), and tabs: Changes (staged / changes / untracked lists +
+  commit box left, diff centre, branches / history / stashes / remotes
+  right), History, Branches & Tags, Remotes, Clone. Clicking a changed
+  file shows its diff (Unified or Split; additions Pluto blue, removals
+  highlight purple) with stage/unstage/discard per file and per hunk
+  (`git apply --cached` / `--reverse` on a rebuilt one-hunk patch),
+  blame and file history under the diff; clicking a commit shows its
+  diff. Branches: checkout (remote branches create tracking branches),
+  create, delete / force-delete behind a confirm banner; tags are
+  read-only. Stashes: push (incl. untracked) / pop / apply / drop
+  (confirm). Remotes: add / remove. Clone: URL + destination (derived
+  from the URL when empty), shallow and submodule options, progress
+  streamed to the Git Output panel underneath, cloned project opens on
+  success; a non-empty destination is refused plainly. Pull is
+  fast-forward only (`--ff-only`) — a diverged branch or conflict
+  surfaces git's own error and the conflict list, never a forced merge.
+  Backend shells out to the user's `git` (core `git.rs`) on a worker
+  thread; every command and its output lands in Git Output.
+  `GIT_TERMINAL_PROMPT=0` always: RustyIDE never prompts for or stores
+  credentials — a private repo needs the user's credential helper or
+  SSH key, and an auth failure says exactly that. Commit still stages
+  nothing implicitly. History is a decorated list, not a drawn graph.
 - Package builder (backlog round 4): Package in the header runs
   `cargo build --release` streamed to the Terminal, then assembles a
   `.deb` on a worker thread — a failed build never packages a stale
@@ -172,14 +189,61 @@ Every visible button is wired — there are no decorative controls:
   perf needs its package plus a relaxed `perf_event_paranoid`.
   Percentages are sampling estimates; the program's stdin is not
   forwarded. No flamegraph yet.
+- Translation manager (backlog round 7): the Translations tab collects
+  every form text (`forms/*.form.json` control texts, `*.form.ron`
+  titles/labels/placeholders) plus Rust literals marked `tr!("…")` /
+  `t!("…")` in `src/` — unmarked literals are never collected, so the
+  table is not flooded with format strings and paths. One editable
+  column per language (Add language with a code like `es`, `pt-BR`);
+  untranslated cells are marked with a Pluto-purple ●. Rescan merges:
+  existing translations are preserved (including unsaved edits),
+  vanished strings stay as obsolete rows at the bottom, new strings
+  arrive untranslated. Save writes one human-editable file,
+  `i18n/translations.ron` (all languages; a malformed file is
+  reported and never overwritten). "Generate i18n module" saves, then
+  writes `src/i18n.rs` (marker-guarded): embedded table,
+  `i18n::set_language("es")`, `tr!("Hello")` / `i18n::tr("Hello")`
+  with source-text fallback (regional codes fall back to the primary
+  language). Std-only in the user's project. Generated flat-form
+  programs do not use translations for control texts yet.
+- DB manager (backlog round 8): the Database rail button swaps the
+  code window's centre for a SQLite manager (rusqlite with the
+  bundled SQLite C library — no system `sqlite3` install needed;
+  core `db.rs`). Open an existing `.db` / `.sqlite` / `.sqlite3`
+  file (path entry, xdg-portal Browse, recent-this-session and
+  in-this-project lists) or Create a new one; a failed open keeps
+  the previously open database. Schema browser left (tables with
+  row counts, views, indexes; columns with type / PK / NOT NULL /
+  GENERATED / DEFAULT under the selected object), row grid centre
+  paged at 50 with an honest "showing X–Y of Z rows" line, NULLs
+  in Pluto purple, BLOBs as `<blob N bytes>` placeholders (never
+  raw bytes, not editable). Click a row into the edit strip:
+  Save row / Insert as new row / New row (clear) / Delete row
+  (confirm banner); every field has an explicit NULL toggle so
+  empty text and NULL stay distinct; values convert by column
+  affinity and a non-convertible value is refused plainly.
+  Generated columns are shown, never written. Views and indexes
+  are read-only; WITHOUT ROWID tables edit by primary key.
+  New table form (name + columns with cycled types TEXT /
+  INTEGER / REAL / NUMERIC / BLOB / BOOLEAN / DATE, PK / NOT NULL)
+  and Drop behind a confirm naming the object and its row count.
+  SQL box underneath: one statement at a time (multiple
+  statements refused plainly, never silently first-only),
+  results capped at 500 rows and labelled, writes report rows
+  affected + last insert id, errors are SQLite's own message, a
+  runaway query is interrupted after ~5 s. Opening a database
+  does not modify it (read probe only; a read-only file opens
+  read-only and says so); locked and not-a-database files refuse
+  plainly. SQLite only — no PostgreSQL/MySQL server connections.
 
 ## What is NOT built yet
 
-- **Translation, DB manager, icon editor, online help** —
-  Gambas has all of these; RustyIDE does not yet.
-  (Autocomplete, debugger stepping, the Git panel, the package
-  builder, the profiler and the layout-sketch fix from this list
-  are built — see the controls audit.)
+- **Icon editor, online help** —
+  Gambas has both; RustyIDE does not yet.
+  (Autocomplete, debugger stepping, the Git manager, the package
+  builder, the profiler, the layout-sketch fix, the translation
+  manager and the DB manager from this list are built — see the
+  controls audit.)
 
 ## Verification
 
@@ -187,16 +251,21 @@ Every visible button is wired — there are no decorative controls:
 scripts/run-gate.sh   # cargo test + clippy + fmt --check
 ```
 
-Gate: `cargo test --workspace` (224 tests: 161 in rustide-core + 63 in rustide,
-plus 5 ignored live tests — run them explicitly with
+Gate: `cargo test --workspace` (257 tests: 188 in rustide-core + 69 in rustide,
+plus 8 ignored live tests — run them explicitly with
 `cargo test -p rustide --bin rustide live_gdb_breakpoint_round_trip -- --ignored`,
 `cargo test -p rustide-core live_git_round_trip -- --ignored`,
+`cargo test -p rustide-core live_git_manager_round_trip -- --ignored` (bare
+remote + clone/commit/push/pull/branch/stash/per-hunk stage),
 `cargo test -p rustide-core live_package_round_trip -- --ignored`,
 `cargo test -p rustide-core live_profile_round_trip -- --ignored`, and
-`cargo test -p rustide-core live_generated_program_compiles -- --ignored`
-— the last one `cargo check`s a generated flat-form program and a
-generated v5 `.ui.rs` against the pinned libcosmic in a throwaway
-project under `target/`),
+`cargo test -p rustide-core live_generated_program_compiles -- --ignored`,
+`cargo test -p rustide-core live_i18n_module_compiles_and_translates -- --ignored`,
+and `cargo test -p rustide-core live_db_manager_round_trip -- --ignored`
+— the generated-program one `cargo check`s a generated flat-form program
+and a generated v5 `.ui.rs` against the pinned libcosmic in a throwaway
+project under `target/`; the i18n one compiles and runs a generated
+`src/i18n.rs` and checks the translated output),
 `cargo clippy --workspace --all-targets`, `cargo fmt --check`,
 `cargo check --workspace`, and a debug build of the `rustide` binary.
 

@@ -80,6 +80,11 @@ pub struct GitStatus {
     pub root: PathBuf,
     pub branch: Option<String>,
     pub entries: Vec<GitEntry>,
+    /// Upstream of the current branch (`origin/main`), if set.
+    pub upstream: Option<String>,
+    /// Commits ahead of / behind the upstream (0 without one).
+    pub ahead: usize,
+    pub behind: usize,
 }
 
 impl GitStatus {
@@ -322,9 +327,21 @@ pub fn repo_root(git: &Path, dir: &Path) -> Result<PathBuf, GitError> {
 pub fn status(git: &Path, dir: &Path) -> Result<GitStatus, GitError> {
     let root = repo_root(git, dir)?;
     let out = run_git(git, &root, &status_args())?;
+    let upstream = upstream_of(git, &root);
+    let (ahead, behind) = if upstream.is_some() {
+        run_git(git, &root, &ahead_behind_args())
+            .ok()
+            .and_then(|o| parse_ahead_behind(&String::from_utf8_lossy(&o)))
+            .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
     Ok(GitStatus {
         branch: git_branch(&root),
         entries: parse_porcelain_z(&out),
+        upstream,
+        ahead,
+        behind,
         root,
     })
 }
@@ -382,6 +399,1083 @@ pub fn commit(git: &Path, dir: &Path, message: &str) -> Result<String, GitError>
         .trim()
         .to_string();
     Ok(summary)
+}
+
+// --- Git manager (full-featured round): diff, sync, clone,
+// branches, history, stashes, remotes, blame ---
+//
+// Everything below keeps the same backend choice: shell out to
+// the user's git, `GIT_TERMINAL_PROMPT=0` always, so a network
+// operation that would need credentials fails plainly with
+// git's own error instead of hanging the IDE on a prompt that
+// can never be answered. The IDE never stores credentials;
+// credential helpers / SSH agents the user already configured
+// keep working because it is their git that runs.
+
+impl GitEntry {
+    /// Merge-conflicted path (`U` in either column, or the
+    /// both-added / both-deleted shapes). Conflicts must be
+    /// visible in the manager, never hidden in a list.
+    pub fn is_conflicted(&self) -> bool {
+        self.index == 'U'
+            || self.worktree == 'U'
+            || (self.index == 'A' && self.worktree == 'A')
+            || (self.index == 'D' && self.worktree == 'D')
+    }
+}
+
+impl GitStatus {
+    pub fn conflicts(&self) -> Vec<&GitEntry> {
+        self.entries.iter().filter(|e| e.is_conflicted()).collect()
+    }
+}
+
+/// One line inside a diff hunk. `text` is the raw line
+/// including its leading `+`/`-`/space, so a hunk patch can be
+/// rebuilt byte-for-byte for `git apply`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Context,
+    Add,
+    Remove,
+    /// `\ No newline at end of file` and friends.
+    Meta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub text: String,
+}
+
+impl DiffLine {
+    /// The line without its diff prefix, for display.
+    pub fn content(&self) -> &str {
+        match self.kind {
+            DiffLineKind::Meta => &self.text,
+            _ => self.text.get(1..).unwrap_or(""),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffHunk {
+    /// The `@@ -a,b +c,d @@ …` header line, verbatim.
+    pub header: String,
+    pub old_start: usize,
+    pub old_lines: usize,
+    pub new_start: usize,
+    pub new_lines: usize,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFile {
+    pub old_path: String,
+    pub new_path: String,
+    /// Everything from `diff --git …` up to (not including)
+    /// the first hunk: index/mode/rename/---/+++ lines. Kept
+    /// verbatim so a single-hunk patch can be rebuilt.
+    pub header_lines: Vec<String>,
+    pub hunks: Vec<DiffHunk>,
+    pub binary: bool,
+}
+
+impl DiffFile {
+    pub fn display_path(&self) -> &str {
+        if self.new_path != "/dev/null" {
+            &self.new_path
+        } else {
+            &self.old_path
+        }
+    }
+    pub fn additions(&self) -> usize {
+        self.hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| l.kind == DiffLineKind::Add)
+            .count()
+    }
+    pub fn deletions(&self) -> usize {
+        self.hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| l.kind == DiffLineKind::Remove)
+            .count()
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
+    // @@ -old_start,old_lines +new_start,new_lines @@
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "@@" {
+        return None;
+    }
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    let parse = |s: &str| -> Option<(usize, usize)> {
+        match s.split_once(',') {
+            Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
+            None => Some((s.parse().ok()?, 1)),
+        }
+    };
+    let (os, ol) = parse(old)?;
+    let (ns, nl) = parse(new)?;
+    Some((os, ol, ns, nl))
+}
+
+/// Parse unified diff output (`git diff`, `git show`) into
+/// per-file hunks. Renames, binary files, mode changes and
+/// `\ No newline` markers are all carried; anything
+/// unrecognised before the first `diff --git` (a commit
+/// message header from `git show`, say) is ignored.
+pub fn parse_unified_diff(text: &str) -> Vec<DiffFile> {
+    let mut files: Vec<DiffFile> = Vec::new();
+    let mut current: Option<DiffFile> = None;
+    let mut hunk: Option<DiffHunk> = None;
+    let finish_hunk = |current: &mut Option<DiffFile>, hunk: &mut Option<DiffHunk>| {
+        if let (Some(f), Some(h)) = (current.as_mut(), hunk.take()) {
+            f.hunks.push(h);
+        }
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            finish_hunk(&mut current, &mut hunk);
+            if let Some(f) = current.take() {
+                files.push(f);
+            }
+            // `a/<old> b/<new>` — paths may contain spaces, so
+            // split on the last " b/" and strip the a/ prefix;
+            // the ---/+++ lines below refine both paths anyway.
+            let (old, new) = match rest.rsplit_once(" b/") {
+                Some((o, n)) => (o.strip_prefix("a/").unwrap_or(o).to_string(), n.to_string()),
+                None => (rest.to_string(), rest.to_string()),
+            };
+            current = Some(DiffFile {
+                old_path: old,
+                new_path: new,
+                header_lines: vec![line.to_string()],
+                hunks: Vec::new(),
+                binary: false,
+            });
+            continue;
+        }
+        let Some(file) = current.as_mut() else {
+            continue;
+        };
+        if line.starts_with("@@ ") || line == "@@" {
+            finish_hunk(&mut current, &mut hunk);
+            let (os, ol, ns, nl) = parse_hunk_header(line).unwrap_or((0, 0, 0, 0));
+            hunk = Some(DiffHunk {
+                header: line.to_string(),
+                old_start: os,
+                old_lines: ol,
+                new_start: ns,
+                new_lines: nl,
+                lines: Vec::new(),
+            });
+            continue;
+        }
+        if let Some(h) = hunk.as_mut() {
+            let kind = if line.starts_with('+') {
+                DiffLineKind::Add
+            } else if line.starts_with('-') {
+                DiffLineKind::Remove
+            } else if line.starts_with('\\') {
+                DiffLineKind::Meta
+            } else {
+                DiffLineKind::Context
+            };
+            // A completely empty line inside a hunk is a
+            // context line whose single space git trimmed in
+            // some outputs; normalise it back.
+            let text = if line.is_empty() {
+                " ".to_string()
+            } else {
+                line.to_string()
+            };
+            h.lines.push(DiffLine { kind, text });
+            continue;
+        }
+        // Header region of the file diff.
+        if let Some(p) = line.strip_prefix("--- ") {
+            file.old_path = p.strip_prefix("a/").unwrap_or(p).to_string();
+        } else if let Some(p) = line.strip_prefix("+++ ") {
+            file.new_path = p.strip_prefix("b/").unwrap_or(p).to_string();
+        } else if let Some(p) = line.strip_prefix("rename from ") {
+            file.old_path = p.to_string();
+        } else if let Some(p) = line.strip_prefix("rename to ") {
+            file.new_path = p.to_string();
+        }
+        if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+            file.binary = true;
+        }
+        file.header_lines.push(line.to_string());
+    }
+    finish_hunk(&mut current, &mut hunk);
+    if let Some(f) = current.take() {
+        files.push(f);
+    }
+    files
+}
+
+/// Rebuild a one-hunk patch `git apply` accepts: the file
+/// header verbatim, then just this hunk. Used for per-hunk
+/// stage (`--cached`), unstage (`--cached --reverse`) and
+/// discard (`--reverse`).
+pub fn build_hunk_patch(file: &DiffFile, hunk: &DiffHunk) -> String {
+    let mut out = String::new();
+    for line in &file.header_lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(&hunk.header);
+    out.push('\n');
+    for line in &hunk.lines {
+        out.push_str(&line.text);
+        out.push('\n');
+    }
+    out
+}
+
+/// Pair a hunk's lines into Split-view rows: (old, new).
+/// Consecutive removals pair with the additions that follow
+/// them; context sits on both sides.
+pub fn split_hunk_rows(hunk: &DiffHunk) -> Vec<(Option<String>, Option<String>)> {
+    let mut rows = Vec::new();
+    let mut removes: Vec<String> = Vec::new();
+    let mut adds: Vec<String> = Vec::new();
+    let flush = |rows: &mut Vec<(Option<String>, Option<String>)>,
+                 removes: &mut Vec<String>,
+                 adds: &mut Vec<String>| {
+        let n = removes.len().max(adds.len());
+        for i in 0..n {
+            rows.push((removes.get(i).cloned(), adds.get(i).cloned()));
+        }
+        removes.clear();
+        adds.clear();
+    };
+    for line in &hunk.lines {
+        match line.kind {
+            DiffLineKind::Remove => removes.push(line.content().to_string()),
+            DiffLineKind::Add => adds.push(line.content().to_string()),
+            DiffLineKind::Context => {
+                flush(&mut rows, &mut removes, &mut adds);
+                rows.push((
+                    Some(line.content().to_string()),
+                    Some(line.content().to_string()),
+                ));
+            }
+            DiffLineKind::Meta => {
+                flush(&mut rows, &mut removes, &mut adds);
+                rows.push((Some(line.text.clone()), None));
+            }
+        }
+    }
+    flush(&mut rows, &mut removes, &mut adds);
+    rows
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    pub current: bool,
+    pub remote: bool,
+    pub upstream: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitInfo {
+    pub hash: String,
+    pub short: String,
+    pub subject: String,
+    pub author: String,
+    pub date: String,
+    /// Decorations without parentheses, e.g.
+    /// `HEAD -> main, origin/main, tag: v1`.
+    pub decorations: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashEntry {
+    pub index: usize,
+    pub message: String,
+    pub date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub name: String,
+    pub fetch_url: String,
+    pub push_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameLine {
+    pub hash: String,
+    pub author: String,
+    pub line_no: usize,
+    pub text: String,
+}
+
+/// Everything the Git manager shows, refreshed together after
+/// every operation so no column can go stale against another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitSnapshot {
+    pub status: GitStatus,
+    pub branches: Vec<Branch>,
+    pub tags: Vec<String>,
+    pub log: Vec<CommitInfo>,
+    pub stashes: Vec<StashEntry>,
+    pub remotes: Vec<Remote>,
+}
+
+// --- Command construction (pure, unit-tested) ---
+
+pub fn diff_args(path: &str, staged: bool) -> Vec<String> {
+    let mut out = args(&["diff", "--no-color"]);
+    if staged {
+        out.push("--cached".to_string());
+    }
+    out.push("--".to_string());
+    out.push(path.to_string());
+    out
+}
+
+pub fn show_args(hash: &str) -> Vec<String> {
+    args(&["show", "--no-color", "--format=%H%n%an%n%ad%n%s%n", hash])
+}
+
+pub fn discard_args(path: &str) -> Vec<String> {
+    args(&["restore", "--", path])
+}
+
+pub fn fetch_args() -> Vec<String> {
+    args(&["fetch", "--all", "--prune"])
+}
+
+pub fn pull_args() -> Vec<String> {
+    args(&["pull", "--ff-only"])
+}
+
+pub fn push_args() -> Vec<String> {
+    args(&["push"])
+}
+
+pub fn upstream_args() -> Vec<String> {
+    args(&[
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        "@{upstream}",
+    ])
+}
+
+pub fn ahead_behind_args() -> Vec<String> {
+    args(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
+}
+
+pub fn clone_args(url: &str, dest: &Path, shallow: bool, submodules: bool) -> Vec<String> {
+    let mut out = args(&["clone", "--progress"]);
+    if shallow {
+        out.push("--depth".to_string());
+        out.push("1".to_string());
+    }
+    if submodules {
+        out.push("--recurse-submodules".to_string());
+    }
+    out.push("--".to_string());
+    out.push(url.to_string());
+    out.push(dest.display().to_string());
+    out
+}
+
+pub fn branches_args() -> Vec<String> {
+    args(&[
+        "branch",
+        "-a",
+        "--format=%(HEAD)%09%(refname:short)%09%(refname)%09%(upstream:short)",
+    ])
+}
+
+pub fn checkout_args(name: &str) -> Vec<String> {
+    args(&["checkout", name])
+}
+
+pub fn create_branch_args(name: &str) -> Vec<String> {
+    args(&["checkout", "-b", name])
+}
+
+pub fn delete_branch_args(name: &str, force: bool) -> Vec<String> {
+    args(&["branch", if force { "-D" } else { "-d" }, name])
+}
+
+pub fn tags_args() -> Vec<String> {
+    args(&["tag", "--list", "--sort=-v:refname"])
+}
+
+pub fn log_args(limit: usize, path: Option<&str>) -> Vec<String> {
+    let mut out = vec![
+        "log".to_string(),
+        format!("-n{limit}"),
+        "--date=short".to_string(),
+        "--decorate=short".to_string(),
+        "--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ad%x1f%D%x1e".to_string(),
+    ];
+    if let Some(p) = path {
+        out.push("--".to_string());
+        out.push(p.to_string());
+    }
+    out
+}
+
+pub fn stash_list_args() -> Vec<String> {
+    args(&["stash", "list", "--format=%gd%x1f%gs%x1f%ci"])
+}
+
+pub fn stash_push_args(message: &str) -> Vec<String> {
+    let mut out = args(&["stash", "push", "--include-untracked"]);
+    if !message.trim().is_empty() {
+        out.push("-m".to_string());
+        out.push(message.trim().to_string());
+    }
+    out
+}
+
+pub fn stash_pop_args(index: usize) -> Vec<String> {
+    args(&["stash", "pop", &format!("stash@{{{index}}}")])
+}
+
+pub fn stash_apply_args(index: usize) -> Vec<String> {
+    args(&["stash", "apply", &format!("stash@{{{index}}}")])
+}
+
+pub fn stash_drop_args(index: usize) -> Vec<String> {
+    args(&["stash", "drop", &format!("stash@{{{index}}}")])
+}
+
+pub fn remotes_args() -> Vec<String> {
+    args(&["remote", "-v"])
+}
+
+pub fn remote_add_args(name: &str, url: &str) -> Vec<String> {
+    args(&["remote", "add", name, url])
+}
+
+pub fn remote_remove_args(name: &str) -> Vec<String> {
+    args(&["remote", "remove", name])
+}
+
+pub fn blame_args(path: &str) -> Vec<String> {
+    args(&["blame", "--line-porcelain", "--", path])
+}
+
+pub fn apply_patch_args(cached: bool, reverse: bool) -> Vec<String> {
+    let mut out = args(&["apply"]);
+    if cached {
+        out.push("--cached".to_string());
+    }
+    if reverse {
+        out.push("--reverse".to_string());
+    }
+    out.push("-".to_string());
+    out
+}
+
+// --- Validation (plain refusals before git ever runs) ---
+
+pub fn validate_clone(url: &str, dest: &Path) -> Result<(), String> {
+    if url.trim().is_empty() {
+        return Err("Enter a repository URL to clone.".to_string());
+    }
+    if dest.as_os_str().is_empty() {
+        return Err("Choose a destination folder for the clone.".to_string());
+    }
+    if dest.exists() {
+        let non_empty = std::fs::read_dir(dest)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(true);
+        if non_empty {
+            return Err(format!(
+                "Destination {} already exists and is not empty — pick another folder.",
+                dest.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_branch_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a branch name.".to_string());
+    }
+    if name.starts_with('-')
+        || name.contains("..")
+        || name.contains(char::is_whitespace)
+        || name.ends_with('/')
+        || name.ends_with(".lock")
+    {
+        return Err(format!("\"{name}\" is not a valid branch name."));
+    }
+    Ok(())
+}
+
+pub fn validate_remote(name: &str, url: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.contains(char::is_whitespace) {
+        return Err("Enter a remote name (no spaces).".to_string());
+    }
+    if url.trim().is_empty() {
+        return Err("Enter the remote URL.".to_string());
+    }
+    Ok(())
+}
+
+// --- Parsers (pure, unit-tested) ---
+
+/// `rev-list --left-right --count HEAD...@{upstream}` prints
+/// `<ahead>\t<behind>`.
+pub fn parse_ahead_behind(text: &str) -> Option<(usize, usize)> {
+    let mut parts = text.split_whitespace();
+    let ahead: usize = parts.next()?.parse().ok()?;
+    let behind: usize = parts.next()?.parse().ok()?;
+    Some((ahead, behind))
+}
+
+pub fn parse_branches(text: &str) -> Vec<Branch> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut f = line.split('\t');
+        let head = f.next().unwrap_or("");
+        let Some(name) = f.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let refname = f.next().unwrap_or("");
+        let upstream = f.next().filter(|s| !s.is_empty()).map(|s| s.to_string());
+        // `origin/HEAD` is a symbolic pointer, not a branch to
+        // check out; listing it would invite a detached HEAD.
+        if name.ends_with("/HEAD") {
+            continue;
+        }
+        out.push(Branch {
+            name: name.to_string(),
+            current: head.trim() == "*",
+            remote: refname.starts_with("refs/remotes/"),
+            upstream,
+        });
+    }
+    out
+}
+
+pub fn parse_tags(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+pub fn parse_log(text: &str) -> Vec<CommitInfo> {
+    let mut out = Vec::new();
+    for record in text.split('\u{1e}') {
+        let record = record.trim_matches(|c| c == '\n' || c == '\r');
+        if record.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = record.split('\u{1f}').collect();
+        if f.len() < 5 {
+            continue;
+        }
+        out.push(CommitInfo {
+            hash: f[0].to_string(),
+            short: f[1].to_string(),
+            subject: f[2].to_string(),
+            author: f[3].to_string(),
+            date: f[4].to_string(),
+            decorations: f.get(5).copied().unwrap_or("").to_string(),
+        });
+    }
+    out
+}
+
+pub fn parse_stashes(text: &str) -> Vec<StashEntry> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\u{1f}').collect();
+        if f.len() < 2 {
+            continue;
+        }
+        // %gd is `stash@{N}`.
+        let index = f[0]
+            .strip_prefix("stash@{")
+            .and_then(|s| s.strip_suffix('}'))
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(out.len());
+        out.push(StashEntry {
+            index,
+            message: f[1].to_string(),
+            date: f.get(2).copied().unwrap_or("").to_string(),
+        });
+    }
+    out
+}
+
+pub fn parse_remotes(text: &str) -> Vec<Remote> {
+    let mut out: Vec<Remote> = Vec::new();
+    for line in text.lines() {
+        // `name\turl (fetch)` / `name\turl (push)`
+        let Some((name, rest)) = line.split_once('\t') else {
+            continue;
+        };
+        let (url, kind) = match rest.rsplit_once(" (") {
+            Some((u, k)) => (u, k.trim_end_matches(')')),
+            None => (rest, "fetch"),
+        };
+        let entry = match out.iter_mut().find(|r| r.name == name) {
+            Some(e) => e,
+            None => {
+                out.push(Remote {
+                    name: name.to_string(),
+                    fetch_url: String::new(),
+                    push_url: String::new(),
+                });
+                out.last_mut().unwrap()
+            }
+        };
+        if kind == "push" {
+            entry.push_url = url.to_string();
+        } else {
+            entry.fetch_url = url.to_string();
+        }
+    }
+    for r in &mut out {
+        if r.push_url.is_empty() {
+            r.push_url = r.fetch_url.clone();
+        }
+        if r.fetch_url.is_empty() {
+            r.fetch_url = r.push_url.clone();
+        }
+    }
+    out
+}
+
+pub fn parse_blame(text: &str) -> Vec<BlameLine> {
+    let mut out = Vec::new();
+    let mut hash = String::new();
+    let mut author = String::new();
+    let mut line_no = 0usize;
+    for line in text.lines() {
+        if let Some(content) = line.strip_prefix('\t') {
+            out.push(BlameLine {
+                hash: hash.chars().take(8).collect(),
+                author: author.clone(),
+                line_no,
+                text: content.to_string(),
+            });
+        } else if let Some(a) = line.strip_prefix("author ") {
+            author = a.to_string();
+        } else {
+            // Header: `<hash> <orig> <final> [<count>]`
+            let mut parts = line.split_whitespace();
+            if let (Some(h), Some(_), Some(fin)) = (parts.next(), parts.next(), parts.next()) {
+                if h.len() >= 7 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+                    hash = h.to_string();
+                    line_no = fin.parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- Running git (manager operations) ---
+
+/// Run git capturing stdout+stderr together as text. Network
+/// operations report progress on stderr; the Git Output panel
+/// wants both, in git's own words, on success and failure.
+fn run_git_text(git: &Path, dir: &Path, args: &[String]) -> Result<String, GitError> {
+    let output = Command::new(git)
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                GitError::GitMissing
+            } else {
+                GitError::Failed(format!("cannot run git: {e}"))
+            }
+        })?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    let text = text.trim_end().to_string();
+    if output.status.success() {
+        Ok(text)
+    } else if text.is_empty() {
+        Err(GitError::Failed(format!(
+            "git exited with {}",
+            output.status
+        )))
+    } else {
+        Err(GitError::Failed(text))
+    }
+}
+
+/// Run git streaming each output line to `on_line` as it
+/// arrives (clone/fetch/pull/push progress), returning the
+/// combined output. Still `GIT_TERMINAL_PROMPT=0`: a credential
+/// prompt becomes git's plain error, never a hang.
+pub fn stream_git(
+    git: &Path,
+    dir: &Path,
+    args: &[String],
+    on_line: &mut dyn FnMut(String),
+) -> Result<String, GitError> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut child = Command::new(git)
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                GitError::GitMissing
+            } else {
+                GitError::Failed(format!("cannot run git: {e}"))
+            }
+        })?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let mut readers = Vec::new();
+    for pipe in [
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let tx = tx.clone();
+        readers.push(std::thread::spawn(move || {
+            // git progress uses \r updates; split on both so
+            // progress lines reach the panel as they happen.
+            let mut reader = BufReader::new(pipe);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        for part in String::from_utf8_lossy(&buf).split('\r') {
+                            let part = part.trim_end_matches('\n');
+                            if !part.is_empty() {
+                                let _ = tx.send(part.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    drop(tx);
+    let mut combined = String::new();
+    for line in rx {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&line);
+        on_line(line);
+    }
+    for r in readers {
+        let _ = r.join();
+    }
+    let status = child
+        .wait()
+        .map_err(|e| GitError::Failed(format!("cannot wait for git: {e}")))?;
+    if status.success() {
+        Ok(combined)
+    } else if combined.is_empty() {
+        Err(GitError::Failed(format!("git exited with {status}")))
+    } else {
+        Err(GitError::Failed(combined))
+    }
+}
+
+fn run_at_root(git: &Path, dir: &Path, args: &[String]) -> Result<String, GitError> {
+    let root = repo_root(git, dir)?;
+    run_git_text(git, &root, args)
+}
+
+pub fn diff_text(git: &Path, dir: &Path, path: &str, staged: bool) -> Result<String, GitError> {
+    let root = repo_root(git, dir)?;
+    if !staged {
+        // `git diff` shows nothing for an untracked file; diff
+        // it against /dev/null instead (exit 1 means "differs",
+        // which is the expected success here).
+        let st = status(git, &root)?;
+        if st.untracked().iter().any(|e| e.path == path) {
+            let out = run_git(
+                git,
+                &root,
+                &args(&["diff", "--no-color", "--no-index", "--", "/dev/null", path]),
+            );
+            return match out {
+                Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+                Err(GitError::Failed(msg)) if msg.contains("diff --git") => Ok(msg),
+                Err(e) => Err(e),
+            };
+        }
+    }
+    run_git_text(git, &root, &diff_args(path, staged))
+}
+
+pub fn commit_diff_text(git: &Path, dir: &Path, hash: &str) -> Result<String, GitError> {
+    run_at_root(git, dir, &show_args(hash))
+}
+
+pub fn discard_file(
+    git: &Path,
+    dir: &Path,
+    path: &str,
+    untracked: bool,
+) -> Result<String, GitError> {
+    let root = repo_root(git, dir)?;
+    if untracked {
+        // Discarding an untracked file deletes it. The UI
+        // confirms first; here we only ever remove a file,
+        // never a directory tree.
+        let full = root.join(path);
+        if full.is_dir() {
+            return Err(GitError::Failed(format!(
+                "{path} is a directory — delete it from the Explorer instead."
+            )));
+        }
+        std::fs::remove_file(&full)
+            .map_err(|e| GitError::Failed(format!("cannot delete {path}: {e}")))?;
+        Ok(format!("Deleted untracked {path}"))
+    } else {
+        run_git_text(git, &root, &discard_args(path))
+    }
+}
+
+/// Apply a patch from stdin: per-hunk stage (`cached`),
+/// unstage (`cached`+`reverse`) or discard (`reverse`).
+pub fn apply_patch(
+    git: &Path,
+    dir: &Path,
+    patch: &str,
+    cached: bool,
+    reverse: bool,
+) -> Result<String, GitError> {
+    use std::io::Write;
+    let root = repo_root(git, dir)?;
+    let mut child = Command::new(git)
+        .arg("-C")
+        .arg(&root)
+        .args(apply_patch_args(cached, reverse))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                GitError::GitMissing
+            } else {
+                GitError::Failed(format!("cannot run git: {e}"))
+            }
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(patch.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| GitError::Failed(format!("cannot run git: {e}")))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        let msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(GitError::Failed(if msg.is_empty() {
+            format!("git apply exited with {}", output.status)
+        } else {
+            msg
+        }))
+    }
+}
+
+pub fn fetch(git: &Path, dir: &Path, on_line: &mut dyn FnMut(String)) -> Result<String, GitError> {
+    let root = repo_root(git, dir)?;
+    stream_git(git, &root, &fetch_args(), on_line)
+}
+
+pub fn pull(git: &Path, dir: &Path, on_line: &mut dyn FnMut(String)) -> Result<String, GitError> {
+    let root = repo_root(git, dir)?;
+    // Plain refusal without an upstream, rather than git's
+    // longer explanation — but only when we can tell.
+    if upstream_of(git, &root).is_none() {
+        return Err(GitError::Failed(
+            "No upstream branch set — nothing to pull from. Push once with an upstream, or set one with `git branch --set-upstream-to`.".to_string(),
+        ));
+    }
+    stream_git(git, &root, &pull_args(), on_line)
+}
+
+pub fn push(git: &Path, dir: &Path, on_line: &mut dyn FnMut(String)) -> Result<String, GitError> {
+    let root = repo_root(git, dir)?;
+    if remotes(git, &root).map(|r| r.is_empty()).unwrap_or(false) {
+        return Err(GitError::Failed(
+            "No remote configured — add one in the Remotes tab first.".to_string(),
+        ));
+    }
+    stream_git(git, &root, &push_args(), on_line)
+}
+
+/// Sync = pull (fast-forward only) then push. A pull conflict
+/// stops the sync and surfaces verbatim; nothing is forced.
+pub fn sync(git: &Path, dir: &Path, on_line: &mut dyn FnMut(String)) -> Result<String, GitError> {
+    let pulled = pull(git, dir, on_line)?;
+    let pushed = push(git, dir, on_line)?;
+    Ok([pulled, pushed]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+pub fn clone_repo(
+    git: &Path,
+    url: &str,
+    dest: &Path,
+    shallow: bool,
+    submodules: bool,
+    on_line: &mut dyn FnMut(String),
+) -> Result<String, GitError> {
+    validate_clone(url, dest).map_err(GitError::Failed)?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| GitError::Failed(format!("cannot create {}: {e}", parent.display())))?;
+    let abs_dest = if dest.is_absolute() {
+        dest.to_path_buf()
+    } else {
+        parent.join(dest.file_name().unwrap_or(dest.as_os_str()))
+    };
+    stream_git(
+        git,
+        &parent,
+        &clone_args(url.trim(), &abs_dest, shallow, submodules),
+        on_line,
+    )
+}
+
+pub fn branches(git: &Path, dir: &Path) -> Result<Vec<Branch>, GitError> {
+    Ok(parse_branches(&run_at_root(git, dir, &branches_args())?))
+}
+
+pub fn checkout(git: &Path, dir: &Path, name: &str) -> Result<String, GitError> {
+    run_at_root(git, dir, &checkout_args(name))
+}
+
+pub fn create_branch(git: &Path, dir: &Path, name: &str) -> Result<String, GitError> {
+    validate_branch_name(name).map_err(GitError::Failed)?;
+    run_at_root(git, dir, &create_branch_args(name.trim()))
+}
+
+pub fn delete_branch(git: &Path, dir: &Path, name: &str, force: bool) -> Result<String, GitError> {
+    run_at_root(git, dir, &delete_branch_args(name, force))
+}
+
+pub fn tags(git: &Path, dir: &Path) -> Result<Vec<String>, GitError> {
+    Ok(parse_tags(&run_at_root(git, dir, &tags_args())?))
+}
+
+pub fn log(
+    git: &Path,
+    dir: &Path,
+    limit: usize,
+    path: Option<&str>,
+) -> Result<Vec<CommitInfo>, GitError> {
+    Ok(parse_log(&run_at_root(git, dir, &log_args(limit, path))?))
+}
+
+pub fn stashes(git: &Path, dir: &Path) -> Result<Vec<StashEntry>, GitError> {
+    Ok(parse_stashes(&run_at_root(git, dir, &stash_list_args())?))
+}
+
+pub fn stash_push(git: &Path, dir: &Path, message: &str) -> Result<String, GitError> {
+    run_at_root(git, dir, &stash_push_args(message))
+}
+
+pub fn stash_pop(git: &Path, dir: &Path, index: usize) -> Result<String, GitError> {
+    run_at_root(git, dir, &stash_pop_args(index))
+}
+
+pub fn stash_apply(git: &Path, dir: &Path, index: usize) -> Result<String, GitError> {
+    run_at_root(git, dir, &stash_apply_args(index))
+}
+
+pub fn stash_drop(git: &Path, dir: &Path, index: usize) -> Result<String, GitError> {
+    run_at_root(git, dir, &stash_drop_args(index))
+}
+
+pub fn remotes(git: &Path, dir: &Path) -> Result<Vec<Remote>, GitError> {
+    Ok(parse_remotes(&run_at_root(git, dir, &remotes_args())?))
+}
+
+pub fn remote_add(git: &Path, dir: &Path, name: &str, url: &str) -> Result<String, GitError> {
+    validate_remote(name, url).map_err(GitError::Failed)?;
+    run_at_root(git, dir, &remote_add_args(name.trim(), url.trim()))
+}
+
+pub fn remote_remove(git: &Path, dir: &Path, name: &str) -> Result<String, GitError> {
+    run_at_root(git, dir, &remote_remove_args(name))
+}
+
+pub fn blame(git: &Path, dir: &Path, path: &str) -> Result<Vec<BlameLine>, GitError> {
+    Ok(parse_blame(&run_at_root(git, dir, &blame_args(path))?))
+}
+
+/// The current branch's upstream (`origin/main`), if one is set.
+pub fn upstream_of(git: &Path, dir: &Path) -> Option<String> {
+    let out = run_git(git, dir, &upstream_args()).ok()?;
+    let name = String::from_utf8_lossy(&out).trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Full manager snapshot. Status is required; the rest are
+/// best-effort (an empty repo has no log, a fresh clone may
+/// have no stashes — those are empty lists, not errors).
+pub fn snapshot(git: &Path, dir: &Path) -> Result<GitSnapshot, GitError> {
+    let status = status(git, dir)?;
+    let root = status.root.clone();
+    Ok(GitSnapshot {
+        branches: branches(git, &root).unwrap_or_default(),
+        tags: tags(git, &root).unwrap_or_default(),
+        log: log(git, &root, 50, None).unwrap_or_default(),
+        stashes: stashes(git, &root).unwrap_or_default(),
+        remotes: remotes(git, &root).unwrap_or_default(),
+        status,
+    })
 }
 
 #[cfg(test)]
@@ -449,6 +1543,9 @@ mod tests {
         let status = GitStatus {
             root: PathBuf::from("/repo"),
             branch: Some("main".to_string()),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
             entries: vec![
                 entry("a.rs", 'M', 'M'),
                 entry("b.rs", 'A', ' '),
@@ -616,6 +1713,335 @@ mod tests {
         stage_all(&git, &base).unwrap();
         commit(&git, &base, "second commit").unwrap();
         assert!(status(&git, &base).unwrap().is_clean());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // --- Git manager round ---
+
+    #[test]
+    fn parse_diff_hunks_rename_binary_no_newline() {
+        let text = "\
+diff --git a/src/main.rs b/src/main.rs
+index 111..222 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,3 @@ fn main
+ fn main() {
+-    old();
++    new();
+ }
+\\ No newline at end of file
+diff --git a/old name.txt b/new name.txt
+similarity index 90%
+rename from old name.txt
+rename to new name.txt
+--- a/old name.txt
++++ b/new name.txt
+@@ -1 +1 @@
+-a
++b
+diff --git a/logo.png b/logo.png
+index 333..444 100644
+Binary files a/logo.png and b/logo.png differ
+";
+        let files = parse_unified_diff(text);
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].display_path(), "src/main.rs");
+        assert_eq!(files[0].additions(), 1);
+        assert_eq!(files[0].deletions(), 1);
+        let hunk = &files[0].hunks[0];
+        assert_eq!(
+            (
+                hunk.old_start,
+                hunk.old_lines,
+                hunk.new_start,
+                hunk.new_lines
+            ),
+            (1, 3, 1, 3)
+        );
+        assert_eq!(hunk.lines.last().unwrap().kind, DiffLineKind::Meta);
+        assert_eq!(files[1].old_path, "old name.txt");
+        assert_eq!(files[1].new_path, "new name.txt");
+        assert!(files[2].binary);
+        assert!(files[2].hunks.is_empty());
+        // One-hunk patch rebuild keeps header + hunk verbatim.
+        let patch = build_hunk_patch(&files[0], hunk);
+        assert!(patch.starts_with("diff --git a/src/main.rs"));
+        assert!(patch.contains("@@ -1,3 +1,3 @@"));
+        assert!(patch.contains("-    old();"));
+        assert!(patch.ends_with("\\ No newline at end of file\n"));
+        // Split rows pair the removal with the addition.
+        let rows = split_hunk_rows(hunk);
+        assert!(rows.contains(&(
+            Some("    old();".to_string()),
+            Some("    new();".to_string())
+        )));
+        assert!(parse_unified_diff("").is_empty());
+        assert!(parse_unified_diff("commit abc\n\n    message\n").is_empty());
+    }
+
+    #[test]
+    fn manager_parsers() {
+        assert_eq!(parse_ahead_behind("3\t2\n"), Some((3, 2)));
+        assert_eq!(parse_ahead_behind(""), None);
+        let branches = parse_branches(
+            "*\tmain\trefs/heads/main\torigin/main\n \tfeature\trefs/heads/feature\t\n \torigin/main\trefs/remotes/origin/main\t\n \torigin/HEAD\trefs/remotes/origin/HEAD\t\n",
+        );
+        assert_eq!(branches.len(), 3);
+        assert!(branches[0].current && !branches[0].remote);
+        assert_eq!(branches[0].upstream.as_deref(), Some("origin/main"));
+        assert!(branches[2].remote);
+        assert_eq!(parse_tags("v2\nv1\n\n"), vec!["v2", "v1"]);
+        let log = parse_log(
+            "abc123full\u{1f}abc123\u{1f}fix it\u{1f}Joel\u{1f}2026-12-12\u{1f}HEAD -> main, origin/main\u{1e}\ndef456full\u{1f}def456\u{1f}older\u{1f}Erin\u{1f}2026-12-11\u{1f}\u{1e}",
+        );
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].subject, "fix it");
+        assert_eq!(log[0].decorations, "HEAD -> main, origin/main");
+        let stashes = parse_stashes("stash@{0}\u{1f}On main: wip\u{1f}2026-12-12 10:00:00 -0700\nstash@{1}\u{1f}On main: older\u{1f}2026-12-11 09:00:00 -0700\n");
+        assert_eq!(stashes.len(), 2);
+        assert_eq!(stashes[1].index, 1);
+        let remotes = parse_remotes(
+            "origin\thttps://example.com/r.git (fetch)\norigin\thttps://example.com/r.git (push)\nupstream\tgit@example.com:r.git (fetch)\n",
+        );
+        assert_eq!(remotes.len(), 2);
+        assert_eq!(remotes[0].push_url, "https://example.com/r.git");
+        assert_eq!(remotes[1].push_url, "git@example.com:r.git");
+        let blame = parse_blame(
+            "abc1234567890abc1234567890abc1234567890a 1 1 1\nauthor Joel\nauthor-time 1\nfilename src/main.rs\n\tfn main() {}\n",
+        );
+        assert_eq!(blame.len(), 1);
+        assert_eq!(blame[0].author, "Joel");
+        assert_eq!(blame[0].text, "fn main() {}");
+        assert_eq!(blame[0].line_no, 1);
+    }
+
+    #[test]
+    fn manager_command_construction_and_validation() {
+        assert_eq!(
+            diff_args("a b.rs", false),
+            vec!["diff", "--no-color", "--", "a b.rs"]
+        );
+        assert_eq!(
+            diff_args("a.rs", true),
+            vec!["diff", "--no-color", "--cached", "--", "a.rs"]
+        );
+        assert_eq!(fetch_args(), vec!["fetch", "--all", "--prune"]);
+        assert_eq!(pull_args(), vec!["pull", "--ff-only"]);
+        assert_eq!(push_args(), vec!["push"]);
+        assert_eq!(
+            clone_args("https://example.com/r.git", Path::new("/tmp/r"), true, true),
+            vec![
+                "clone",
+                "--progress",
+                "--depth",
+                "1",
+                "--recurse-submodules",
+                "--",
+                "https://example.com/r.git",
+                "/tmp/r"
+            ]
+        );
+        assert_eq!(delete_branch_args("x", false), vec!["branch", "-d", "x"]);
+        assert_eq!(delete_branch_args("x", true), vec!["branch", "-D", "x"]);
+        assert_eq!(stash_pop_args(2), vec!["stash", "pop", "stash@{2}"]);
+        assert_eq!(
+            apply_patch_args(true, true),
+            vec!["apply", "--cached", "--reverse", "-"]
+        );
+        assert!(validate_clone("", Path::new("/tmp/x")).is_err());
+        assert!(validate_clone("url", Path::new("")).is_err());
+        assert!(validate_branch_name("feature/x").is_ok());
+        assert!(validate_branch_name("-bad").is_err());
+        assert!(validate_branch_name("a..b").is_err());
+        assert!(validate_branch_name("has space").is_err());
+        assert!(validate_remote("origin", "url").is_ok());
+        assert!(validate_remote("bad name", "url").is_err());
+        assert!(validate_remote("origin", "").is_err());
+        // Conflict shapes.
+        assert!(entry("a", 'U', 'U').is_conflicted());
+        assert!(entry("a", 'A', 'A').is_conflicted());
+        assert!(!entry("a", 'M', 'M').is_conflicted());
+    }
+
+    /// Live manager round trip: bare remote + clone, commit,
+    /// push, second clone commits + pushes, first pulls,
+    /// ahead/behind, branch create/checkout/delete, stash
+    /// push/pop, diff + per-hunk stage, blame, remotes.
+    /// Ignored by default; run with
+    /// `cargo test -p rustide-core live_git_manager -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_git_manager_round_trip() {
+        let Some(git) = find_git() else {
+            return;
+        };
+        // /tmp is a 512 MB tmpfs: probe under workspace target/.
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/git-manager-live")
+            .join(format!("{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let bare = base.join("remote.git");
+        let seed = base.join("seed");
+        run_git(
+            &git,
+            &base,
+            &args(&["init", "-q", "-b", "main", "--bare", bare.to_str().unwrap()]),
+        )
+        .unwrap();
+        fs::create_dir_all(seed.join("src")).unwrap();
+        run_git(&git, &seed, &args(&["init", "-q", "-b", "main"])).unwrap();
+        for (k, v) in [
+            ("user.email", "t@example.com"),
+            ("user.name", "RustyIDE Test"),
+        ] {
+            run_git(&git, &seed, &args(&["config", k, v])).unwrap();
+        }
+        fs::write(
+            seed.join("src/main.rs"),
+            (0..20)
+                .map(|i| format!("fn f{i}() {{}}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        stage_all(&git, &seed).unwrap();
+        commit(&git, &seed, "initial").unwrap();
+        run_git(
+            &git,
+            &seed,
+            &args(&["remote", "add", "origin", bare.to_str().unwrap()]),
+        )
+        .unwrap();
+        run_git(&git, &seed, &args(&["push", "-q", "-u", "origin", "main"])).unwrap();
+
+        // Clone from the bare repo (streamed progress lines).
+        let work = base.join("work");
+        let mut lines = Vec::new();
+        clone_repo(
+            &git,
+            bare.to_str().unwrap(),
+            &work,
+            false,
+            false,
+            &mut |l| lines.push(l),
+        )
+        .unwrap();
+        assert!(work.join("src/main.rs").exists());
+        for (k, v) in [
+            ("user.email", "t@example.com"),
+            ("user.name", "RustyIDE Test"),
+        ] {
+            run_git(&git, &work, &args(&["config", k, v])).unwrap();
+        }
+        let snap = snapshot(&git, &work).unwrap();
+        assert_eq!(snap.status.branch.as_deref(), Some("main"));
+        assert_eq!(snap.status.upstream.as_deref(), Some("origin/main"));
+        assert_eq!((snap.status.ahead, snap.status.behind), (0, 0));
+        assert_eq!(snap.remotes.len(), 1);
+        assert_eq!(snap.log.len(), 1);
+        assert!(snap.branches.iter().any(|b| b.current && b.name == "main"));
+        assert!(snap.branches.iter().any(|b| b.remote));
+
+        // Commit + push from work; ahead count before push.
+        fs::write(work.join("README.md"), "# hi\n").unwrap();
+        stage_all(&git, &work).unwrap();
+        commit(&git, &work, "add readme").unwrap();
+        let st = status(&git, &work).unwrap();
+        assert_eq!((st.ahead, st.behind), (1, 0));
+        let mut out_lines = Vec::new();
+        push(&git, &work, &mut |l| out_lines.push(l)).unwrap();
+        assert_eq!(status(&git, &work).unwrap().ahead, 0);
+
+        // Seed commits + pushes; work fetches (behind 1), pulls.
+        // Seed first pulls the readme commit work pushed.
+        run_git(&git, &seed, &args(&["pull", "-q", "--ff-only"])).unwrap();
+        fs::write(seed.join("NOTES.md"), "notes\n").unwrap();
+        stage_all(&git, &seed).unwrap();
+        commit(&git, &seed, "notes").unwrap();
+        run_git(&git, &seed, &args(&["push", "-q"])).unwrap();
+        fetch(&git, &work, &mut |_| {}).unwrap();
+        assert_eq!(status(&git, &work).unwrap().behind, 1);
+        pull(&git, &work, &mut |_| {}).unwrap();
+        assert!(work.join("NOTES.md").exists());
+        assert_eq!(status(&git, &work).unwrap().behind, 0);
+
+        // Branches: create (checks out), back, delete.
+        create_branch(&git, &work, "feature/x").unwrap();
+        assert_eq!(
+            status(&git, &work).unwrap().branch.as_deref(),
+            Some("feature/x")
+        );
+        checkout(&git, &work, "main").unwrap();
+        delete_branch(&git, &work, "feature/x", false).unwrap();
+        assert!(!branches(&git, &work)
+            .unwrap()
+            .iter()
+            .any(|b| b.name == "feature/x"));
+
+        // Diff + per-hunk stage: two far-apart edits, stage one.
+        let mut text = fs::read_to_string(work.join("src/main.rs")).unwrap();
+        text = text.replace("fn f0() {}", "fn f0() { println!(\"a\"); }");
+        text = text.replace("fn f19() {}", "fn f19() { println!(\"h\"); }");
+        fs::write(work.join("src/main.rs"), &text).unwrap();
+        let raw = diff_text(&git, &work, "src/main.rs", false).unwrap();
+        let files = parse_unified_diff(&raw);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].hunks.len(), 2, "diff was:\n{raw}");
+        let patch = build_hunk_patch(&files[0], &files[0].hunks[0]);
+        apply_patch(&git, &work, &patch, true, false).unwrap();
+        let staged_raw = diff_text(&git, &work, "src/main.rs", true).unwrap();
+        assert!(staged_raw.contains("println!(\"a\")"));
+        assert!(!staged_raw.contains("println!(\"h\")"));
+        // Unstage the hunk again, then discard the file.
+        let staged_files = parse_unified_diff(&staged_raw);
+        let unpatch = build_hunk_patch(&staged_files[0], &staged_files[0].hunks[0]);
+        apply_patch(&git, &work, &unpatch, true, true).unwrap();
+        assert!(diff_text(&git, &work, "src/main.rs", true)
+            .unwrap()
+            .is_empty());
+        discard_file(&git, &work, "src/main.rs", false).unwrap();
+        assert!(status(&git, &work).unwrap().is_clean());
+
+        // Stash push/pop with an untracked file.
+        fs::write(work.join("scratch.txt"), "scratch\n").unwrap();
+        stash_push(&git, &work, "wip scratch").unwrap();
+        assert!(!work.join("scratch.txt").exists());
+        let list = stashes(&git, &work).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].message.contains("wip scratch"));
+        stash_pop(&git, &work, 0).unwrap();
+        assert!(work.join("scratch.txt").exists());
+        discard_file(&git, &work, "scratch.txt", true).unwrap();
+        assert!(!work.join("scratch.txt").exists());
+
+        // Blame + file history + remotes add/remove + tags.
+        let blame_lines = blame(&git, &work, "src/main.rs").unwrap();
+        assert_eq!(blame_lines.len(), 20);
+        assert_eq!(blame_lines[0].author, "RustyIDE Test");
+        let history = log(&git, &work, 10, Some("src/main.rs")).unwrap();
+        assert_eq!(history.len(), 1);
+        let shown = commit_diff_text(&git, &work, &history[0].hash).unwrap();
+        assert!(shown.contains("fn f0() {}"));
+        remote_add(&git, &work, "backup", bare.to_str().unwrap()).unwrap();
+        assert_eq!(remotes(&git, &work).unwrap().len(), 2);
+        remote_remove(&git, &work, "backup").unwrap();
+        assert_eq!(remotes(&git, &work).unwrap().len(), 1);
+        run_git(&git, &work, &args(&["tag", "v1.0"])).unwrap();
+        assert_eq!(tags(&git, &work).unwrap(), vec!["v1.0"]);
+
+        // Clone refusal: non-empty destination.
+        let err = clone_repo(
+            &git,
+            bare.to_str().unwrap(),
+            &work,
+            false,
+            false,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not empty"), "err: {err}");
 
         let _ = fs::remove_dir_all(&base);
     }

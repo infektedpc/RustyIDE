@@ -37,9 +37,16 @@ use cosmic::{Application, Element};
 use rustide_core::breakpoints::Breakpoints;
 use rustide_core::codegen;
 use rustide_core::console::{classify_stderr_line, classify_stdout_line, ConsoleLine, LogLevel};
+use rustide_core::db::{
+    self, Database, DbValue, GridPage, NewColumn, ObjectKind, QueryOutcome, TableInfo,
+};
 use rustide_core::form::{Control, ControlKind, Form};
-use rustide_core::git::{self, GitError, GitStatus};
+use rustide_core::git::{
+    self, BlameLine, Branch, CommitInfo, DiffFile, DiffLineKind, GitError, GitSnapshot, GitStatus,
+    Remote, StashEntry,
+};
 use rustide_core::history::{read_property, CommandHistory, EditCommand, PropertyValue};
+use rustide_core::i18n::{self, Catalog};
 use rustide_core::layout::{
     canvas_to_form, canvas_transform, clamp_rect_to, clip_rect_to_bounds, control_rect, form_rect,
     plural, truncate_middle, window_to_form, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
@@ -177,6 +184,10 @@ pub enum BottomTab {
     /// Profiler (backlog round 5): hot spots from sampling the
     /// running program under gdb, ranked by self time.
     Profile,
+    /// Translation manager (backlog round 7): source strings
+    /// from forms + `tr!`/`t!` literals, one editable column
+    /// per language, saved to `i18n/translations.ron`.
+    Translations,
 }
 
 /// Which panel the code window's left column shows. The icon
@@ -188,11 +199,16 @@ pub enum Sidebar {
     /// Git panel (backlog round 3): branch, staged / unstaged /
     /// untracked lists, stage / unstage, commit box.
     Git,
+    /// DB manager (backlog round 8): SQLite schema browser,
+    /// row grid, SQL box. Like the Git manager it takes the
+    /// whole centre — a grid in the 230px sidebar would be
+    /// unreadable.
+    Database,
 }
 
 /// One git operation for the background worker thread. Every
-/// operation ends with a fresh status snapshot, so the panel
-/// and the status bar always show post-operation truth.
+/// operation ends with a fresh manager snapshot, so no column
+/// of the Git manager can go stale against another.
 enum GitOp {
     Refresh,
     Stage(Vec<String>),
@@ -200,14 +216,323 @@ enum GitOp {
     StageAll,
     UnstageAll,
     Commit(String),
+    Fetch,
+    Pull,
+    Push,
+    Sync,
+    Clone {
+        url: String,
+        dest: PathBuf,
+        shallow: bool,
+        submodules: bool,
+    },
+    ShowDiff {
+        path: String,
+        staged: bool,
+    },
+    ShowCommit {
+        hash: String,
+        title: String,
+    },
+    Checkout(String),
+    CreateBranch(String),
+    DeleteBranch(String, bool),
+    StashPush(String),
+    StashPop(usize),
+    StashApply(usize),
+    StashDrop(usize),
+    RemoteAdd(String, String),
+    RemoteRemove(String),
+    Discard {
+        path: String,
+        untracked: bool,
+    },
+    ApplyPatch {
+        patch: String,
+        cached: bool,
+        reverse: bool,
+        label: String,
+    },
+    Blame(String),
+    FileHistory(String),
 }
 
-/// What the git worker thread sends back: the operation's
-/// summary line (commits only) plus the fresh status, or the
-/// error to show in the panel.
+impl GitOp {
+    /// The command line shown in the Git Output panel, so the
+    /// panel reads like a terminal transcript of real commands.
+    fn describe(&self) -> String {
+        match self {
+            GitOp::Refresh => "git status".into(),
+            GitOp::Stage(p) => format!("git add -- {}", p.join(" ")),
+            GitOp::Unstage(p) => format!("git restore --staged -- {}", p.join(" ")),
+            GitOp::StageAll => "git add -A".into(),
+            GitOp::UnstageAll => "git restore --staged -- .".into(),
+            GitOp::Commit(_) => "git commit".into(),
+            GitOp::Fetch => "git fetch --all --prune".into(),
+            GitOp::Pull => "git pull --ff-only".into(),
+            GitOp::Push => "git push".into(),
+            GitOp::Sync => "git pull --ff-only && git push".into(),
+            GitOp::Clone { url, dest, .. } => {
+                format!("git clone --progress -- {url} {}", dest.display())
+            }
+            GitOp::ShowDiff { path, staged } => {
+                if *staged {
+                    format!("git diff --cached -- {path}")
+                } else {
+                    format!("git diff -- {path}")
+                }
+            }
+            GitOp::ShowCommit { hash, .. } => format!("git show {hash}"),
+            GitOp::Checkout(n) => format!("git checkout {n}"),
+            GitOp::CreateBranch(n) => format!("git checkout -b {n}"),
+            GitOp::DeleteBranch(n, force) => {
+                format!("git branch {} {n}", if *force { "-D" } else { "-d" })
+            }
+            GitOp::StashPush(_) => "git stash push --include-untracked".into(),
+            GitOp::StashPop(i) => format!("git stash pop stash@{{{i}}}"),
+            GitOp::StashApply(i) => format!("git stash apply stash@{{{i}}}"),
+            GitOp::StashDrop(i) => format!("git stash drop stash@{{{i}}}"),
+            GitOp::RemoteAdd(n, u) => format!("git remote add {n} {u}"),
+            GitOp::RemoteRemove(n) => format!("git remote remove {n}"),
+            GitOp::Discard { path, untracked } => {
+                if *untracked {
+                    format!("delete untracked {path}")
+                } else {
+                    format!("git restore -- {path}")
+                }
+            }
+            GitOp::ApplyPatch { label, .. } => label.clone(),
+            GitOp::Blame(p) => format!("git blame -- {p}"),
+            GitOp::FileHistory(p) => format!("git log -- {p}"),
+        }
+    }
+}
+
+/// Fresh manager data from the worker: the whole snapshot,
+/// plus whatever the operation specifically fetched.
+struct GitData {
+    snapshot: GitSnapshot,
+    summary: Option<String>,
+    diff: Option<(String, Vec<DiffFile>)>,
+    blame: Option<(String, Vec<BlameLine>)>,
+    file_history: Option<(String, Vec<CommitInfo>)>,
+}
+
+/// What the git worker thread sends back.
 struct GitOutcome {
     committed: bool,
-    result: Result<(Option<String>, GitStatus), GitError>,
+    cloned: Option<PathBuf>,
+    result: Result<GitData, GitError>,
+}
+
+/// Streamed output lines (clone/fetch/pull/push progress)
+/// arrive as `Output` while the operation runs; `Done` is the
+/// final outcome with the fresh snapshot.
+enum GitEvent {
+    Output(String),
+    Done(Box<GitOutcome>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitTab {
+    Changes,
+    History,
+    Branches,
+    Remotes,
+    Clone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitDiffMode {
+    Unified,
+    Split,
+}
+
+/// A destructive git action waiting for an explicit Yes in
+/// the manager's confirm banner.
+#[derive(Debug, Clone)]
+enum GitConfirm {
+    DeleteBranch(String, bool),
+    DropStash(usize),
+    DiscardFile(String, bool),
+    DiscardHunk(usize, usize),
+}
+
+impl GitConfirm {
+    fn prompt(&self) -> String {
+        match self {
+            GitConfirm::DeleteBranch(name, force) => {
+                if *force {
+                    format!("Force-delete branch {name}? Unmerged commits on it will be lost.")
+                } else {
+                    format!("Delete branch {name}?")
+                }
+            }
+            GitConfirm::DropStash(i) => format!("Drop stash@{{{i}}}? This cannot be undone."),
+            GitConfirm::DiscardFile(path, untracked) => {
+                if *untracked {
+                    format!("Delete untracked file {path}? This cannot be undone.")
+                } else {
+                    format!("Discard changes to {path}? This cannot be undone.")
+                }
+            }
+            GitConfirm::DiscardHunk(_, _) => {
+                "Discard this hunk? This cannot be undone.".to_string()
+            }
+        }
+    }
+}
+
+/// Git manager state beyond the round-3 panel fields (which
+/// stay where they were): snapshot columns, the diff centre,
+/// Git Output transcript, tab/form fields, confirm banner.
+#[derive(Default)]
+struct GitManagerState {
+    tab: Option<GitTab>,
+    diff_mode: Option<GitDiffMode>,
+    branches: Vec<Branch>,
+    tags: Vec<String>,
+    log: Vec<CommitInfo>,
+    stashes: Vec<StashEntry>,
+    remotes: Vec<Remote>,
+    output: Vec<String>,
+    diff_title: String,
+    diff_files: Vec<DiffFile>,
+    /// (path, staged) of the file whose diff is in the centre.
+    selected: Option<(String, bool)>,
+    selected_untracked: bool,
+    blame: Vec<BlameLine>,
+    blame_path: Option<String>,
+    file_history: Vec<CommitInfo>,
+    file_history_path: Option<String>,
+    clone_url: String,
+    clone_dest: String,
+    clone_shallow: bool,
+    clone_submodules: bool,
+    new_branch: String,
+    stash_message: String,
+    remote_name: String,
+    remote_url: String,
+    confirm: Option<GitConfirm>,
+}
+
+impl GitManagerState {
+    fn tab(&self) -> GitTab {
+        self.tab.unwrap_or(GitTab::Changes)
+    }
+    fn diff_mode(&self) -> GitDiffMode {
+        self.diff_mode.unwrap_or(GitDiffMode::Unified)
+    }
+    fn push_output(&mut self, line: String) {
+        self.output.push(line);
+        // Keep the tail: the transcript is a console, not an
+        // archive.
+        if self.output.len() > 500 {
+            let excess = self.output.len() - 500;
+            self.output.drain(..excess);
+        }
+    }
+}
+
+/// One edit-strip field: the text plus an explicit NULL
+/// toggle, so empty-string and NULL stay distinguishable.
+#[derive(Debug, Clone, Default)]
+struct DbEditField {
+    text: String,
+    null: bool,
+}
+
+/// A destructive DB action waiting for an explicit Yes in the
+/// manager's confirm banner (same pattern as the Git manager).
+#[derive(Debug, Clone)]
+enum DbConfirm {
+    DeleteRow,
+    DropObject {
+        name: String,
+        kind: ObjectKind,
+        row_count: Option<i64>,
+    },
+}
+
+impl DbConfirm {
+    fn prompt(&self) -> String {
+        match self {
+            DbConfirm::DeleteRow => "Delete the selected row? This cannot be undone.".to_string(),
+            DbConfirm::DropObject {
+                name,
+                kind,
+                row_count,
+            } => match row_count {
+                Some(n) => format!(
+                    "Drop {} {name} with {}? This cannot be undone.",
+                    kind.label(),
+                    plural(*n as usize, "row", "rows")
+                ),
+                None => format!("Drop {} {name}? This cannot be undone.", kind.label()),
+            },
+        }
+    }
+}
+
+/// DB manager state (backlog round 8). The open `Database`
+/// lives here; schema/page snapshots are refreshed after every
+/// write so the grid can never show stale rows as current.
+/// `recents` is session-only (the IDE has no user-level
+/// settings store yet) and is labelled as such in the view.
+struct DbManagerState {
+    db: Option<Database>,
+    path_input: String,
+    recents: Vec<PathBuf>,
+    schema: Vec<TableInfo>,
+    selected: Option<String>,
+    page: Option<GridPage>,
+    offset: usize,
+    selected_row: Option<usize>,
+    edit_fields: Vec<DbEditField>,
+    notice: Option<String>,
+    error: Option<String>,
+    confirm: Option<DbConfirm>,
+    sql_editor: EditorContent,
+    query_result: Option<QueryOutcome>,
+    show_create: bool,
+    new_table_name: String,
+    new_columns: Vec<NewColumn>,
+}
+
+impl Default for DbManagerState {
+    fn default() -> Self {
+        Self {
+            db: None,
+            path_input: String::new(),
+            recents: Vec::new(),
+            schema: Vec::new(),
+            selected: None,
+            page: None,
+            offset: 0,
+            selected_row: None,
+            edit_fields: Vec::new(),
+            notice: None,
+            error: None,
+            confirm: None,
+            sql_editor: EditorContent::new(),
+            query_result: None,
+            show_create: false,
+            new_table_name: String::new(),
+            new_columns: vec![NewColumn {
+                name: "id".to_string(),
+                decl_type: "INTEGER".to_string(),
+                primary_key: true,
+                not_null: false,
+            }],
+        }
+    }
+}
+
+impl DbManagerState {
+    fn selected_table(&self) -> Option<&TableInfo> {
+        let name = self.selected.as_ref()?;
+        self.schema.iter().find(|t| &t.name == name)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -256,6 +581,21 @@ pub enum Message {
     /// stack. Lives in the Profile tab, not the header — the
     /// header's 9 items already crowd the file tabs.
     ProfileStart,
+    /// Rescan the project for translatable strings and merge
+    /// (backlog round 7): existing translations are preserved,
+    /// vanished strings become obsolete rows, new ones arrive
+    /// untranslated.
+    TranslationsRescan,
+    /// One table cell edited: (source string, language, value).
+    TranslationChanged(String, String, String),
+    TranslationsNewLanguageChanged(String),
+    /// Add the language code in the entry box as a new column.
+    TranslationsAddLanguage,
+    /// Save the table to `i18n/translations.ron`.
+    TranslationsSave,
+    /// Save, then write the runtime lookup to `src/i18n.rs`
+    /// (marker-guarded, like generate-program).
+    TranslationsGenerate,
     /// Select a call-stack frame (Debug tab): refetch its
     /// scopes and jump the editor to its location.
     DebugFrameSelected(usize),
@@ -281,6 +621,53 @@ pub enum Message {
     /// Icon rail: show the Git panel (or collapse it when it is
     /// already visible). Opening it refreshes git status.
     RailGit,
+    /// Icon rail: show the DB manager (or collapse it when it
+    /// is already visible).
+    RailDatabase,
+    // DB manager (backlog round 8).
+    DbPathChanged(String),
+    /// Open the database at the path in the entry box.
+    DbOpenPath,
+    /// Create a new database at the path in the entry box.
+    DbCreatePath,
+    /// Pick a database file with the xdg-portal chooser.
+    DbOpenPicker,
+    DbPicked(Option<String>),
+    DbPickFailed(String),
+    /// Open a recent / in-project database by path.
+    DbOpenRecent(PathBuf),
+    DbClose,
+    DbRefreshSchema,
+    DbSelectObject(String),
+    DbPrevPage,
+    DbNextPage,
+    DbSelectRow(usize),
+    DbEditFieldChanged(usize, String),
+    DbEditNullToggled(usize, bool),
+    /// Write the edit strip back to the selected row.
+    DbSaveRow,
+    /// Insert the edit strip as a new row.
+    DbInsertRow,
+    /// Clear the edit strip for a fresh row.
+    DbNewRow,
+    /// Ask to delete the selected row (confirm banner).
+    DbDeleteRow,
+    DbConfirmYes,
+    DbConfirmNo,
+    DbSqlAction(EditorAction),
+    DbRunSql,
+    DbToggleCreateTable,
+    DbNewTableNameChanged(String),
+    DbNewColumnNameChanged(usize, String),
+    /// Cycle a create-form column's type through COLUMN_TYPES.
+    DbNewColumnTypeCycle(usize),
+    DbNewColumnPkToggled(usize, bool),
+    DbNewColumnNotNullToggled(usize, bool),
+    DbAddColumn,
+    DbRemoveColumn(usize),
+    DbCreateTable,
+    /// Ask to drop an object (confirm banner names it + count).
+    DbDropObject(String),
     /// Re-read git status (Git panel Refresh button).
     GitRefresh,
     /// Stage one path (Git panel "+" on a Changes/Untracked row).
@@ -292,14 +679,52 @@ pub enum Message {
     GitStageAll,
     /// Unstage everything.
     GitUnstageAll,
-    /// Open a changed file from the Git panel in the editor
-    /// (a `.form.json` goes to the designer window, like the
-    /// Explorer).
-    GitFileClicked(String),
     GitCommitMessageChanged(String),
     /// Commit what is staged with the panel's message. Stages
     /// nothing implicitly.
     GitCommit,
+    // Git manager (full-featured round).
+    GitTabSelected(GitTab),
+    GitDiffModeSelected(GitDiffMode),
+    /// Show a changed file's diff in the centre (staged flag
+    /// picks index vs worktree diff).
+    GitShowDiff(String, bool),
+    /// Open the file in the editor / designer (the old panel
+    /// click behaviour, now its own button).
+    GitOpenFile(String),
+    GitFetch,
+    GitPull,
+    GitPush,
+    GitSync,
+    GitCloneUrlChanged(String),
+    GitCloneDestChanged(String),
+    GitCloneShallowToggled(bool),
+    GitCloneSubmodulesToggled(bool),
+    GitCloneStart,
+    GitCheckout(String),
+    GitNewBranchChanged(String),
+    GitCreateBranch,
+    /// Ask to delete a branch (confirm banner; force flag).
+    GitDeleteBranch(String, bool),
+    GitShowCommit(String, String),
+    GitStashMessageChanged(String),
+    GitStashPush,
+    GitStashPop(usize),
+    GitStashApply(usize),
+    GitStashDrop(usize),
+    GitRemoteNameChanged(String),
+    GitRemoteUrlChanged(String),
+    GitRemoteAdd,
+    GitRemoteRemove(String),
+    /// Ask to discard a file (confirm banner).
+    GitDiscardFile(String, bool),
+    GitStageHunk(usize, usize),
+    GitUnstageHunk(usize, usize),
+    GitDiscardHunk(usize, usize),
+    GitBlame(String),
+    GitFileHistory(String),
+    GitConfirmYes,
+    GitConfirmNo,
     /// Jump the editor cursor to an outline row's line.
     OutlineItemClicked(usize),
     // Designer.
@@ -785,7 +1210,8 @@ pub struct App {
     git_notice: Option<String>,
     git_message: String,
     git_busy: bool,
-    git_rx: Option<Receiver<GitOutcome>>,
+    git_rx: Option<Receiver<GitEvent>>,
+    git_mgr: GitManagerState,
     /// Outline of the open file (core `outline_items`), for the
     /// Explorer's Outline panel and the breadcrumbs.
     outline: Vec<OutlineItem>,
@@ -919,6 +1345,22 @@ pub struct App {
     profile_notice: Option<String>,
     /// Live sample count while sampling (Progress events).
     profile_samples_live: usize,
+    // Translation manager (backlog round 7). `i18n_catalog` is
+    // the table (loaded from `i18n/translations.ron` on project
+    // open, merged with a fresh scan); `i18n_dirty` marks
+    // unsaved cell/language edits, which a Rescan preserves;
+    // `i18n_error` is the malformed-file refusal — while set,
+    // Save/Generate will not overwrite the file.
+    i18n_catalog: Catalog,
+    i18n_dirty: bool,
+    i18n_error: Option<String>,
+    i18n_notice: Option<String>,
+    i18n_new_language: String,
+    // DB manager (backlog round 8): the open SQLite database,
+    // schema/grid snapshots, edit strip, SQL box. Independent
+    // of the open project (a database file lives where it
+    // lives), so it survives project switches.
+    db_mgr: DbManagerState,
     /// Stop was requested while debugging: `terminate` was sent
     /// to gdb, and the gdb child is killed when this deadline
     /// passes (or as soon as the `terminated`/`exited` event
@@ -965,6 +1407,337 @@ impl App {
         }
     }
 
+    // --- Translation manager (backlog round 7) ---
+
+    /// Load `i18n/translations.ron` (unless there are unsaved
+    /// edits to preserve) and merge a fresh scan of the project:
+    /// form texts + `tr!`/`t!` literals. A malformed translation
+    /// file sets `i18n_error` and blocks Save/Generate — it is
+    /// never silently overwritten.
+    fn i18n_rescan(&mut self) {
+        let Some(project_path) = self.project.as_ref().map(|p| p.path.clone()) else {
+            self.i18n_notice =
+                Some("No project open — create or open a project first.".to_string());
+            return;
+        };
+        match i18n::load_catalog(&project_path) {
+            Ok(loaded) => {
+                self.i18n_error = None;
+                if !self.i18n_dirty {
+                    self.i18n_catalog = loaded;
+                }
+            }
+            Err(msg) => {
+                self.log(format!("Translations: {msg}"));
+                self.i18n_error = Some(msg);
+            }
+        }
+        let scan = i18n::scan_project(&project_path);
+        self.i18n_catalog.merge_scan(&scan.strings);
+        let current = self.i18n_catalog.current_entries().count();
+        let obsolete = self.i18n_catalog.obsolete_count();
+        let mut notice = format!(
+            "{} from forms/ + src/ (tr!/t! literals), {} scanned",
+            plural(current, "source string", "source strings"),
+            plural(scan.files_scanned, "file", "files"),
+        );
+        if obsolete > 0 {
+            notice.push_str(&format!(", {obsolete} obsolete kept at the bottom"));
+        }
+        if self.i18n_dirty {
+            notice.push_str(" — unsaved edits kept");
+        }
+        if !scan.warnings.is_empty() {
+            notice.push_str(&format!(
+                ". {}: {}",
+                plural(scan.warnings.len(), "warning", "warnings"),
+                scan.warnings.join("; ")
+            ));
+        }
+        self.i18n_notice = Some(notice);
+    }
+
+    /// Save the table, refusing plainly with no project or a
+    /// malformed file on disk. Returns true when written.
+    fn i18n_save(&mut self) -> bool {
+        let Some(project_path) = self.project.as_ref().map(|p| p.path.clone()) else {
+            self.i18n_notice =
+                Some("No project open — create or open a project first.".to_string());
+            self.log("Translations: no project open — nothing saved.");
+            return false;
+        };
+        // Re-check the file on disk: if it went malformed since
+        // the last scan (hand edit), do not overwrite it.
+        if let Err(msg) = i18n::load_catalog(&project_path) {
+            self.log(format!("Translations: {msg}"));
+            self.i18n_error = Some(msg);
+            self.bottom_tab = BottomTab::Translations;
+            return false;
+        }
+        self.i18n_error = None;
+        match i18n::save_catalog(&project_path, &self.i18n_catalog) {
+            Ok(path) => {
+                self.i18n_dirty = false;
+                self.log(format!("Translations saved: {}", path.display()));
+                self.i18n_notice = Some(format!("Saved {}", path.display()));
+                if let Some(project) = &self.project {
+                    self.tree = project.tree_files();
+                }
+                true
+            }
+            Err(msg) => {
+                self.log(format!("Translations: {msg}"));
+                self.i18n_notice = Some(msg);
+                false
+            }
+        }
+    }
+
+    /// Save, then write `src/i18n.rs` (marker-guarded) and say
+    /// how to call it.
+    fn i18n_generate(&mut self) {
+        let Some(project_path) = self.project.as_ref().map(|p| p.path.clone()) else {
+            self.i18n_notice =
+                Some("No project open — create or open a project first.".to_string());
+            self.log("Translations: no project open — nothing generated.");
+            self.bottom_tab = BottomTab::Translations;
+            return;
+        };
+        if !self.i18n_save() {
+            self.bottom_tab = BottomTab::Translations;
+            return;
+        }
+        match i18n::write_i18n_module(&project_path, &self.i18n_catalog) {
+            Ok(path) => {
+                self.log(format!(
+                    "Generated {} — add `mod i18n;` to src/main.rs (or src/lib.rs), \
+                     call i18n::set_language(\"es\") at startup, and mark strings \
+                     with tr!(\"Hello\").",
+                    path.display()
+                ));
+                self.i18n_notice = Some(format!(
+                    "Generated {} — add `mod i18n;`, call i18n::set_language(..), \
+                     use tr!(\"..\")",
+                    path.display()
+                ));
+                if let Some(project) = &self.project {
+                    self.tree = project.tree_files();
+                }
+            }
+            Err(msg) => {
+                self.log(format!("Translations: {msg}"));
+                self.i18n_notice = Some(msg);
+            }
+        }
+        self.bottom_tab = BottomTab::Translations;
+    }
+
+    // --- DB manager (backlog round 8) ---
+
+    /// Open (or create) the database at `path`. A failed open
+    /// keeps the previously open database — losing a working
+    /// connection to a typo'd path would be hostile.
+    fn db_open(&mut self, path: PathBuf, create: bool) {
+        let empty_file = std::fs::metadata(&path)
+            .map(|m| m.len() == 0)
+            .unwrap_or(false);
+        let result = if create {
+            Database::create_new(&path)
+        } else {
+            Database::open_existing(&path)
+        };
+        match result {
+            Ok(db) => {
+                let read_only = db.read_only();
+                self.db_mgr.db = Some(db);
+                self.db_mgr.path_input = path.display().to_string();
+                self.db_mgr.recents.retain(|p| p != &path);
+                self.db_mgr.recents.insert(0, path.clone());
+                self.db_mgr.recents.truncate(8);
+                self.db_mgr.selected = None;
+                self.db_mgr.page = None;
+                self.db_mgr.selected_row = None;
+                self.db_mgr.query_result = None;
+                self.db_mgr.confirm = None;
+                self.db_mgr.error = None;
+                let mut notice = if create {
+                    format!("Created {}", path.display())
+                } else {
+                    format!("Opened {}", path.display())
+                };
+                if read_only {
+                    notice.push_str(" (read-only file — browsing works, writes will refuse)");
+                } else if empty_file && !create {
+                    notice.push_str(" (empty file, opened as an empty database)");
+                }
+                self.db_mgr.notice = Some(notice.clone());
+                self.log(format!("Database: {notice}"));
+                self.db_refresh_schema();
+                // Land on the first table so the grid is never a
+                // blank stare when there is something to show.
+                if self.db_mgr.selected.is_none() {
+                    if let Some(first) = self
+                        .db_mgr
+                        .schema
+                        .iter()
+                        .find(|t| t.kind == ObjectKind::Table)
+                        .map(|t| t.name.clone())
+                    {
+                        self.db_select_object(first);
+                    }
+                }
+            }
+            Err(msg) => {
+                self.db_mgr.error = Some(msg.clone());
+                self.log(format!("Database: {msg}"));
+            }
+        }
+    }
+
+    /// Re-read the schema; keep the selection when the object
+    /// still exists, reload its page either way.
+    fn db_refresh_schema(&mut self) {
+        let Some(db) = self.db_mgr.db.as_mut() else {
+            self.db_mgr.schema.clear();
+            return;
+        };
+        match db.schema() {
+            Ok(schema) => {
+                self.db_mgr.schema = schema;
+                if let Some(selected) = self.db_mgr.selected.clone() {
+                    if self.db_mgr.schema.iter().any(|t| t.name == selected) {
+                        self.db_load_page();
+                    } else {
+                        self.db_mgr.selected = None;
+                        self.db_mgr.page = None;
+                        self.db_mgr.selected_row = None;
+                        self.db_mgr.edit_fields.clear();
+                    }
+                }
+            }
+            Err(msg) => {
+                self.db_mgr.error = Some(msg.clone());
+                self.log(format!("Database: {msg}"));
+            }
+        }
+    }
+
+    fn db_select_object(&mut self, name: String) {
+        self.db_mgr.selected = Some(name);
+        self.db_mgr.offset = 0;
+        self.db_mgr.selected_row = None;
+        self.db_mgr.confirm = None;
+        self.db_load_page();
+        self.db_reset_edit_strip(None);
+    }
+
+    /// Load the current page of the selected table/view.
+    /// Indexes have no grid: selecting one shows its definition
+    /// in the notice line instead.
+    fn db_load_page(&mut self) {
+        let Some(table) = self.db_mgr.selected_table().cloned() else {
+            self.db_mgr.page = None;
+            return;
+        };
+        if table.kind == ObjectKind::Index {
+            self.db_mgr.page = None;
+            self.db_mgr.notice = Some(match &table.sql {
+                Some(sql) => format!(
+                    "Index on {}: {sql}",
+                    table.index_table.as_deref().unwrap_or("?")
+                ),
+                None => format!(
+                    "Index {} on {} (auto-index, no CREATE statement).",
+                    table.name,
+                    table.index_table.as_deref().unwrap_or("?")
+                ),
+            });
+            return;
+        }
+        let offset = self.db_mgr.offset;
+        let Some(db) = self.db_mgr.db.as_mut() else {
+            return;
+        };
+        match db.table_page(&table, offset) {
+            Ok(page) => {
+                self.db_mgr.offset = page.offset;
+                if let Some(row) = self.db_mgr.selected_row {
+                    if row >= page.rows.len() {
+                        self.db_mgr.selected_row = None;
+                    }
+                }
+                self.db_mgr.page = Some(page);
+            }
+            Err(msg) => {
+                self.db_mgr.error = Some(msg.clone());
+                self.log(format!("Database: {msg}"));
+            }
+        }
+    }
+
+    /// Fill the edit strip from a grid row, or clear it for a
+    /// new row (`None`). BLOB and generated columns get an
+    /// empty, non-editable field — the view says why.
+    fn db_reset_edit_strip(&mut self, row: Option<usize>) {
+        let Some(table) = self.db_mgr.selected_table().cloned() else {
+            self.db_mgr.edit_fields.clear();
+            return;
+        };
+        let values: Option<Vec<DbValue>> = row.and_then(|i| {
+            self.db_mgr
+                .page
+                .as_ref()
+                .and_then(|p| p.rows.get(i).cloned())
+        });
+        self.db_mgr.edit_fields = table
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, _)| match values.as_ref().and_then(|v| v.get(i)) {
+                Some(value) => DbEditField {
+                    text: value.edit_text().unwrap_or_default(),
+                    null: value.is_null(),
+                },
+                None => DbEditField::default(),
+            })
+            .collect();
+    }
+
+    /// Convert the edit strip to (column, value) pairs for the
+    /// writable columns. Parse refusals are plain and name the
+    /// column; nothing is written when one fails.
+    fn db_strip_values(&self) -> Result<Vec<(String, DbValue)>, String> {
+        let table = self
+            .db_mgr
+            .selected_table()
+            .ok_or_else(|| "No table selected.".to_string())?;
+        let mut out = Vec::new();
+        for (i, column) in table.columns.iter().enumerate() {
+            if column.generated || column.affinity() == db::Affinity::Blob {
+                continue;
+            }
+            let field = self.db_mgr.edit_fields.get(i).cloned().unwrap_or_default();
+            let value = if field.null {
+                DbValue::Null
+            } else {
+                db::parse_cell_input(&field.text, column)?
+            };
+            out.push((column.name.clone(), value));
+        }
+        Ok(out)
+    }
+
+    fn db_fail(&mut self, msg: String) {
+        self.db_mgr.error = Some(msg.clone());
+        self.log(format!("Database: {msg}"));
+    }
+
+    fn db_succeed(&mut self, msg: String) {
+        self.db_mgr.error = None;
+        self.db_mgr.notice = Some(msg.clone());
+        self.log(format!("Database: {msg}"));
+    }
+
     // --- Git panel (backlog round 3) ---
 
     /// Run one git operation on a worker thread; the result
@@ -977,44 +1750,142 @@ impl App {
         if self.git_busy {
             return;
         }
-        let Some(project_path) = self.project.as_ref().map(|p| p.path.clone()) else {
+        let project_path = self.project.as_ref().map(|p| p.path.clone());
+        if project_path.is_none() && !matches!(op, GitOp::Clone { .. }) {
             self.git_status = None;
-            self.git_error = Some("Open a project first.".to_string());
+            self.git_error = Some("Open a project first — or clone one.".to_string());
             return;
-        };
-        let (tx, rx) = std::sync::mpsc::channel::<GitOutcome>();
+        }
+        self.git_mgr.push_output(format!("$ {}", op.describe()));
+        let refresh_diff = self.git_mgr.selected.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<GitEvent>();
         self.git_rx = Some(rx);
         self.git_busy = true;
         std::thread::spawn(move || {
             let committed = matches!(op, GitOp::Commit(_));
-            let result = (|| -> Result<(Option<String>, GitStatus), GitError> {
+            let tx_out = tx.clone();
+            let mut on_line = move |line: String| {
+                let _ = tx_out.send(GitEvent::Output(line));
+            };
+            let mut cloned: Option<PathBuf> = None;
+            let result = (|| -> Result<GitData, GitError> {
                 let Some(git_bin) = git::find_git() else {
                     return Err(GitError::GitMissing);
                 };
-                let summary = match &op {
-                    GitOp::Refresh => None,
-                    GitOp::Stage(paths) => {
-                        git::stage(&git_bin, &project_path, paths)?;
-                        None
+                let dir = project_path.clone().unwrap_or_default();
+                let mut summary: Option<String> = None;
+                let mut diff: Option<(String, Vec<DiffFile>)> = None;
+                let mut blame: Option<(String, Vec<BlameLine>)> = None;
+                let mut file_history: Option<(String, Vec<CommitInfo>)> = None;
+                let mut snap_dir = dir.clone();
+                match &op {
+                    GitOp::Refresh => {}
+                    GitOp::Stage(paths) => git::stage(&git_bin, &dir, paths)?,
+                    GitOp::Unstage(paths) => git::unstage(&git_bin, &dir, paths)?,
+                    GitOp::StageAll => git::stage_all(&git_bin, &dir)?,
+                    GitOp::UnstageAll => git::unstage_all(&git_bin, &dir)?,
+                    GitOp::Commit(message) => summary = Some(git::commit(&git_bin, &dir, message)?),
+                    GitOp::Fetch => summary = Some(git::fetch(&git_bin, &dir, &mut on_line)?),
+                    GitOp::Pull => summary = Some(git::pull(&git_bin, &dir, &mut on_line)?),
+                    GitOp::Push => summary = Some(git::push(&git_bin, &dir, &mut on_line)?),
+                    GitOp::Sync => summary = Some(git::sync(&git_bin, &dir, &mut on_line)?),
+                    GitOp::Clone {
+                        url,
+                        dest,
+                        shallow,
+                        submodules,
+                    } => {
+                        summary = Some(git::clone_repo(
+                            &git_bin,
+                            url,
+                            dest,
+                            *shallow,
+                            *submodules,
+                            &mut on_line,
+                        )?);
+                        cloned = Some(dest.clone());
+                        snap_dir = dest.clone();
                     }
-                    GitOp::Unstage(paths) => {
-                        git::unstage(&git_bin, &project_path, paths)?;
-                        None
+                    GitOp::ShowDiff { path, staged } => {
+                        let raw = git::diff_text(&git_bin, &dir, path, *staged)?;
+                        let title = if *staged {
+                            format!("{path} (staged)")
+                        } else {
+                            path.clone()
+                        };
+                        diff = Some((title, git::parse_unified_diff(&raw)));
                     }
-                    GitOp::StageAll => {
-                        git::stage_all(&git_bin, &project_path)?;
-                        None
+                    GitOp::ShowCommit { hash, title } => {
+                        let raw = git::commit_diff_text(&git_bin, &dir, hash)?;
+                        diff = Some((title.clone(), git::parse_unified_diff(&raw)));
                     }
-                    GitOp::UnstageAll => {
-                        git::unstage_all(&git_bin, &project_path)?;
-                        None
+                    GitOp::Checkout(name) => summary = Some(git::checkout(&git_bin, &dir, name)?),
+                    GitOp::CreateBranch(name) => {
+                        summary = Some(git::create_branch(&git_bin, &dir, name)?)
                     }
-                    GitOp::Commit(message) => Some(git::commit(&git_bin, &project_path, message)?),
-                };
-                let status = git::status(&git_bin, &project_path)?;
-                Ok((summary, status))
+                    GitOp::DeleteBranch(name, force) => {
+                        summary = Some(git::delete_branch(&git_bin, &dir, name, *force)?)
+                    }
+                    GitOp::StashPush(message) => {
+                        summary = Some(git::stash_push(&git_bin, &dir, message)?)
+                    }
+                    GitOp::StashPop(i) => summary = Some(git::stash_pop(&git_bin, &dir, *i)?),
+                    GitOp::StashApply(i) => summary = Some(git::stash_apply(&git_bin, &dir, *i)?),
+                    GitOp::StashDrop(i) => summary = Some(git::stash_drop(&git_bin, &dir, *i)?),
+                    GitOp::RemoteAdd(name, url) => {
+                        summary = Some(git::remote_add(&git_bin, &dir, name, url)?)
+                    }
+                    GitOp::RemoteRemove(name) => {
+                        summary = Some(git::remote_remove(&git_bin, &dir, name)?)
+                    }
+                    GitOp::Discard { path, untracked } => {
+                        summary = Some(git::discard_file(&git_bin, &dir, path, *untracked)?)
+                    }
+                    GitOp::ApplyPatch {
+                        patch,
+                        cached,
+                        reverse,
+                        ..
+                    } => {
+                        git::apply_patch(&git_bin, &dir, patch, *cached, *reverse)?;
+                    }
+                    GitOp::Blame(path) => {
+                        blame = Some((path.clone(), git::blame(&git_bin, &dir, path)?));
+                    }
+                    GitOp::FileHistory(path) => {
+                        file_history =
+                            Some((path.clone(), git::log(&git_bin, &dir, 50, Some(path))?));
+                    }
+                }
+                let snapshot = git::snapshot(&git_bin, &snap_dir)?;
+                // Keep the centre diff honest after stage /
+                // discard / commit: re-read the selected file's
+                // diff against the new state.
+                if diff.is_none() {
+                    if let Some((path, staged)) = &refresh_diff {
+                        if let Ok(raw) = git::diff_text(&git_bin, &snap_dir, path, *staged) {
+                            let title = if *staged {
+                                format!("{path} (staged)")
+                            } else {
+                                path.clone()
+                            };
+                            diff = Some((title, git::parse_unified_diff(&raw)));
+                        }
+                    }
+                }
+                Ok(GitData {
+                    snapshot,
+                    summary,
+                    diff,
+                    blame,
+                    file_history,
+                })
             })();
-            let _ = tx.send(GitOutcome { committed, result });
+            let _ = tx.send(GitEvent::Done(Box::new(GitOutcome {
+                committed,
+                cloned,
+                result,
+            })));
         });
     }
 
@@ -1022,52 +1893,115 @@ impl App {
         self.git_spawn(GitOp::Refresh);
     }
 
-    /// Drain the git worker's result on the Poll tick.
-    fn drain_git(&mut self) {
-        let mut outcomes = Vec::new();
+    /// The one-hunk patch for the diff centre's file/hunk
+    /// indices, or None when the indices are stale.
+    fn git_hunk_patch(&self, file_idx: usize, hunk_idx: usize) -> Option<String> {
+        let file = self.git_mgr.diff_files.get(file_idx)?;
+        let hunk = file.hunks.get(hunk_idx)?;
+        Some(git::build_hunk_patch(file, hunk))
+    }
+
+    /// Drain the git worker on the Poll tick: streamed output
+    /// lines land in the Git Output transcript as they arrive;
+    /// the final outcome replaces every manager column at once.
+    /// Returns a Task when a clone finished and its project
+    /// should open.
+    fn drain_git(&mut self) -> Option<Task<Message>> {
+        let mut events = Vec::new();
         if let Some(rx) = &self.git_rx {
-            while let Ok(outcome) = rx.try_recv() {
-                outcomes.push(outcome);
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
             }
         }
-        for outcome in outcomes {
-            self.git_busy = false;
-            self.git_rx = None;
-            match outcome.result {
-                Ok((summary, status)) => {
-                    self.git_status = Some(status);
-                    self.git_error = None;
-                    if outcome.committed {
-                        self.git_message.clear();
-                        self.git_notice = None;
-                        if let Some(summary) = summary {
-                            self.log(format!("Committed: {summary}"));
+        let mut task = None;
+        for event in events {
+            match event {
+                GitEvent::Output(line) => self.git_mgr.push_output(line),
+                GitEvent::Done(outcome) => {
+                    self.git_busy = false;
+                    self.git_rx = None;
+                    match outcome.result {
+                        Ok(data) => {
+                            self.git_status = Some(data.snapshot.status);
+                            self.git_mgr.branches = data.snapshot.branches;
+                            self.git_mgr.tags = data.snapshot.tags;
+                            self.git_mgr.log = data.snapshot.log;
+                            self.git_mgr.stashes = data.snapshot.stashes;
+                            self.git_mgr.remotes = data.snapshot.remotes;
+                            self.git_error = None;
+                            if let Some((title, files)) = data.diff {
+                                self.git_mgr.diff_title = title;
+                                self.git_mgr.diff_files = files;
+                            }
+                            if let Some((path, lines)) = data.blame {
+                                self.git_mgr.blame_path = Some(path);
+                                self.git_mgr.blame = lines;
+                            }
+                            if let Some((path, commits)) = data.file_history {
+                                self.git_mgr.file_history_path = Some(path);
+                                self.git_mgr.file_history = commits;
+                            }
+                            if outcome.committed {
+                                self.git_message.clear();
+                                self.git_notice = None;
+                            }
+                            if let Some(summary) = data.summary {
+                                for line in summary.lines() {
+                                    if !line.trim().is_empty() {
+                                        self.git_mgr.push_output(line.to_string());
+                                    }
+                                }
+                                if outcome.committed {
+                                    self.log(format!("Committed: {summary}"));
+                                }
+                            }
+                            if let Some(dest) = outcome.cloned {
+                                self.log(format!("Cloned into {}", dest.display()));
+                                self.sidebar = Sidebar::Git;
+                                self.explorer_collapsed = false;
+                                task = Some(self.open_project(dest));
+                                self.git_mgr.tab = Some(GitTab::Changes);
+                            }
+                        }
+                        Err(e) => {
+                            if matches!(e, GitError::NotARepo | GitError::GitMissing) {
+                                self.git_status = None;
+                            }
+                            let msg = match &e {
+                                GitError::NotARepo => {
+                                    "Not a git repository — this project folder is not inside a git work tree."
+                                        .to_string()
+                                }
+                                GitError::GitMissing => {
+                                    "git not found — install it (e.g. `sudo apt install git`), then Refresh."
+                                        .to_string()
+                                }
+                                GitError::Failed(m) => m.clone(),
+                            };
+                            for line in msg.lines() {
+                                self.git_mgr.push_output(line.to_string());
+                            }
+                            // Auth failures get the plain reason:
+                            // the IDE never prompts for or stores
+                            // credentials.
+                            if msg.contains("Authentication failed")
+                                || msg.contains("Permission denied")
+                                || msg.contains("could not read Username")
+                                || msg.contains("terminal prompts disabled")
+                            {
+                                self.git_mgr.push_output(
+                                    "Authentication needed: RustyIDE never prompts for or stores credentials (GIT_TERMINAL_PROMPT=0). Configure a credential helper or SSH key for your git, then retry."
+                                        .to_string(),
+                                );
+                            }
+                            self.log(format!("Git: {}", msg.lines().next().unwrap_or("")));
+                            self.git_error = Some(msg);
                         }
                     }
                 }
-                Err(e) => {
-                    // Not-a-repo / git-missing mean there is no
-                    // snapshot to show; a failed operation keeps
-                    // the last good list and explains itself.
-                    if matches!(e, GitError::NotARepo | GitError::GitMissing) {
-                        self.git_status = None;
-                    }
-                    let msg = match &e {
-                        GitError::NotARepo => {
-                            "Not a git repository — this project folder is not inside a git work tree."
-                                .to_string()
-                        }
-                        GitError::GitMissing => {
-                            "git not found — install it (e.g. `sudo apt install git`), then Refresh."
-                                .to_string()
-                        }
-                        GitError::Failed(m) => m.clone(),
-                    };
-                    self.log(format!("Git: {msg}"));
-                    self.git_error = Some(msg);
-                }
             }
         }
+        task
     }
 
     // --- Package builder (backlog round 4) ---
@@ -2433,7 +3367,18 @@ impl App {
         self.git_error = None;
         self.git_notice = None;
         self.git_message.clear();
+        self.git_mgr = GitManagerState::default();
         self.git_refresh();
+        // Translation table belongs to the old project too:
+        // reset, then load i18n/translations.ron + scan/merge
+        // (backlog round 7). Synchronous — forms/ + src/ only,
+        // target/ never walked.
+        self.i18n_catalog = Catalog::default();
+        self.i18n_dirty = false;
+        self.i18n_error = None;
+        self.i18n_notice = None;
+        self.i18n_new_language.clear();
+        self.i18n_rescan();
         // (Re)start the rust-analyzer client for this project
         // (Milestone 4). The previous client, if any, shuts down
         // on its own: replacing `lsp_outbound` drops the old
@@ -2860,6 +3805,7 @@ impl Application for App {
             git_message: String::new(),
             git_busy: false,
             git_rx: None,
+            git_mgr: GitManagerState::default(),
             outline: Vec::new(),
             outline_dirty: false,
             form: None,
@@ -2922,6 +3868,12 @@ impl Application for App {
             profile_report: None,
             profile_notice: None,
             profile_samples_live: 0,
+            i18n_catalog: Catalog::default(),
+            i18n_dirty: false,
+            i18n_error: None,
+            i18n_notice: None,
+            i18n_new_language: String::new(),
+            db_mgr: DbManagerState::default(),
             dap_stop_deadline: None,
             running: None,
             run_rx: None,
@@ -3152,8 +4104,9 @@ impl Application for App {
                 // Drain gdb events (backlog round 2): stops,
                 // stack/variable replies, termination.
                 self.drain_dap_events();
-                // Drain the git worker (backlog round 3).
-                self.drain_git();
+                // Drain the git worker (backlog round 3; a
+                // finished clone opens its project).
+                let git_task = self.drain_git();
                 // Drain the package worker (backlog round 4).
                 self.drain_package();
                 // Drain the profiler worker (backlog round 5).
@@ -3211,6 +4164,9 @@ impl Application for App {
                     .is_some_and(|due| due <= Instant::now())
                 {
                     self.dap_cleanup();
+                }
+                if let Some(task) = git_task {
+                    return task;
                 }
                 if grew {
                     return cosmic::iced::widget::scrollable::snap_to(
@@ -3559,6 +4515,54 @@ impl Application for App {
                 }
                 Task::none()
             }
+            Message::TranslationsRescan => {
+                self.bottom_tab = BottomTab::Translations;
+                self.i18n_rescan();
+                Task::none()
+            }
+            Message::TranslationChanged(source, lang, value) => {
+                if self.i18n_catalog.set_translation(&source, &lang, &value) {
+                    self.i18n_dirty = true;
+                }
+                Task::none()
+            }
+            Message::TranslationsNewLanguageChanged(code) => {
+                self.i18n_new_language = code;
+                Task::none()
+            }
+            Message::TranslationsAddLanguage => {
+                self.bottom_tab = BottomTab::Translations;
+                if self.project.is_none() {
+                    self.i18n_notice =
+                        Some("No project open — create or open a project first.".to_string());
+                } else {
+                    match self
+                        .i18n_catalog
+                        .add_language(&self.i18n_new_language.clone())
+                    {
+                        Ok(code) => {
+                            self.i18n_new_language.clear();
+                            self.i18n_dirty = true;
+                            let missing = self.i18n_catalog.untranslated_count(&code);
+                            self.i18n_notice = Some(format!(
+                                "Added language {code} — {} to translate. Save to keep it.",
+                                plural(missing, "string", "strings")
+                            ));
+                        }
+                        Err(msg) => self.i18n_notice = Some(msg),
+                    }
+                }
+                Task::none()
+            }
+            Message::TranslationsSave => {
+                self.bottom_tab = BottomTab::Translations;
+                self.i18n_save();
+                Task::none()
+            }
+            Message::TranslationsGenerate => {
+                self.i18n_generate();
+                Task::none()
+            }
             Message::DebugContinue => {
                 self.dap_continue();
                 Task::none()
@@ -3687,6 +4691,407 @@ impl Application for App {
                 }
                 Task::none()
             }
+            Message::RailDatabase => {
+                if self.sidebar == Sidebar::Database && !self.explorer_collapsed {
+                    self.explorer_collapsed = true;
+                } else {
+                    self.sidebar = Sidebar::Database;
+                    self.explorer_collapsed = false;
+                    // Prefill a sensible path in the open project
+                    // so Create is one click, not a typing test.
+                    if self.db_mgr.path_input.is_empty() {
+                        if let Some(project) = &self.project {
+                            self.db_mgr.path_input =
+                                project.path.join("app.db").display().to_string();
+                        }
+                    }
+                    if self.db_mgr.db.is_some() {
+                        self.db_refresh_schema();
+                    }
+                }
+                Task::none()
+            }
+            Message::DbPathChanged(v) => {
+                self.db_mgr.path_input = v;
+                Task::none()
+            }
+            Message::DbOpenPath => {
+                let path = PathBuf::from(self.db_mgr.path_input.trim());
+                if path.as_os_str().is_empty() {
+                    self.db_fail("Type a database path first, or use Browse.".to_string());
+                } else {
+                    self.db_open(path, false);
+                }
+                Task::none()
+            }
+            Message::DbCreatePath => {
+                let path = PathBuf::from(self.db_mgr.path_input.trim());
+                if path.as_os_str().is_empty() {
+                    self.db_fail("Type a path for the new database first.".to_string());
+                } else {
+                    self.db_open(path, true);
+                }
+                Task::none()
+            }
+            Message::DbOpenPicker => cosmic::task::future(async move {
+                use cosmic::dialog::file_chooser;
+                let dialog = file_chooser::open::Dialog::new().title("Open SQLite database");
+                match dialog.open_file().await {
+                    Ok(response) => match response.url().to_file_path() {
+                        Ok(path) => Message::DbPicked(Some(path.to_string_lossy().into_owned())),
+                        Err(()) => {
+                            Message::DbPickFailed(format!("{} is not a local file", response.url()))
+                        }
+                    },
+                    Err(file_chooser::Error::Cancelled) => Message::DbPicked(None),
+                    Err(why) => Message::DbPickFailed(format!("{why}")),
+                }
+            }),
+            Message::DbPicked(picked) => {
+                if let Some(path) = picked {
+                    self.db_open(PathBuf::from(path), false);
+                }
+                Task::none()
+            }
+            Message::DbPickFailed(why) => {
+                self.db_fail(format!("Browse failed: {why} — type a path instead."));
+                Task::none()
+            }
+            Message::DbOpenRecent(path) => {
+                self.db_open(path, false);
+                Task::none()
+            }
+            Message::DbClose => {
+                if let Some(db) = self.db_mgr.db.take() {
+                    self.log(format!("Database: closed {}", db.path().display()));
+                }
+                self.db_mgr.schema.clear();
+                self.db_mgr.selected = None;
+                self.db_mgr.page = None;
+                self.db_mgr.selected_row = None;
+                self.db_mgr.edit_fields.clear();
+                self.db_mgr.query_result = None;
+                self.db_mgr.confirm = None;
+                self.db_mgr.notice = Some("No database open.".to_string());
+                Task::none()
+            }
+            Message::DbRefreshSchema => {
+                self.db_refresh_schema();
+                Task::none()
+            }
+            Message::DbSelectObject(name) => {
+                self.db_select_object(name);
+                Task::none()
+            }
+            Message::DbPrevPage => {
+                self.db_mgr.offset = self.db_mgr.offset.saturating_sub(db::PAGE_SIZE);
+                self.db_mgr.selected_row = None;
+                self.db_load_page();
+                self.db_reset_edit_strip(None);
+                Task::none()
+            }
+            Message::DbNextPage => {
+                self.db_mgr.offset += db::PAGE_SIZE;
+                self.db_mgr.selected_row = None;
+                self.db_load_page();
+                self.db_reset_edit_strip(None);
+                Task::none()
+            }
+            Message::DbSelectRow(row) => {
+                self.db_mgr.selected_row = Some(row);
+                self.db_reset_edit_strip(Some(row));
+                Task::none()
+            }
+            Message::DbEditFieldChanged(i, v) => {
+                if let Some(field) = self.db_mgr.edit_fields.get_mut(i) {
+                    field.text = v;
+                    // Typing a value means it is not NULL anymore.
+                    if !field.text.is_empty() {
+                        field.null = false;
+                    }
+                }
+                Task::none()
+            }
+            Message::DbEditNullToggled(i, null) => {
+                if let Some(field) = self.db_mgr.edit_fields.get_mut(i) {
+                    field.null = null;
+                }
+                Task::none()
+            }
+            Message::DbSaveRow => {
+                let (table, rowid, original) = match (
+                    self.db_mgr.selected_table().cloned(),
+                    self.db_mgr.selected_row,
+                    self.db_mgr.page.clone(),
+                ) {
+                    (Some(t), Some(r), Some(page)) => (
+                        t,
+                        page.rowids.get(r).copied().flatten(),
+                        page.rows.get(r).cloned(),
+                    ),
+                    _ => {
+                        self.db_fail("Select a row first, then Save row.".to_string());
+                        return Task::none();
+                    }
+                };
+                let Some(original) = original else {
+                    self.db_fail("That row is gone — refresh and try again.".to_string());
+                    return Task::none();
+                };
+                match self.db_strip_values() {
+                    Ok(values) => {
+                        let result = self
+                            .db_mgr
+                            .db
+                            .as_mut()
+                            .map(|db| db.update_row(&table, rowid, &original, &values));
+                        match result {
+                            Some(Ok(1)) => {
+                                self.db_succeed(format!("Row updated in {}.", table.name));
+                                let row = self.db_mgr.selected_row;
+                                self.db_refresh_schema();
+                                self.db_mgr.selected_row = row;
+                                self.db_reset_edit_strip(row);
+                            }
+                            Some(Ok(n)) => {
+                                self.db_succeed(format!(
+                                    "{n} rows updated in {} — the row identity matched more than one row.",
+                                    table.name
+                                ));
+                                self.db_refresh_schema();
+                            }
+                            Some(Err(msg)) => self.db_fail(msg),
+                            None => self.db_fail("No database open.".to_string()),
+                        }
+                    }
+                    Err(msg) => self.db_fail(msg),
+                }
+                Task::none()
+            }
+            Message::DbInsertRow => {
+                let Some(table) = self.db_mgr.selected_table().cloned() else {
+                    self.db_fail("Select a table first.".to_string());
+                    return Task::none();
+                };
+                match self.db_strip_values() {
+                    Ok(values) => {
+                        let result = self
+                            .db_mgr
+                            .db
+                            .as_mut()
+                            .map(|db| db.insert_row(&table, &values));
+                        match result {
+                            Some(Ok(id)) => {
+                                self.db_succeed(format!(
+                                    "Row inserted into {} (id {id}).",
+                                    table.name
+                                ));
+                                // Jump to the last page so the new
+                                // row is visible (offset clamps).
+                                self.db_mgr.offset = usize::MAX / 2;
+                                self.db_mgr.selected_row = None;
+                                self.db_refresh_schema();
+                                self.db_reset_edit_strip(None);
+                            }
+                            Some(Err(msg)) => self.db_fail(msg),
+                            None => self.db_fail("No database open.".to_string()),
+                        }
+                    }
+                    Err(msg) => self.db_fail(msg),
+                }
+                Task::none()
+            }
+            Message::DbNewRow => {
+                self.db_mgr.selected_row = None;
+                self.db_reset_edit_strip(None);
+                Task::none()
+            }
+            Message::DbDeleteRow => {
+                if self.db_mgr.selected_row.is_some() {
+                    self.db_mgr.confirm = Some(DbConfirm::DeleteRow);
+                } else {
+                    self.db_fail("Select a row first, then Delete row.".to_string());
+                }
+                Task::none()
+            }
+            Message::DbConfirmNo => {
+                self.db_mgr.confirm = None;
+                Task::none()
+            }
+            Message::DbConfirmYes => {
+                match self.db_mgr.confirm.take() {
+                    Some(DbConfirm::DeleteRow) => {
+                        let (table, rowid, original) = match (
+                            self.db_mgr.selected_table().cloned(),
+                            self.db_mgr.selected_row,
+                            self.db_mgr.page.clone(),
+                        ) {
+                            (Some(t), Some(r), Some(page)) => (
+                                t,
+                                page.rowids.get(r).copied().flatten(),
+                                page.rows.get(r).cloned(),
+                            ),
+                            _ => {
+                                self.db_fail("That row is gone — refresh.".to_string());
+                                return Task::none();
+                            }
+                        };
+                        let Some(original) = original else {
+                            self.db_fail("That row is gone — refresh.".to_string());
+                            return Task::none();
+                        };
+                        let result = self
+                            .db_mgr
+                            .db
+                            .as_mut()
+                            .map(|db| db.delete_row(&table, rowid, &original));
+                        match result {
+                            Some(Ok(n)) => {
+                                self.db_succeed(format!(
+                                    "{} deleted from {}.",
+                                    plural(n, "row", "rows"),
+                                    table.name
+                                ));
+                                self.db_mgr.selected_row = None;
+                                self.db_refresh_schema();
+                                self.db_reset_edit_strip(None);
+                            }
+                            Some(Err(msg)) => self.db_fail(msg),
+                            None => self.db_fail("No database open.".to_string()),
+                        }
+                    }
+                    Some(DbConfirm::DropObject { name, kind, .. }) => {
+                        let result = self
+                            .db_mgr
+                            .db
+                            .as_mut()
+                            .map(|db| db.drop_object(&name, kind));
+                        match result {
+                            Some(Ok(())) => {
+                                self.db_succeed(format!("Dropped {} {name}.", kind.label()));
+                                if self.db_mgr.selected.as_deref() == Some(name.as_str()) {
+                                    self.db_mgr.selected = None;
+                                    self.db_mgr.page = None;
+                                    self.db_mgr.selected_row = None;
+                                    self.db_mgr.edit_fields.clear();
+                                }
+                                self.db_refresh_schema();
+                            }
+                            Some(Err(msg)) => self.db_fail(msg),
+                            None => self.db_fail("No database open.".to_string()),
+                        }
+                    }
+                    None => {}
+                }
+                Task::none()
+            }
+            Message::DbSqlAction(action) => {
+                self.db_mgr.sql_editor.perform(action);
+                Task::none()
+            }
+            Message::DbRunSql => {
+                let sql = self.db_mgr.sql_editor.text();
+                let result = self.db_mgr.db.as_mut().map(|db| db.run_query(&sql));
+                match result {
+                    Some(Ok(outcome)) => {
+                        let summary = outcome.summary();
+                        self.db_mgr.query_result = Some(outcome);
+                        self.db_succeed(summary);
+                        // DDL/writes may have changed schema and
+                        // counts: reload both, keep selection.
+                        self.db_refresh_schema();
+                    }
+                    Some(Err(msg)) => {
+                        self.db_mgr.query_result = None;
+                        self.db_fail(msg);
+                    }
+                    None => {
+                        self.db_fail("No database open — open or create one first.".to_string())
+                    }
+                }
+                Task::none()
+            }
+            Message::DbToggleCreateTable => {
+                self.db_mgr.show_create = !self.db_mgr.show_create;
+                Task::none()
+            }
+            Message::DbNewTableNameChanged(v) => {
+                self.db_mgr.new_table_name = v;
+                Task::none()
+            }
+            Message::DbNewColumnNameChanged(i, v) => {
+                if let Some(col) = self.db_mgr.new_columns.get_mut(i) {
+                    col.name = v;
+                }
+                Task::none()
+            }
+            Message::DbNewColumnTypeCycle(i) => {
+                if let Some(col) = self.db_mgr.new_columns.get_mut(i) {
+                    let pos = db::COLUMN_TYPES
+                        .iter()
+                        .position(|t| *t == col.decl_type)
+                        .unwrap_or(0);
+                    col.decl_type =
+                        db::COLUMN_TYPES[(pos + 1) % db::COLUMN_TYPES.len()].to_string();
+                }
+                Task::none()
+            }
+            Message::DbNewColumnPkToggled(i, pk) => {
+                if let Some(col) = self.db_mgr.new_columns.get_mut(i) {
+                    col.primary_key = pk;
+                }
+                Task::none()
+            }
+            Message::DbNewColumnNotNullToggled(i, nn) => {
+                if let Some(col) = self.db_mgr.new_columns.get_mut(i) {
+                    col.not_null = nn;
+                }
+                Task::none()
+            }
+            Message::DbAddColumn => {
+                self.db_mgr.new_columns.push(NewColumn::default());
+                Task::none()
+            }
+            Message::DbRemoveColumn(i) => {
+                if i < self.db_mgr.new_columns.len() && self.db_mgr.new_columns.len() > 1 {
+                    self.db_mgr.new_columns.remove(i);
+                }
+                Task::none()
+            }
+            Message::DbCreateTable => {
+                let name = self.db_mgr.new_table_name.trim().to_string();
+                let columns = self.db_mgr.new_columns.clone();
+                let result = self
+                    .db_mgr
+                    .db
+                    .as_mut()
+                    .map(|db| db.create_table(&name, &columns));
+                match result {
+                    Some(Ok(())) => {
+                        self.db_succeed(format!("Table {name} created."));
+                        self.db_mgr.show_create = false;
+                        self.db_mgr.new_table_name.clear();
+                        self.db_mgr.new_columns = DbManagerState::default().new_columns;
+                        self.db_refresh_schema();
+                        self.db_select_object(name);
+                    }
+                    Some(Err(msg)) => self.db_fail(msg),
+                    None => {
+                        self.db_fail("No database open — open or create one first.".to_string())
+                    }
+                }
+                Task::none()
+            }
+            Message::DbDropObject(name) => {
+                if let Some(obj) = self.db_mgr.schema.iter().find(|t| t.name == name) {
+                    self.db_mgr.confirm = Some(DbConfirm::DropObject {
+                        name: obj.name.clone(),
+                        kind: obj.kind,
+                        row_count: obj.row_count,
+                    });
+                }
+                Task::none()
+            }
             Message::GitRefresh => {
                 self.git_refresh();
                 Task::none()
@@ -3714,24 +5119,6 @@ impl Application for App {
                 self.git_spawn(GitOp::UnstageAll);
                 Task::none()
             }
-            Message::GitFileClicked(path) => {
-                let Some(status) = &self.git_status else {
-                    return Task::none();
-                };
-                let full = status.root.join(&path);
-                if !full.exists() {
-                    self.log(format!("{path} is deleted — nothing to open."));
-                    return Task::none();
-                }
-                let is_form = path.ends_with(".form.json");
-                if is_form {
-                    self.load_form(&full);
-                    self.ensure_designer_window()
-                } else {
-                    self.load_code_file(&full);
-                    Task::none()
-                }
-            }
             Message::GitCommitMessageChanged(v) => {
                 self.git_message = v;
                 Task::none()
@@ -3754,6 +5141,273 @@ impl Application for App {
                         // implicitly.
                         self.git_notice = Some(why);
                     }
+                }
+                Task::none()
+            }
+            Message::GitTabSelected(tab) => {
+                self.git_mgr.tab = Some(tab);
+                Task::none()
+            }
+            Message::GitDiffModeSelected(mode) => {
+                self.git_mgr.diff_mode = Some(mode);
+                Task::none()
+            }
+            Message::GitShowDiff(path, staged) => {
+                self.git_mgr.selected_untracked = self
+                    .git_status
+                    .as_ref()
+                    .is_some_and(|s| s.untracked().iter().any(|e| e.path == path));
+                self.git_mgr.selected = Some((path.clone(), staged));
+                self.git_mgr.diff_title = path.clone();
+                self.git_spawn(GitOp::ShowDiff { path, staged });
+                Task::none()
+            }
+            Message::GitOpenFile(path) => {
+                let Some(status) = &self.git_status else {
+                    return Task::none();
+                };
+                let full = status.root.join(&path);
+                if !full.exists() {
+                    self.log(format!("{path} is deleted — nothing to open."));
+                    self.git_notice = Some(format!("{path} is deleted — nothing to open."));
+                    return Task::none();
+                }
+                if path.ends_with(".form.json") {
+                    self.load_form(&full);
+                    self.ensure_designer_window()
+                } else {
+                    self.load_code_file(&full);
+                    // Back to the code: the editor is the point
+                    // of opening the file.
+                    self.sidebar = Sidebar::Explorer;
+                    self.explorer_collapsed = false;
+                    Task::none()
+                }
+            }
+            Message::GitFetch => {
+                self.git_spawn(GitOp::Fetch);
+                Task::none()
+            }
+            Message::GitPull => {
+                self.git_spawn(GitOp::Pull);
+                Task::none()
+            }
+            Message::GitPush => {
+                self.git_spawn(GitOp::Push);
+                Task::none()
+            }
+            Message::GitSync => {
+                self.git_spawn(GitOp::Sync);
+                Task::none()
+            }
+            Message::GitCloneUrlChanged(v) => {
+                self.git_mgr.clone_url = v;
+                Task::none()
+            }
+            Message::GitCloneDestChanged(v) => {
+                self.git_mgr.clone_dest = v;
+                Task::none()
+            }
+            Message::GitCloneShallowToggled(v) => {
+                self.git_mgr.clone_shallow = v;
+                Task::none()
+            }
+            Message::GitCloneSubmodulesToggled(v) => {
+                self.git_mgr.clone_submodules = v;
+                Task::none()
+            }
+            Message::GitCloneStart => {
+                let url = self.git_mgr.clone_url.trim().to_string();
+                let dest_text = self.git_mgr.clone_dest.trim().to_string();
+                // Empty destination: derive the folder name from
+                // the URL, next to the open project (or home).
+                let dest = if dest_text.is_empty() {
+                    let name = url
+                        .trim_end_matches('/')
+                        .rsplit(['/', ':'])
+                        .next()
+                        .unwrap_or("repo")
+                        .trim_end_matches(".git")
+                        .to_string();
+                    let parent = self
+                        .project
+                        .as_ref()
+                        .and_then(|p| p.path.parent().map(|p| p.to_path_buf()))
+                        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    parent.join(if name.is_empty() { "repo".into() } else { name })
+                } else {
+                    PathBuf::from(&dest_text)
+                };
+                match git::validate_clone(&url, &dest) {
+                    Ok(()) => {
+                        self.git_notice = None;
+                        self.git_spawn(GitOp::Clone {
+                            url,
+                            dest,
+                            shallow: self.git_mgr.clone_shallow,
+                            submodules: self.git_mgr.clone_submodules,
+                        });
+                    }
+                    Err(why) => {
+                        self.git_notice = Some(why);
+                    }
+                }
+                Task::none()
+            }
+            Message::GitCheckout(name) => {
+                // Remote branch: check out the local name (git
+                // creates a tracking branch); local: as-is.
+                let local = if let Some((remote, rest)) = name.split_once('/') {
+                    if self.git_mgr.remotes.iter().any(|r| r.name == remote) {
+                        rest.to_string()
+                    } else {
+                        name.clone()
+                    }
+                } else {
+                    name.clone()
+                };
+                self.git_spawn(GitOp::Checkout(local));
+                Task::none()
+            }
+            Message::GitNewBranchChanged(v) => {
+                self.git_mgr.new_branch = v;
+                Task::none()
+            }
+            Message::GitCreateBranch => {
+                match git::validate_branch_name(&self.git_mgr.new_branch) {
+                    Ok(()) => {
+                        let name = self.git_mgr.new_branch.trim().to_string();
+                        self.git_mgr.new_branch.clear();
+                        self.git_notice = None;
+                        self.git_spawn(GitOp::CreateBranch(name));
+                    }
+                    Err(why) => self.git_notice = Some(why),
+                }
+                Task::none()
+            }
+            Message::GitDeleteBranch(name, force) => {
+                self.git_mgr.confirm = Some(GitConfirm::DeleteBranch(name, force));
+                Task::none()
+            }
+            Message::GitShowCommit(hash, title) => {
+                self.git_mgr.selected = None;
+                self.git_mgr.diff_title = title.clone();
+                self.git_spawn(GitOp::ShowCommit { hash, title });
+                Task::none()
+            }
+            Message::GitStashMessageChanged(v) => {
+                self.git_mgr.stash_message = v;
+                Task::none()
+            }
+            Message::GitStashPush => {
+                let message = self.git_mgr.stash_message.trim().to_string();
+                self.git_mgr.stash_message.clear();
+                self.git_spawn(GitOp::StashPush(message));
+                Task::none()
+            }
+            Message::GitStashPop(i) => {
+                self.git_spawn(GitOp::StashPop(i));
+                Task::none()
+            }
+            Message::GitStashApply(i) => {
+                self.git_spawn(GitOp::StashApply(i));
+                Task::none()
+            }
+            Message::GitStashDrop(i) => {
+                self.git_mgr.confirm = Some(GitConfirm::DropStash(i));
+                Task::none()
+            }
+            Message::GitRemoteNameChanged(v) => {
+                self.git_mgr.remote_name = v;
+                Task::none()
+            }
+            Message::GitRemoteUrlChanged(v) => {
+                self.git_mgr.remote_url = v;
+                Task::none()
+            }
+            Message::GitRemoteAdd => {
+                match git::validate_remote(&self.git_mgr.remote_name, &self.git_mgr.remote_url) {
+                    Ok(()) => {
+                        let name = self.git_mgr.remote_name.trim().to_string();
+                        let url = self.git_mgr.remote_url.trim().to_string();
+                        self.git_mgr.remote_name.clear();
+                        self.git_mgr.remote_url.clear();
+                        self.git_notice = None;
+                        self.git_spawn(GitOp::RemoteAdd(name, url));
+                    }
+                    Err(why) => self.git_notice = Some(why),
+                }
+                Task::none()
+            }
+            Message::GitRemoteRemove(name) => {
+                self.git_spawn(GitOp::RemoteRemove(name));
+                Task::none()
+            }
+            Message::GitDiscardFile(path, untracked) => {
+                self.git_mgr.confirm = Some(GitConfirm::DiscardFile(path, untracked));
+                Task::none()
+            }
+            Message::GitStageHunk(fi, hi) => {
+                if let Some(patch) = self.git_hunk_patch(fi, hi) {
+                    self.git_spawn(GitOp::ApplyPatch {
+                        patch,
+                        cached: true,
+                        reverse: false,
+                        label: "git apply --cached (stage hunk)".into(),
+                    });
+                }
+                Task::none()
+            }
+            Message::GitUnstageHunk(fi, hi) => {
+                if let Some(patch) = self.git_hunk_patch(fi, hi) {
+                    self.git_spawn(GitOp::ApplyPatch {
+                        patch,
+                        cached: true,
+                        reverse: true,
+                        label: "git apply --cached --reverse (unstage hunk)".into(),
+                    });
+                }
+                Task::none()
+            }
+            Message::GitDiscardHunk(fi, hi) => {
+                self.git_mgr.confirm = Some(GitConfirm::DiscardHunk(fi, hi));
+                Task::none()
+            }
+            Message::GitBlame(path) => {
+                self.git_spawn(GitOp::Blame(path));
+                Task::none()
+            }
+            Message::GitFileHistory(path) => {
+                self.git_spawn(GitOp::FileHistory(path));
+                Task::none()
+            }
+            Message::GitConfirmNo => {
+                self.git_mgr.confirm = None;
+                Task::none()
+            }
+            Message::GitConfirmYes => {
+                match self.git_mgr.confirm.take() {
+                    Some(GitConfirm::DeleteBranch(name, force)) => {
+                        self.git_spawn(GitOp::DeleteBranch(name, force));
+                    }
+                    Some(GitConfirm::DropStash(i)) => {
+                        self.git_spawn(GitOp::StashDrop(i));
+                    }
+                    Some(GitConfirm::DiscardFile(path, untracked)) => {
+                        self.git_spawn(GitOp::Discard { path, untracked });
+                    }
+                    Some(GitConfirm::DiscardHunk(fi, hi)) => {
+                        if let Some(patch) = self.git_hunk_patch(fi, hi) {
+                            self.git_spawn(GitOp::ApplyPatch {
+                                patch,
+                                cached: false,
+                                reverse: true,
+                                label: "git apply --reverse (discard hunk)".into(),
+                            });
+                        }
+                    }
+                    None => {}
                 }
                 Task::none()
             }
@@ -4155,6 +5809,9 @@ impl Application for App {
             widget::button::icon(Self::rail_icon("git"))
                 .on_press(Message::RailGit)
                 .into(),
+            widget::button::icon(Self::rail_icon("database"))
+                .on_press(Message::RailDatabase)
+                .into(),
             widget::button::icon(Self::rail_icon("design"))
                 .on_press(Message::ToggleDesignerWindow)
                 .into(),
@@ -4171,13 +5828,37 @@ impl Application for App {
                 .into(),
         );
 
-        // --- Left: Explorer tree + Outline, or the Git panel
-        // (collapsible; the rail switches between them).
+        // Git manager active: it takes the whole centre area
+        // (lists / diff / right column / Git Output) — the
+        // mockup is one wide window, and the diff needs the
+        // room. Files on the rail brings the editor back.
+        if self.sidebar == Sidebar::Git && !self.explorer_collapsed {
+            row_items.push(self.git_manager_view());
+            let middle = widget::row(row_items).spacing(8).height(Length::Fill);
+            return widget::column(vec![middle.into(), self.status_bar_view()])
+                .spacing(8)
+                .padding(8)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        // DB manager active: same whole-centre treatment as
+        // the Git manager — the row grid needs the width.
+        if self.sidebar == Sidebar::Database && !self.explorer_collapsed {
+            row_items.push(self.db_manager_view());
+            let middle = widget::row(row_items).spacing(8).height(Length::Fill);
+            return widget::column(vec![middle.into(), self.status_bar_view()])
+                .spacing(8)
+                .padding(8)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        // --- Left: Explorer tree + Outline (collapsible).
         if !self.explorer_collapsed {
-            row_items.push(match self.sidebar {
-                Sidebar::Explorer => self.explorer_view(),
-                Sidebar::Git => self.git_panel_view(),
-            });
+            row_items.push(self.explorer_view());
         }
 
         // --- Centre: breadcrumbs + code editor.
@@ -4237,6 +5918,7 @@ impl App {
             "design" => include_bytes!("../assets/icons/layout.svg"),
             "run" => include_bytes!("../assets/icons/play.svg"),
             "git" => include_bytes!("../assets/icons/git-branch.svg"),
+            "database" => include_bytes!("../assets/icons/database.svg"),
             _ => include_bytes!("../assets/icons/folder.svg"),
         };
         widget::icon::from_svg_bytes(bytes).symbolic(true)
@@ -4354,37 +6036,56 @@ impl App {
         .into()
     }
 
-    /// One Git panel row: status letter + display label (click
-    /// opens `path` — the label differs for a rename, which
-    /// shows `new <- old`) and its stage/unstage button.
+    /// One Git manager file row: status letter + label (click
+    /// shows the diff in the centre), open-in-editor, discard
+    /// (unstaged/untracked only, confirm banner), and the
+    /// stage/unstage button.
     fn git_row(
         &self,
         letter: char,
         label: &str,
         path: &str,
+        staged: bool,
         action_label: &str,
         action: Message,
     ) -> Element<'_, Message> {
-        let label = format!("{letter}  {}", truncate_middle(label, 32));
-        let open = widget::button::text(label)
-            .on_press(Message::GitFileClicked(path.to_string()))
-            .width(Length::Fill);
-        widget::row(vec![
-            open.into(),
+        let selected = self.git_mgr.selected.as_ref() == Some(&(path.to_string(), staged));
+        let text = format!("{letter}  {}", truncate_middle(label, 26));
+        let open = if selected {
+            widget::button::standard(text)
+        } else {
+            widget::button::text(text)
+        }
+        .on_press(Message::GitShowDiff(path.to_string(), staged))
+        .width(Length::Fill);
+        let mut row_items: Vec<Element<'_, Message>> = vec![open.into()];
+        row_items.push(
+            widget::button::text("Open")
+                .on_press(Message::GitOpenFile(path.to_string()))
+                .into(),
+        );
+        if !staged {
+            let untracked = letter == '?';
+            row_items.push(
+                widget::button::text("Discard")
+                    .on_press_maybe(
+                        (!self.git_busy)
+                            .then_some(Message::GitDiscardFile(path.to_string(), untracked)),
+                    )
+                    .into(),
+            );
+        }
+        row_items.push(
             widget::button::text(action_label.to_string())
                 .on_press_maybe((!self.git_busy).then_some(action))
                 .into(),
-        ])
-        .spacing(4)
-        .into()
+        );
+        widget::row(row_items).spacing(4).into()
     }
 
-    /// Git panel (backlog round 3): branch, commit box, and the
-    /// staged / changes / untracked lists with per-file and
-    /// all-at-once stage/unstage. Every state is plain: no
-    /// project, not a repo, git missing, working, clean. Fixed
-    /// 230px like the Explorer, scrolling, so maximise ->
-    /// un-maximise cannot overlap the editor (v4 rule).
+    /// Left column of the Git manager: repo strip, commit box,
+    /// staged / changes / untracked lists (round-3 panel,
+    /// extended). Fixed 300px, scrolling.
     fn git_panel_view(&self) -> Element<'_, Message> {
         let mut items: Vec<Element<'_, Message>> = vec![widget::row(vec![
             widget::text::heading("Source Control").into(),
@@ -4397,13 +6098,42 @@ impl App {
         .into()];
 
         if self.project.is_none() {
-            items.push(widget::text("Open a project first.").into());
+            items.push(
+                widget::text("Open a project first — or clone one from the Clone tab.").into(),
+            );
         } else if let Some(status) = &self.git_status {
             if let Some(branch) = &status.branch {
+                let mut strip = format!("⎇ {branch}");
+                if status.ahead > 0 {
+                    strip.push_str(&format!(" ↑{}", status.ahead));
+                }
+                if status.behind > 0 {
+                    strip.push_str(&format!(" ↓{}", status.behind));
+                }
+                if let Some(up) = &status.upstream {
+                    strip.push_str(&format!(" vs {up}"));
+                }
                 items.push(
-                    widget::text(format!("⎇ {branch}"))
+                    widget::text(strip)
                         .class(cosmic::theme::Text::Color(hex_color(ACCENT_BLUE)))
                         .into(),
+                );
+            }
+            let conflicts = status.conflicts();
+            if !conflicts.is_empty() {
+                items.push(
+                    widget::text(format!(
+                        "⚠ {} conflict{}: {}",
+                        conflicts.len(),
+                        if conflicts.len() == 1 { "" } else { "s" },
+                        conflicts
+                            .iter()
+                            .map(|e| e.path.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                    .into(),
                 );
             }
             if self.git_busy {
@@ -4412,8 +6142,6 @@ impl App {
             if let Some(error) = &self.git_error {
                 items.push(widget::text(error.clone()).into());
             }
-            // Commit box: commits what is staged, stages
-            // nothing implicitly (validate_commit in update()).
             items.push(
                 widget::text_input("Commit message", self.git_message.as_str())
                     .on_input(Message::GitCommitMessageChanged)
@@ -4462,6 +6190,7 @@ impl App {
                         entry.index,
                         &label,
                         &entry.path,
+                        true,
                         "−",
                         Message::GitUnstage(entry.path.clone()),
                     ));
@@ -4488,6 +6217,7 @@ impl App {
                         entry.worktree,
                         &entry.path,
                         &entry.path,
+                        false,
                         "+",
                         Message::GitStage(entry.path.clone()),
                     ));
@@ -4497,6 +6227,7 @@ impl App {
                         '?',
                         &entry.path,
                         &entry.path,
+                        false,
                         "+",
                         Message::GitStage(entry.path.clone()),
                     ));
@@ -4518,7 +6249,1315 @@ impl App {
             .height(Length::Fill)
             .width(Length::Fill),
         )
-        .width(Length::Fixed(SIDE_LEFT_WIDTH))
+        .width(Length::Fixed(300.0))
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// The dedicated Git view (full Git manager round, Joel's
+    /// approved mockup): action bar + repo strip on top, tab
+    /// body in the middle (Changes = lists left, diff centre,
+    /// branches/history/stashes/remotes right), Git Output
+    /// underneath. It replaces the centre+bottom area of the
+    /// code window while the rail's Source Control is active;
+    /// Files brings the editor back in one click. The mockup
+    /// is one wide window — cramming it into the old 230px
+    /// sidebar would have buried the diff.
+    /// DB manager (backlog round 8): schema browser left, row
+    /// grid + edit strip + SQL box centre. SQLite only; the
+    /// grid is paged with an honest "showing X–Y of Z" line,
+    /// NULLs are Pluto purple, BLOBs are size placeholders.
+    fn db_manager_view(&self) -> Element<'_, Message> {
+        let mgr = &self.db_mgr;
+        let has_db = mgr.db.is_some();
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+
+        // Header: path entry + open/create/browse/close.
+        items.push(
+            widget::row(vec![
+                widget::text::heading("Database").into(),
+                widget::text_input("/path/to/app.db", mgr.path_input.as_str())
+                    .on_input(Message::DbPathChanged)
+                    .on_submit(|_| Message::DbOpenPath)
+                    .width(Length::Fill)
+                    .into(),
+                widget::button::suggested("Open")
+                    .on_press(Message::DbOpenPath)
+                    .into(),
+                widget::button::text("Create")
+                    .on_press(Message::DbCreatePath)
+                    .into(),
+                widget::button::text("Browse…")
+                    .on_press(Message::DbOpenPicker)
+                    .into(),
+                widget::button::text("Close")
+                    .on_press_maybe(has_db.then_some(Message::DbClose))
+                    .into(),
+            ])
+            .spacing(8)
+            .into(),
+        );
+
+        // Recents (session-only, labelled) + databases found in
+        // the open project.
+        let mut quick: Vec<Element<'_, Message>> = Vec::new();
+        if !mgr.recents.is_empty() {
+            quick.push(widget::text("Recent (this session):").into());
+            for path in &mgr.recents {
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                quick.push(
+                    widget::button::text(label)
+                        .on_press(Message::DbOpenRecent(path.clone()))
+                        .into(),
+                );
+            }
+        }
+        if let Some(project) = &self.project {
+            let found: Vec<PathBuf> = db::find_project_databases(&project.path)
+                .into_iter()
+                .filter(|p| !mgr.recents.contains(p))
+                .collect();
+            if !found.is_empty() {
+                quick.push(widget::text("In this project:").into());
+                for path in found {
+                    let label = path
+                        .strip_prefix(&project.path)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| path.display().to_string());
+                    quick.push(
+                        widget::button::text(label)
+                            .on_press(Message::DbOpenRecent(path))
+                            .into(),
+                    );
+                }
+            }
+        }
+        if !quick.is_empty() {
+            items.push(widget::row(quick).spacing(6).into());
+        }
+
+        if let Some(error) = &mgr.error {
+            items.push(
+                widget::text(error.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                    .into(),
+            );
+        }
+        if let Some(notice) = &mgr.notice {
+            items.push(widget::text(notice.clone()).into());
+        }
+        if let Some(confirm) = &mgr.confirm {
+            items.push(
+                widget::row(vec![
+                    widget::text(confirm.prompt())
+                        .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                        .width(Length::Fill)
+                        .into(),
+                    widget::button::suggested("Yes")
+                        .on_press(Message::DbConfirmYes)
+                        .into(),
+                    widget::button::text("No")
+                        .on_press(Message::DbConfirmNo)
+                        .into(),
+                ])
+                .spacing(8)
+                .into(),
+            );
+        }
+
+        if !has_db {
+            items.push(
+                widget::text(
+                    "No database open. Open an existing SQLite file (.db / .sqlite / .sqlite3), \
+                     or Create a new one at the path above. SQLite only this round — \
+                     no server connections. Opening a database does not modify it; \
+                     writes happen only when you edit, insert, delete, or run SQL.",
+                )
+                .into(),
+            );
+            return widget::column(items)
+                .spacing(8)
+                .padding(8)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        // Left: schema browser.
+        let mut schema_items: Vec<Element<'_, Message>> = vec![
+            widget::row(vec![
+                widget::text::heading("Schema").width(Length::Fill).into(),
+                widget::button::text("Refresh")
+                    .on_press(Message::DbRefreshSchema)
+                    .into(),
+            ])
+            .spacing(8)
+            .into(),
+            widget::button::text(if mgr.show_create {
+                "Cancel new table"
+            } else {
+                "New table…"
+            })
+            .on_press(Message::DbToggleCreateTable)
+            .into(),
+        ];
+        if mgr.schema.is_empty() {
+            schema_items.push(
+                widget::text(
+                    "Empty database — no tables yet. Create one with New table… or the SQL box.",
+                )
+                .into(),
+            );
+        }
+        for (kind, heading) in [
+            (ObjectKind::Table, "Tables"),
+            (ObjectKind::View, "Views"),
+            (ObjectKind::Index, "Indexes"),
+        ] {
+            let objects: Vec<&TableInfo> = mgr.schema.iter().filter(|t| t.kind == kind).collect();
+            if objects.is_empty() {
+                continue;
+            }
+            schema_items.push(widget::text::heading(heading).into());
+            for obj in objects {
+                let count = match obj.row_count {
+                    Some(n) => format!(" ({n})"),
+                    None if kind == ObjectKind::Index => match &obj.index_table {
+                        Some(t) => format!(" on {t}"),
+                        None => String::new(),
+                    },
+                    None => " (?)".to_string(),
+                };
+                let label = format!("{}{count}", obj.name);
+                let button = if mgr.selected.as_deref() == Some(obj.name.as_str()) {
+                    widget::button::standard(label)
+                } else {
+                    widget::button::text(label)
+                };
+                schema_items.push(
+                    button
+                        .on_press(Message::DbSelectObject(obj.name.clone()))
+                        .width(Length::Fill)
+                        .into(),
+                );
+                if mgr.selected.as_deref() == Some(obj.name.as_str()) {
+                    for column in &obj.columns {
+                        schema_items.push(
+                            widget::text(format!("  {}", column.describe()))
+                                .size(12)
+                                .font(cosmic::iced::Font::MONOSPACE)
+                                .into(),
+                        );
+                    }
+                    schema_items.push(
+                        widget::button::text(format!("Drop {}…", kind.label()))
+                            .on_press(Message::DbDropObject(obj.name.clone()))
+                            .into(),
+                    );
+                }
+            }
+        }
+        let schema_pane = widget::container(
+            widget::scrollable(
+                widget::column(schema_items)
+                    .spacing(4)
+                    .padding(4)
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .width(Length::Fill),
+        )
+        .width(Length::Fixed(280.0))
+        .height(Length::Fill);
+
+        // Centre: create form, or grid + edit strip + SQL box.
+        let centre: Element<'_, Message> = if mgr.show_create {
+            self.db_create_table_view()
+        } else {
+            self.db_grid_view()
+        };
+
+        items.push(
+            widget::row(vec![schema_pane.into(), centre])
+                .spacing(8)
+                .height(Length::Fill)
+                .into(),
+        );
+
+        widget::column(items)
+            .spacing(8)
+            .padding(8)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// Create-table form: name + column rows (name, type cycled
+    /// through the fixed list, PK / NOT NULL checkboxes).
+    fn db_create_table_view(&self) -> Element<'_, Message> {
+        let mgr = &self.db_mgr;
+        let mut items: Vec<Element<'_, Message>> = vec![
+            widget::text::heading("New table").into(),
+            widget::row(vec![
+                widget::text("Table name")
+                    .width(Length::Fixed(120.0))
+                    .into(),
+                widget::text_input("people", mgr.new_table_name.as_str())
+                    .on_input(Message::DbNewTableNameChanged)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .spacing(8)
+            .into(),
+        ];
+        for (i, column) in mgr.new_columns.iter().enumerate() {
+            items.push(
+                widget::row(vec![
+                    widget::text_input("column name", column.name.as_str())
+                        .on_input(move |v| Message::DbNewColumnNameChanged(i, v))
+                        .width(Length::Fill)
+                        .into(),
+                    widget::button::text(column.decl_type.clone())
+                        .on_press(Message::DbNewColumnTypeCycle(i))
+                        .width(Length::Fixed(110.0))
+                        .into(),
+                    widget::checkbox(column.primary_key)
+                        .on_toggle(move |v| Message::DbNewColumnPkToggled(i, v))
+                        .into(),
+                    widget::text("PK").into(),
+                    widget::checkbox(column.not_null)
+                        .on_toggle(move |v| Message::DbNewColumnNotNullToggled(i, v))
+                        .into(),
+                    widget::text("NOT NULL").into(),
+                    widget::button::text("Remove")
+                        .on_press_maybe(
+                            (mgr.new_columns.len() > 1).then_some(Message::DbRemoveColumn(i)),
+                        )
+                        .into(),
+                ])
+                .spacing(6)
+                .into(),
+            );
+        }
+        items.push(
+            widget::row(vec![
+                widget::button::text("Add column")
+                    .on_press(Message::DbAddColumn)
+                    .into(),
+                widget::button::suggested("Create table")
+                    .on_press(Message::DbCreateTable)
+                    .into(),
+                widget::text(
+                    "Type button cycles TEXT / INTEGER / REAL / NUMERIC / BLOB / BOOLEAN / DATE. \
+                     Exotic types and constraints go through the SQL box.",
+                )
+                .into(),
+            ])
+            .spacing(8)
+            .into(),
+        );
+        widget::scrollable(
+            widget::column(items)
+                .spacing(6)
+                .padding(4)
+                .width(Length::Fill),
+        )
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .into()
+    }
+
+    /// Grid + edit strip + SQL box for the selected object.
+    fn db_grid_view(&self) -> Element<'_, Message> {
+        let mgr = &self.db_mgr;
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        let table = mgr.selected_table().cloned();
+
+        match (&table, &mgr.page) {
+            (Some(table), Some(page)) => {
+                items.push(
+                    widget::row(vec![
+                        widget::text::heading(format!(
+                            "{} ({}) — {}",
+                            table.name,
+                            table.kind.label(),
+                            page.showing_line()
+                        ))
+                        .width(Length::Fill)
+                        .into(),
+                        widget::button::text("← Prev")
+                            .on_press_maybe(page.has_prev().then_some(Message::DbPrevPage))
+                            .into(),
+                        widget::button::text("Next →")
+                            .on_press_maybe(page.has_next().then_some(Message::DbNextPage))
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .into(),
+                );
+                if let Some(note) = &page.note {
+                    items.push(widget::text(note.clone()).into());
+                }
+                // Header row.
+                let mut header: Vec<Element<'_, Message>> =
+                    vec![widget::text("").width(Length::Fixed(36.0)).into()];
+                for column in &table.columns {
+                    let label = if column.is_pk() {
+                        format!("{} 🔑", column.name)
+                    } else {
+                        column.name.clone()
+                    };
+                    header.push(
+                        widget::text::heading(label)
+                            .width(Length::FillPortion(1))
+                            .into(),
+                    );
+                }
+                items.push(widget::row(header).spacing(6).into());
+                // Rows. Click the marker to select a row into the
+                // edit strip below.
+                let mut grid_rows: Vec<Element<'_, Message>> = Vec::new();
+                if page.rows.is_empty() {
+                    grid_rows.push(
+                        widget::text("No rows — insert one with the edit strip below, or via SQL.")
+                            .into(),
+                    );
+                }
+                for (i, row) in page.rows.iter().enumerate() {
+                    let selected = mgr.selected_row == Some(i);
+                    let marker = if selected {
+                        widget::button::standard("▸")
+                    } else {
+                        widget::button::text("·")
+                    };
+                    let mut cells: Vec<Element<'_, Message>> = vec![marker
+                        .on_press(Message::DbSelectRow(i))
+                        .width(Length::Fixed(36.0))
+                        .into()];
+                    for value in row {
+                        let cell: Element<'_, Message> = match value {
+                            DbValue::Null => widget::text("NULL")
+                                .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                                .width(Length::FillPortion(1))
+                                .into(),
+                            DbValue::Blob(_) => widget::text(value.display())
+                                .class(cosmic::theme::Text::Color(hex_color(GLOW_TRAIL)))
+                                .width(Length::FillPortion(1))
+                                .into(),
+                            _ => widget::text(value.display())
+                                .width(Length::FillPortion(1))
+                                .into(),
+                        };
+                        cells.push(cell);
+                    }
+                    grid_rows.push(widget::row(cells).spacing(6).into());
+                }
+                items.push(
+                    widget::scrollable(widget::column(grid_rows).spacing(2).width(Length::Fill))
+                        .height(Length::FillPortion(2))
+                        .width(Length::Fill)
+                        .into(),
+                );
+
+                // Edit strip.
+                if page.editable {
+                    let editing = mgr.selected_row.is_some();
+                    items.push(
+                        widget::text::heading(if editing {
+                            "Edit selected row"
+                        } else {
+                            "New row"
+                        })
+                        .into(),
+                    );
+                    let mut strip: Vec<Element<'_, Message>> = Vec::new();
+                    for (i, column) in table.columns.iter().enumerate() {
+                        let field = mgr.edit_fields.get(i).cloned().unwrap_or_default();
+                        let label = format!(
+                            "{} {}",
+                            column.name,
+                            if column.decl_type.is_empty() {
+                                ""
+                            } else {
+                                &column.decl_type
+                            }
+                        );
+                        let input: Element<'_, Message> = if column.generated {
+                            widget::text("(generated — computed by SQLite)")
+                                .width(Length::Fill)
+                                .into()
+                        } else if column.affinity() == db::Affinity::Blob {
+                            widget::text("(blob — not editable here; use the SQL box)")
+                                .width(Length::Fill)
+                                .into()
+                        } else {
+                            widget::text_input(
+                                if field.null { "NULL" } else { "" },
+                                field.text.clone(),
+                            )
+                            .on_input(move |v| Message::DbEditFieldChanged(i, v))
+                            .width(Length::Fill)
+                            .into()
+                        };
+                        let mut row_items: Vec<Element<'_, Message>> = vec![
+                            widget::text(label).width(Length::Fixed(200.0)).into(),
+                            input,
+                        ];
+                        if !column.generated && column.affinity() != db::Affinity::Blob {
+                            row_items.push(
+                                widget::checkbox(field.null)
+                                    .on_toggle(move |v| Message::DbEditNullToggled(i, v))
+                                    .into(),
+                            );
+                            row_items.push(widget::text("NULL").into());
+                        }
+                        strip.push(widget::row(row_items).spacing(6).into());
+                    }
+                    items.push(
+                        widget::scrollable(widget::column(strip).spacing(4).width(Length::Fill))
+                            .height(Length::FillPortion(1))
+                            .width(Length::Fill)
+                            .into(),
+                    );
+                    items.push(
+                        widget::row(vec![
+                            widget::button::suggested("Save row")
+                                .on_press_maybe(editing.then_some(Message::DbSaveRow))
+                                .into(),
+                            widget::button::text("Insert as new row")
+                                .on_press(Message::DbInsertRow)
+                                .into(),
+                            widget::button::text("New row (clear)")
+                                .on_press(Message::DbNewRow)
+                                .into(),
+                            widget::button::text("Delete row…")
+                                .on_press_maybe(editing.then_some(Message::DbDeleteRow))
+                                .into(),
+                            widget::text(
+                                "Empty number fields insert NULL (an empty INTEGER PK auto-assigns); \
+                                 empty text inserts empty text; the NULL toggle forces NULL. \
+                                 Column defaults are not applied — use SQL for DEFAULT.",
+                            )
+                            .into(),
+                        ])
+                        .spacing(8)
+                        .into(),
+                    );
+                }
+            }
+            (Some(table), None) => {
+                items.push(
+                    widget::text(format!(
+                        "{} is an index — it has no rows of its own. Its definition is in the notice above; open its table to see data.",
+                        table.name
+                    ))
+                    .into(),
+                );
+            }
+            _ => {
+                items.push(
+                    widget::text(
+                        "Pick a table on the left, create one with New table…, or run SQL below.",
+                    )
+                    .into(),
+                );
+            }
+        }
+
+        // SQL box + result.
+        items.push(widget::divider::horizontal::default().into());
+        items.push(
+            widget::row(vec![
+                widget::text::heading("SQL").width(Length::Fill).into(),
+                widget::button::suggested("Run SQL")
+                    .on_press(Message::DbRunSql)
+                    .into(),
+            ])
+            .spacing(8)
+            .into(),
+        );
+        items.push(
+            widget::TextEditor::new(&mgr.sql_editor)
+                .on_action(Message::DbSqlAction)
+                .font(cosmic::iced::Font::MONOSPACE)
+                .padding(8)
+                .height(Length::Fixed(80.0))
+                .into(),
+        );
+        items.push(
+            widget::text(
+                "One statement at a time. Results are capped and a runaway query is stopped \
+                 after a few seconds. Writes report rows affected + last insert id.",
+            )
+            .size(12)
+            .into(),
+        );
+        if let Some(result) = &mgr.query_result {
+            items.push(widget::text(result.summary()).into());
+            if let QueryOutcome::Rows {
+                columns,
+                rows,
+                capped,
+            } = result
+            {
+                let mut result_rows: Vec<Element<'_, Message>> = Vec::new();
+                let header: Vec<Element<'_, Message>> = columns
+                    .iter()
+                    .map(|c| {
+                        widget::text::heading(c.clone())
+                            .width(Length::FillPortion(1))
+                            .into()
+                    })
+                    .collect();
+                result_rows.push(widget::row(header).spacing(6).into());
+                const RESULT_ROWS_SHOWN: usize = 100;
+                for row in rows.iter().take(RESULT_ROWS_SHOWN) {
+                    let cells: Vec<Element<'_, Message>> = row
+                        .iter()
+                        .map(|value| {
+                            let cell: Element<'_, Message> = match value {
+                                DbValue::Null => widget::text("NULL")
+                                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                                    .width(Length::FillPortion(1))
+                                    .into(),
+                                DbValue::Blob(_) => widget::text(value.display())
+                                    .class(cosmic::theme::Text::Color(hex_color(GLOW_TRAIL)))
+                                    .width(Length::FillPortion(1))
+                                    .into(),
+                                _ => widget::text(value.display())
+                                    .width(Length::FillPortion(1))
+                                    .into(),
+                            };
+                            cell
+                        })
+                        .collect();
+                    result_rows.push(widget::row(cells).spacing(6).into());
+                }
+                if rows.len() > RESULT_ROWS_SHOWN {
+                    result_rows.push(
+                        widget::text(format!(
+                            "…and {} more rows in the result{} (the grid shows the first {}).",
+                            rows.len() - RESULT_ROWS_SHOWN,
+                            if *capped { ", itself capped" } else { "" },
+                            RESULT_ROWS_SHOWN
+                        ))
+                        .into(),
+                    );
+                }
+                items.push(
+                    widget::scrollable(widget::column(result_rows).spacing(2).width(Length::Fill))
+                        .height(Length::Fixed(180.0))
+                        .width(Length::Fill)
+                        .into(),
+                );
+            }
+        }
+
+        widget::column(items)
+            .spacing(8)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn git_manager_view(&self) -> Element<'_, Message> {
+        let (ahead, behind) = self
+            .git_status
+            .as_ref()
+            .map(|s| (s.ahead, s.behind))
+            .unwrap_or((0, 0));
+        let busy = self.git_busy;
+        let has_project = self.project.is_some();
+        let action = |label: String, msg: Message, enabled: bool| -> Element<'_, Message> {
+            widget::button::text(label)
+                .on_press_maybe((enabled && !busy).then_some(msg))
+                .into()
+        };
+        let mut top: Vec<Element<'_, Message>> = vec![
+            action("Clone".into(), Message::GitTabSelected(GitTab::Clone), true),
+            action("Fetch".into(), Message::GitFetch, has_project),
+            action(
+                if behind > 0 {
+                    format!("Pull ↓{behind}")
+                } else {
+                    "Pull".into()
+                },
+                Message::GitPull,
+                has_project,
+            ),
+            action(
+                if ahead > 0 {
+                    format!("Push ↑{ahead}")
+                } else {
+                    "Push".into()
+                },
+                Message::GitPush,
+                has_project,
+            ),
+            action("Sync".into(), Message::GitSync, has_project),
+            widget::text("").width(Length::Fill).into(),
+        ];
+        for (label, tab) in [
+            ("Changes", GitTab::Changes),
+            ("History", GitTab::History),
+            ("Branches & Tags", GitTab::Branches),
+            ("Remotes", GitTab::Remotes),
+            ("Clone", GitTab::Clone),
+        ] {
+            let button = if self.git_mgr.tab() == tab {
+                widget::button::standard(label)
+            } else {
+                widget::button::text(label)
+            };
+            top.push(button.on_press(Message::GitTabSelected(tab)).into());
+        }
+        let mut items: Vec<Element<'_, Message>> = vec![widget::row(top).spacing(4).into()];
+        // Repo strip.
+        if let Some(status) = &self.git_status {
+            let mut strip = match &status.branch {
+                Some(b) => format!("⎇ {b}"),
+                None => "detached HEAD".to_string(),
+            };
+            if ahead > 0 {
+                strip.push_str(&format!(" ↑{ahead}"));
+            }
+            if behind > 0 {
+                strip.push_str(&format!(" ↓{behind}"));
+            }
+            if let Some(up) = &status.upstream {
+                strip.push_str(&format!(" vs {up}"));
+            } else {
+                strip.push_str(" (no upstream)");
+            }
+            let conflicts = status.conflicts().len();
+            if conflicts > 0 {
+                strip.push_str(&format!("  ⚠ {conflicts} conflict(s)"));
+            }
+            items.push(
+                widget::text(strip)
+                    .class(cosmic::theme::Text::Color(hex_color(ACCENT_BLUE)))
+                    .into(),
+            );
+        } else if let Some(error) = &self.git_error {
+            items.push(
+                widget::text(error.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                    .into(),
+            );
+        }
+        // Confirm banner for destructive actions.
+        if let Some(confirm) = &self.git_mgr.confirm {
+            items.push(
+                widget::row(vec![
+                    widget::text(confirm.prompt())
+                        .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                        .width(Length::Fill)
+                        .into(),
+                    widget::button::suggested("Yes, do it")
+                        .on_press(Message::GitConfirmYes)
+                        .into(),
+                    widget::button::text("Cancel")
+                        .on_press(Message::GitConfirmNo)
+                        .into(),
+                ])
+                .spacing(6)
+                .into(),
+            );
+        }
+        let body: Element<'_, Message> = match self.git_mgr.tab() {
+            GitTab::Changes => widget::row(vec![
+                self.git_panel_view(),
+                self.git_diff_view(),
+                self.git_right_view(),
+            ])
+            .spacing(8)
+            .height(Length::Fill)
+            .into(),
+            GitTab::History => widget::row(vec![self.git_history_view(), self.git_diff_view()])
+                .spacing(8)
+                .height(Length::Fill)
+                .into(),
+            GitTab::Branches => self.git_branches_view(),
+            GitTab::Remotes => self.git_remotes_view(),
+            GitTab::Clone => self.git_clone_view(),
+        };
+        items.push(
+            widget::container(body)
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into(),
+        );
+        items.push(self.git_output_view());
+        widget::column(items)
+            .spacing(6)
+            .padding(8)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// Git Output: the transcript of real git commands and
+    /// their output (streamed for clone/fetch/pull/push).
+    fn git_output_view(&self) -> Element<'_, Message> {
+        let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading("Git Output").into()];
+        if self.git_mgr.output.is_empty() {
+            items.push(widget::text("Git commands and their output appear here.").into());
+        } else {
+            for line in self.git_mgr.output.iter().rev().take(60).rev() {
+                let colour = if line.starts_with("$ ") {
+                    hex_color(GLOW_TRAIL)
+                } else {
+                    Color::WHITE
+                };
+                items.push(
+                    widget::text(line.clone())
+                        .class(cosmic::theme::Text::Color(colour))
+                        .into(),
+                );
+            }
+        }
+        widget::container(
+            widget::scrollable(
+                widget::column(items)
+                    .spacing(2)
+                    .padding(8)
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .width(Length::Fill),
+        )
+        .height(Length::Fixed(130.0))
+        .width(Length::Fill)
+        .into()
+    }
+
+    /// Diff centre: Unified/Split toggle, per-file sections,
+    /// per-hunk stage/unstage/discard, blame + file history
+    /// for the selected file. Additions in Pluto blue,
+    /// removals in highlight purple, context white, hunk
+    /// headers glow trail.
+    fn git_diff_view(&self) -> Element<'_, Message> {
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        let title = if self.git_mgr.diff_title.is_empty() {
+            "Diff — click a changed file or a commit".to_string()
+        } else {
+            format!("Diff — {}", self.git_mgr.diff_title)
+        };
+        let mut head: Vec<Element<'_, Message>> =
+            vec![widget::text::heading(truncate_middle(&title, 56))
+                .width(Length::Fill)
+                .into()];
+        for (label, mode) in [
+            ("Unified", GitDiffMode::Unified),
+            ("Split", GitDiffMode::Split),
+        ] {
+            let button = if self.git_mgr.diff_mode() == mode {
+                widget::button::standard(label)
+            } else {
+                widget::button::text(label)
+            };
+            head.push(button.on_press(Message::GitDiffModeSelected(mode)).into());
+        }
+        if let Some((path, _)) = &self.git_mgr.selected {
+            head.push(
+                widget::button::text("Blame")
+                    .on_press_maybe((!self.git_busy).then_some(Message::GitBlame(path.clone())))
+                    .into(),
+            );
+            head.push(
+                widget::button::text("File history")
+                    .on_press_maybe(
+                        (!self.git_busy).then_some(Message::GitFileHistory(path.clone())),
+                    )
+                    .into(),
+            );
+        }
+        items.push(widget::row(head).spacing(4).into());
+
+        if self.git_mgr.diff_files.is_empty() {
+            items.push(widget::text(
+                "No diff to show — the file matches the index/HEAD, or nothing is selected yet.",
+            )
+            .into());
+        }
+        let selected_staged = self.git_mgr.selected.as_ref().map(|(_, s)| *s);
+        for (fi, file) in self.git_mgr.diff_files.iter().enumerate() {
+            items.push(
+                widget::text(format!(
+                    "{}  (+{} −{})",
+                    file.display_path(),
+                    file.additions(),
+                    file.deletions()
+                ))
+                .class(cosmic::theme::Text::Color(hex_color(ACCENT_BLUE)))
+                .into(),
+            );
+            if file.binary {
+                items.push(widget::text("Binary file — no text diff.").into());
+                continue;
+            }
+            for (hi, hunk) in file.hunks.iter().enumerate() {
+                let mut hunk_head: Vec<Element<'_, Message>> =
+                    vec![widget::text(hunk.header.clone())
+                        .class(cosmic::theme::Text::Color(hex_color(GLOW_TRAIL)))
+                        .width(Length::Fill)
+                        .into()];
+                // Per-hunk actions only for a working-tree file
+                // diff (not a commit diff, not untracked).
+                if let Some(staged) = selected_staged {
+                    if !self.git_mgr.selected_untracked {
+                        if staged {
+                            hunk_head.push(
+                                widget::button::text("Unstage hunk")
+                                    .on_press_maybe(
+                                        (!self.git_busy).then_some(Message::GitUnstageHunk(fi, hi)),
+                                    )
+                                    .into(),
+                            );
+                        } else {
+                            hunk_head.push(
+                                widget::button::text("Stage hunk")
+                                    .on_press_maybe(
+                                        (!self.git_busy).then_some(Message::GitStageHunk(fi, hi)),
+                                    )
+                                    .into(),
+                            );
+                            hunk_head.push(
+                                widget::button::text("Discard hunk")
+                                    .on_press_maybe(
+                                        (!self.git_busy).then_some(Message::GitDiscardHunk(fi, hi)),
+                                    )
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                items.push(widget::row(hunk_head).spacing(4).into());
+                match self.git_mgr.diff_mode() {
+                    GitDiffMode::Unified => {
+                        for line in &hunk.lines {
+                            let colour = match line.kind {
+                                DiffLineKind::Add => hex_color(ACCENT_BLUE),
+                                DiffLineKind::Remove => hex_color(HIGHLIGHT_PURPLE),
+                                DiffLineKind::Meta => hex_color(GLOW_TRAIL),
+                                DiffLineKind::Context => Color::WHITE,
+                            };
+                            items.push(
+                                widget::text(line.text.clone())
+                                    .class(cosmic::theme::Text::Color(colour))
+                                    .into(),
+                            );
+                        }
+                    }
+                    GitDiffMode::Split => {
+                        for (old, new) in git::split_hunk_rows(hunk) {
+                            items.push(
+                                widget::row(vec![
+                                    widget::text(old.unwrap_or_default())
+                                        .class(cosmic::theme::Text::Color(hex_color(
+                                            HIGHLIGHT_PURPLE,
+                                        )))
+                                        .width(Length::FillPortion(1))
+                                        .into(),
+                                    widget::text(new.unwrap_or_default())
+                                        .class(cosmic::theme::Text::Color(hex_color(ACCENT_BLUE)))
+                                        .width(Length::FillPortion(1))
+                                        .into(),
+                                ])
+                                .spacing(8)
+                                .into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Blame / file history for the selected file, under
+        // the diff.
+        if let Some(path) = &self.git_mgr.blame_path {
+            items.push(widget::text::heading(format!("Blame — {path}")).into());
+            for line in self.git_mgr.blame.iter().take(200) {
+                items.push(
+                    widget::text(format!(
+                        "{} {} {:>4} {}",
+                        line.hash,
+                        truncate_middle(&line.author, 16),
+                        line.line_no,
+                        line.text
+                    ))
+                    .into(),
+                );
+            }
+        }
+        if let Some(path) = &self.git_mgr.file_history_path {
+            items.push(widget::text::heading(format!("History — {path}")).into());
+            for commit in &self.git_mgr.file_history {
+                items.push(self.git_commit_row(commit));
+            }
+        }
+        widget::container(
+            widget::scrollable(
+                widget::column(items)
+                    .spacing(2)
+                    .padding(8)
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn git_commit_row(&self, commit: &CommitInfo) -> Element<'_, Message> {
+        let mut label = format!(
+            "{} {} — {} ({})",
+            commit.short, commit.subject, commit.author, commit.date
+        );
+        if !commit.decorations.is_empty() {
+            label.push_str(&format!("  [{}]", commit.decorations));
+        }
+        widget::button::text(truncate_middle(&label, 72))
+            .on_press(Message::GitShowCommit(
+                commit.hash.clone(),
+                format!("{} {}", commit.short, commit.subject),
+            ))
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// Right column of the Changes tab: branches, recent
+    /// history, stashes, remotes (compact; full views are
+    /// their own tabs).
+    fn git_right_view(&self) -> Element<'_, Message> {
+        let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading("Branches").into()];
+        if self.git_mgr.branches.is_empty() {
+            items.push(widget::text("No branches yet.").into());
+        }
+        for branch in self.git_mgr.branches.iter().filter(|b| !b.remote) {
+            items.push(self.git_branch_row(branch));
+        }
+        for branch in self.git_mgr.branches.iter().filter(|b| b.remote).take(8) {
+            items.push(self.git_branch_row(branch));
+        }
+        items.push(widget::text::heading("History").into());
+        if self.git_mgr.log.is_empty() {
+            items.push(widget::text("No commits yet.").into());
+        }
+        for commit in self.git_mgr.log.iter().take(8) {
+            items.push(self.git_commit_row(commit));
+        }
+        items.push(widget::text::heading("Stashes").into());
+        items.push(
+            widget::row(vec![
+                widget::text_input("Stash message", self.git_mgr.stash_message.as_str())
+                    .on_input(Message::GitStashMessageChanged)
+                    .width(Length::Fill)
+                    .into(),
+                widget::button::text("Stash")
+                    .on_press_maybe((!self.git_busy).then_some(Message::GitStashPush))
+                    .into(),
+            ])
+            .spacing(4)
+            .into(),
+        );
+        if self.git_mgr.stashes.is_empty() {
+            items.push(widget::text("No stashes.").into());
+        }
+        for stash in &self.git_mgr.stashes {
+            items.push(self.git_stash_row(stash));
+        }
+        items.push(widget::text::heading("Remotes").into());
+        if self.git_mgr.remotes.is_empty() {
+            items.push(widget::text("No remotes — add one in the Remotes tab.").into());
+        }
+        for remote in &self.git_mgr.remotes {
+            items.push(widget::text(format!("{} — {}", remote.name, remote.fetch_url)).into());
+        }
+        widget::container(
+            widget::scrollable(
+                widget::column(items)
+                    .spacing(4)
+                    .padding(8)
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .width(Length::Fill),
+        )
+        .width(Length::Fixed(300.0))
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn git_branch_row(&self, branch: &Branch) -> Element<'_, Message> {
+        let marker = if branch.current { "● " } else { "  " };
+        let mut label = format!("{marker}{}", branch.name);
+        if let Some(up) = &branch.upstream {
+            label.push_str(&format!(" → {up}"));
+        }
+        let mut row_items: Vec<Element<'_, Message>> =
+            vec![widget::button::text(truncate_middle(&label, 34))
+                .on_press_maybe(
+                    (!self.git_busy && !branch.current)
+                        .then_some(Message::GitCheckout(branch.name.clone())),
+                )
+                .width(Length::Fill)
+                .into()];
+        if !branch.remote && !branch.current {
+            row_items.push(
+                widget::button::text("Delete")
+                    .on_press_maybe(
+                        (!self.git_busy)
+                            .then_some(Message::GitDeleteBranch(branch.name.clone(), false)),
+                    )
+                    .into(),
+            );
+            row_items.push(
+                widget::button::text("Force")
+                    .on_press_maybe(
+                        (!self.git_busy)
+                            .then_some(Message::GitDeleteBranch(branch.name.clone(), true)),
+                    )
+                    .into(),
+            );
+        }
+        widget::row(row_items).spacing(4).into()
+    }
+
+    fn git_stash_row(&self, stash: &StashEntry) -> Element<'_, Message> {
+        widget::row(vec![
+            widget::text(truncate_middle(
+                &format!("stash@{{{}}} {}", stash.index, stash.message),
+                30,
+            ))
+            .width(Length::Fill)
+            .into(),
+            widget::button::text("Pop")
+                .on_press_maybe((!self.git_busy).then_some(Message::GitStashPop(stash.index)))
+                .into(),
+            widget::button::text("Apply")
+                .on_press_maybe((!self.git_busy).then_some(Message::GitStashApply(stash.index)))
+                .into(),
+            widget::button::text("Drop")
+                .on_press_maybe((!self.git_busy).then_some(Message::GitStashDrop(stash.index)))
+                .into(),
+        ])
+        .spacing(4)
+        .into()
+    }
+
+    /// History tab: the full log list (decorations included);
+    /// clicking a commit shows its diff in the centre. A clean
+    /// list, not a drawn graph — the floor from the brief.
+    fn git_history_view(&self) -> Element<'_, Message> {
+        let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading("History").into()];
+        if self.git_mgr.log.is_empty() {
+            items.push(widget::text("No commits yet.").into());
+        }
+        for commit in &self.git_mgr.log {
+            items.push(self.git_commit_row(commit));
+        }
+        widget::container(
+            widget::scrollable(
+                widget::column(items)
+                    .spacing(4)
+                    .padding(8)
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .width(Length::Fill),
+        )
+        .width(Length::Fixed(420.0))
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// Branches & Tags tab: create, checkout, delete (confirm
+    /// banner; force is its own explicit button), tags listed
+    /// read-only this round.
+    fn git_branches_view(&self) -> Element<'_, Message> {
+        let mut items: Vec<Element<'_, Message>> = vec![
+            widget::text::heading("Branches").into(),
+            widget::row(vec![
+                widget::text_input("New branch name", self.git_mgr.new_branch.as_str())
+                    .on_input(Message::GitNewBranchChanged)
+                    .on_submit(|_| Message::GitCreateBranch)
+                    .width(Length::Fill)
+                    .into(),
+                widget::button::suggested("Create & checkout")
+                    .on_press_maybe((!self.git_busy).then_some(Message::GitCreateBranch))
+                    .into(),
+            ])
+            .spacing(4)
+            .into(),
+        ];
+        if let Some(notice) = &self.git_notice {
+            items.push(
+                widget::text(notice.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                    .into(),
+            );
+        }
+        items.push(widget::text::heading("Local").into());
+        for branch in self.git_mgr.branches.iter().filter(|b| !b.remote) {
+            items.push(self.git_branch_row(branch));
+        }
+        items.push(widget::text::heading("Remote").into());
+        for branch in self.git_mgr.branches.iter().filter(|b| b.remote) {
+            items.push(self.git_branch_row(branch));
+        }
+        items.push(widget::text::heading("Tags (read-only)").into());
+        if self.git_mgr.tags.is_empty() {
+            items.push(widget::text("No tags.").into());
+        }
+        for tag in &self.git_mgr.tags {
+            items.push(widget::text(tag.clone()).into());
+        }
+        widget::container(
+            widget::scrollable(
+                widget::column(items)
+                    .spacing(4)
+                    .padding(8)
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// Remotes tab: list with fetch/push URLs, add, remove.
+    fn git_remotes_view(&self) -> Element<'_, Message> {
+        let mut items: Vec<Element<'_, Message>> = vec![
+            widget::text::heading("Remotes").into(),
+            widget::row(vec![
+                widget::text_input("Name (origin)", self.git_mgr.remote_name.as_str())
+                    .on_input(Message::GitRemoteNameChanged)
+                    .width(Length::FillPortion(1))
+                    .into(),
+                widget::text_input("URL", self.git_mgr.remote_url.as_str())
+                    .on_input(Message::GitRemoteUrlChanged)
+                    .width(Length::FillPortion(2))
+                    .into(),
+                widget::button::suggested("Add remote")
+                    .on_press_maybe((!self.git_busy).then_some(Message::GitRemoteAdd))
+                    .into(),
+            ])
+            .spacing(4)
+            .into(),
+        ];
+        if let Some(notice) = &self.git_notice {
+            items.push(
+                widget::text(notice.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                    .into(),
+            );
+        }
+        if self.git_mgr.remotes.is_empty() {
+            items.push(widget::text("No remotes configured.").into());
+        }
+        for remote in &self.git_mgr.remotes {
+            items.push(
+                widget::row(vec![
+                    widget::text(format!(
+                        "{} — fetch {} · push {}",
+                        remote.name, remote.fetch_url, remote.push_url
+                    ))
+                    .width(Length::Fill)
+                    .into(),
+                    widget::button::text("Remove")
+                        .on_press_maybe(
+                            (!self.git_busy)
+                                .then_some(Message::GitRemoteRemove(remote.name.clone())),
+                        )
+                        .into(),
+                ])
+                .spacing(4)
+                .into(),
+            );
+        }
+        widget::container(
+            widget::scrollable(
+                widget::column(items)
+                    .spacing(4)
+                    .padding(8)
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// Clone tab: URL, destination, shallow/submodules, real
+    /// `git clone` streamed to Git Output; on success the
+    /// cloned project opens. Works with no project open.
+    fn git_clone_view(&self) -> Element<'_, Message> {
+        let mut items: Vec<Element<'_, Message>> = vec![
+            widget::text::heading("Clone a repository").into(),
+            widget::text("Repository URL").into(),
+            widget::text_input(
+                "https://github.com/you/project.git",
+                self.git_mgr.clone_url.as_str(),
+            )
+            .on_input(Message::GitCloneUrlChanged)
+            .width(Length::Fill)
+            .into(),
+            widget::text("Destination folder (empty = derive from the URL)").into(),
+            widget::text_input("/home/you/project", self.git_mgr.clone_dest.as_str())
+                .on_input(Message::GitCloneDestChanged)
+                .width(Length::Fill)
+                .into(),
+            widget::row(vec![
+                widget::checkbox(self.git_mgr.clone_shallow)
+                    .on_toggle(Message::GitCloneShallowToggled)
+                    .into(),
+                widget::text("Shallow clone (--depth 1)").into(),
+                widget::checkbox(self.git_mgr.clone_submodules)
+                    .on_toggle(Message::GitCloneSubmodulesToggled)
+                    .into(),
+                widget::text("Recurse submodules").into(),
+            ])
+            .spacing(6)
+            .into(),
+            widget::button::suggested(if self.git_busy {
+                "Cloning…"
+            } else {
+                "Clone"
+            })
+            .on_press_maybe((!self.git_busy).then_some(Message::GitCloneStart))
+            .into(),
+            widget::text(
+                "Progress streams to Git Output below. RustyIDE never prompts for or stores credentials — a private repo needs your git credential helper or SSH key already configured; without one, git's own error is shown.",
+            )
+            .into(),
+        ];
+        if let Some(notice) = &self.git_notice {
+            items.push(
+                widget::text(notice.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                    .into(),
+            );
+        }
+        widget::container(
+            widget::scrollable(
+                widget::column(items)
+                    .spacing(6)
+                    .padding(8)
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
         .height(Length::Fill)
         .into()
     }
@@ -4573,11 +7612,22 @@ impl App {
                     .as_ref()
                     .map(|s| s.entries.len())
                     .unwrap_or(0);
-                let label = if changes > 0 {
-                    format!("⎇ {branch} ±{changes}")
-                } else {
-                    format!("⎇ {branch}")
-                };
+                let mut label = format!("⎇ {branch}");
+                if changes > 0 {
+                    label.push_str(&format!(" ±{changes}"));
+                }
+                if let Some(st) = &self.git_status {
+                    if st.ahead > 0 {
+                        label.push_str(&format!(" ↑{}", st.ahead));
+                    }
+                    if st.behind > 0 {
+                        label.push_str(&format!(" ↓{}", st.behind));
+                    }
+                    let conflicts = st.conflicts().len();
+                    if conflicts > 0 {
+                        label.push_str(&format!(" ⚠{conflicts}"));
+                    }
+                }
                 left.push(
                     widget::text(label)
                         .class(cosmic::theme::Text::Color(hex_color(ACCENT_BLUE)))
@@ -5233,6 +8283,12 @@ impl App {
             })
             .on_press(Message::BottomTabSelected(BottomTab::Profile))
             .into(),
+            widget::button::text(format!(
+                "Translations ({})",
+                self.i18n_catalog.current_entries().count()
+            ))
+            .on_press(Message::BottomTabSelected(BottomTab::Translations))
+            .into(),
             widget::button::text("Clear terminal")
                 .on_press(Message::ClearConsole)
                 .into(),
@@ -5672,6 +8728,187 @@ impl App {
                     .width(Length::Fill)
                     .into()
             }
+            BottomTab::Translations => {
+                // Backlog round 7: the translation table.
+                // Source strings come from form texts
+                // (forms/*.form.json + *.form.ron) and
+                // tr!("…")/t!("…") literals in src/ — unmarked
+                // literals are never collected. One editable
+                // column per language; untranslated cells are
+                // marked in Pluto purple (#CF7DFF); obsolete
+                // rows (string vanished) sit at the bottom,
+                // kept with their translations.
+                let mut items: Vec<Element<'_, Message>> = Vec::new();
+                if self.project.is_none() {
+                    items.push(
+                        widget::text(
+                            "No project open — create or open a project first. \
+                             Translations live in the project's i18n/translations.ron.",
+                        )
+                        .into(),
+                    );
+                } else {
+                    if let Some(error) = &self.i18n_error {
+                        items.push(
+                            widget::text(error.clone())
+                                .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                                .into(),
+                        );
+                    }
+                    if let Some(notice) = &self.i18n_notice {
+                        items.push(widget::text(notice.clone()).into());
+                    }
+                    if self.i18n_dirty {
+                        items.push(
+                            widget::text("Unsaved changes — Save translations to keep them.")
+                                .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                                .into(),
+                        );
+                    }
+                    items.push(
+                        widget::row(vec![
+                            widget::button::text("Rescan")
+                                .on_press(Message::TranslationsRescan)
+                                .into(),
+                            widget::button::suggested("Save translations")
+                                .on_press(Message::TranslationsSave)
+                                .into(),
+                            widget::button::text("Generate i18n module")
+                                .on_press(Message::TranslationsGenerate)
+                                .into(),
+                            widget::text_input("es", self.i18n_new_language.as_str())
+                                .on_input(Message::TranslationsNewLanguageChanged)
+                                .on_submit(|_| Message::TranslationsAddLanguage)
+                                .width(Length::Fixed(90.0))
+                                .into(),
+                            widget::button::text("Add language")
+                                .on_press(Message::TranslationsAddLanguage)
+                                .into(),
+                        ])
+                        .spacing(8)
+                        .into(),
+                    );
+                    let languages = self.i18n_catalog.languages.clone();
+                    if self.i18n_catalog.entries.is_empty() {
+                        items.push(
+                            widget::text(
+                                "No translatable strings found. Looked in forms/ \
+                                 (*.form.json control texts, *.form.ron titles/labels) \
+                                 and src/**/*.rs for tr!(\"…\") / t!(\"…\") literals — \
+                                 unmarked string literals are not collected.",
+                            )
+                            .into(),
+                        );
+                    } else if languages.is_empty() {
+                        items.push(
+                            widget::text(
+                                "Add a language above (e.g. es, de, pt-BR) to start \
+                                 translating. Save keeps the table in \
+                                 i18n/translations.ron; Generate writes src/i18n.rs.",
+                            )
+                            .into(),
+                        );
+                    } else {
+                        let summary: Vec<String> = languages
+                            .iter()
+                            .map(|lang| {
+                                format!(
+                                    "{lang}: {} untranslated",
+                                    self.i18n_catalog.untranslated_count(lang)
+                                )
+                            })
+                            .collect();
+                        items.push(widget::text(summary.join(" · ")).into());
+                    }
+                    // Header row: Source | one column per language.
+                    if !self.i18n_catalog.entries.is_empty() {
+                        let mut header: Vec<Element<'_, Message>> =
+                            vec![widget::text::heading("Source")
+                                .width(Length::FillPortion(2))
+                                .into()];
+                        for lang in &languages {
+                            header.push(
+                                widget::text::heading(lang.clone())
+                                    .width(Length::FillPortion(2))
+                                    .into(),
+                            );
+                        }
+                        items.push(widget::row(header).spacing(8).into());
+                    }
+                    const TRANSLATION_ROWS_SHOWN: usize = 200;
+                    let total_rows = self.i18n_catalog.entries.len();
+                    for entry in self
+                        .i18n_catalog
+                        .entries
+                        .iter()
+                        .take(TRANSLATION_ROWS_SHOWN)
+                    {
+                        let mut cells: Vec<Element<'_, Message>> = Vec::new();
+                        let source_label = if entry.obsolete {
+                            format!("{} (obsolete)", entry.source)
+                        } else {
+                            entry.source.clone()
+                        };
+                        let locations = entry.locations.join(", ");
+                        cells.push(
+                            widget::column(vec![
+                                widget::text(source_label).into(),
+                                widget::text(locations).size(11).into(),
+                            ])
+                            .spacing(1)
+                            .width(Length::FillPortion(2))
+                            .into(),
+                        );
+                        for lang in &languages {
+                            let value = entry.translations.get(lang).cloned().unwrap_or_default();
+                            let untranslated = value.trim().is_empty() && !entry.obsolete;
+                            let (source, lang_owned) = (entry.source.clone(), lang.clone());
+                            let input = widget::text_input(
+                                if untranslated { "● untranslated" } else { "" },
+                                value,
+                            )
+                            .on_input(move |v| {
+                                Message::TranslationChanged(source.clone(), lang_owned.clone(), v)
+                            })
+                            .width(Length::Fill);
+                            let cell: Element<'_, Message> = if untranslated {
+                                widget::row(vec![
+                                    widget::text("●")
+                                        .class(cosmic::theme::Text::Color(hex_color(
+                                            HIGHLIGHT_PURPLE,
+                                        )))
+                                        .into(),
+                                    input.into(),
+                                ])
+                                .spacing(4)
+                                .width(Length::FillPortion(2))
+                                .into()
+                            } else {
+                                widget::container(input)
+                                    .width(Length::FillPortion(2))
+                                    .into()
+                            };
+                            cells.push(cell);
+                        }
+                        items.push(widget::row(cells).spacing(8).into());
+                    }
+                    if total_rows > TRANSLATION_ROWS_SHOWN {
+                        items.push(
+                            widget::text(format!(
+                                "…and {} more strings below the first {} \
+                                 (all are saved and generated; the table shows the head).",
+                                total_rows - TRANSLATION_ROWS_SHOWN,
+                                TRANSLATION_ROWS_SHOWN
+                            ))
+                            .into(),
+                        );
+                    }
+                }
+                widget::scrollable(widget::column(items).spacing(4))
+                    .height(Length::Fill)
+                    .width(Length::Fill)
+                    .into()
+            }
         };
         // Bottom panel: a 1/4 share of the main column's height
         // (middle row takes 3/4), never a hard fixed height that
@@ -5971,6 +9208,7 @@ mod tests {
             git_message: String::new(),
             git_busy: false,
             git_rx: None,
+            git_mgr: GitManagerState::default(),
             outline: Vec::new(),
             outline_dirty: false,
             form: None,
@@ -6033,6 +9271,12 @@ mod tests {
             profile_report: None,
             profile_notice: None,
             profile_samples_live: 0,
+            i18n_catalog: Catalog::default(),
+            i18n_dirty: false,
+            i18n_error: None,
+            i18n_notice: None,
+            i18n_new_language: String::new(),
+            db_mgr: DbManagerState::default(),
             dap_stop_deadline: None,
             running: None,
             run_rx: None,
@@ -6155,7 +9399,10 @@ mod tests {
         let _ = app.update(Message::RailGit);
         assert_eq!(app.sidebar, Sidebar::Git);
         assert!(!app.explorer_collapsed);
-        assert_eq!(app.git_error.as_deref(), Some("Open a project first."));
+        assert_eq!(
+            app.git_error.as_deref(),
+            Some("Open a project first — or clone one.")
+        );
         // Clicking it again collapses the column.
         let _ = app.update(Message::RailGit);
         assert!(app.explorer_collapsed);
@@ -6189,6 +9436,9 @@ mod tests {
         app.git_status = Some(GitStatus {
             root: PathBuf::from("/nonexistent-demo"),
             branch: Some("main".to_string()),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
             entries: vec![rustide_core::git::GitEntry {
                 path: "src/main.rs".to_string(),
                 orig_path: None,
@@ -6207,7 +9457,7 @@ mod tests {
     }
 
     #[test]
-    fn git_file_click_opens_file_and_deleted_is_plain() {
+    fn git_open_file_opens_and_deleted_is_plain() {
         let dir =
             std::env::temp_dir().join(format!("rustide-test-gitclick-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6218,12 +9468,15 @@ mod tests {
         app.git_status = Some(GitStatus {
             root: dir.clone(),
             branch: Some("main".to_string()),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
             entries: Vec::new(),
         });
-        let _ = app.update(Message::GitFileClicked("src/main.rs".to_string()));
+        let _ = app.update(Message::GitOpenFile("src/main.rs".to_string()));
         assert_eq!(app.editor_path.as_ref(), Some(&dir.join("src/main.rs")));
         // A deleted path logs plainly and opens nothing.
-        let _ = app.update(Message::GitFileClicked("src/gone.rs".to_string()));
+        let _ = app.update(Message::GitOpenFile("src/gone.rs".to_string()));
         assert_eq!(app.editor_path.as_ref(), Some(&dir.join("src/main.rs")));
         assert!(app
             .console_lines
@@ -6236,45 +9489,99 @@ mod tests {
     fn drain_git_applies_outcomes() {
         let mut app = test_app();
         app.git_message = "done".to_string();
-        let (tx, rx) = std::sync::mpsc::channel::<GitOutcome>();
+        let (tx, rx) = std::sync::mpsc::channel::<GitEvent>();
         app.git_rx = Some(rx);
         app.git_busy = true;
-        tx.send(GitOutcome {
+        // Streamed output lands in the Git Output transcript.
+        tx.send(GitEvent::Output("remote: counting objects".to_string()))
+            .unwrap();
+        tx.send(GitEvent::Done(Box::new(GitOutcome {
             committed: true,
-            result: Ok((
-                Some("[main abc1234] done".to_string()),
-                GitStatus {
-                    root: PathBuf::from("/repo"),
-                    branch: Some("main".to_string()),
-                    entries: Vec::new(),
+            cloned: None,
+            result: Ok(GitData {
+                snapshot: GitSnapshot {
+                    status: GitStatus {
+                        root: PathBuf::from("/repo"),
+                        branch: Some("main".to_string()),
+                        upstream: Some("origin/main".to_string()),
+                        ahead: 1,
+                        behind: 2,
+                        entries: Vec::new(),
+                    },
+                    branches: Vec::new(),
+                    tags: Vec::new(),
+                    log: Vec::new(),
+                    stashes: Vec::new(),
+                    remotes: Vec::new(),
                 },
-            )),
-        })
+                summary: Some("[main abc1234] done".to_string()),
+                diff: None,
+                blame: None,
+                file_history: None,
+            }),
+        })))
         .unwrap();
-        app.drain_git();
+        let _ = app.drain_git();
         assert!(!app.git_busy);
         assert!(app.git_status.as_ref().unwrap().is_clean());
+        assert_eq!(app.git_status.as_ref().unwrap().ahead, 1);
+        assert_eq!(app.git_status.as_ref().unwrap().behind, 2);
         assert!(app.git_message.is_empty());
+        assert!(app
+            .git_mgr
+            .output
+            .iter()
+            .any(|l| l.contains("counting objects")));
         assert!(app
             .console_lines
             .iter()
             .any(|l| l.text.contains("Committed: [main abc1234] done")));
         // Not-a-repo clears the snapshot and explains itself.
-        let (tx, rx) = std::sync::mpsc::channel::<GitOutcome>();
+        let (tx, rx) = std::sync::mpsc::channel::<GitEvent>();
         app.git_rx = Some(rx);
         app.git_busy = true;
-        tx.send(GitOutcome {
+        tx.send(GitEvent::Done(Box::new(GitOutcome {
             committed: false,
+            cloned: None,
             result: Err(GitError::NotARepo),
-        })
+        })))
         .unwrap();
-        app.drain_git();
+        let _ = app.drain_git();
         assert!(app.git_status.is_none());
         assert!(app
             .git_error
             .as_deref()
             .unwrap()
             .contains("Not a git repository"));
+    }
+
+    #[test]
+    fn git_manager_tabs_mode_and_confirm_flow() {
+        let mut app = test_app();
+        assert_eq!(app.git_mgr.tab(), GitTab::Changes);
+        let _ = app.update(Message::GitTabSelected(GitTab::Clone));
+        assert_eq!(app.git_mgr.tab(), GitTab::Clone);
+        let _ = app.update(Message::GitDiffModeSelected(GitDiffMode::Split));
+        assert_eq!(app.git_mgr.diff_mode(), GitDiffMode::Split);
+        // Destructive actions wait for the confirm banner.
+        let _ = app.update(Message::GitDeleteBranch("feature".to_string(), false));
+        assert!(matches!(
+            app.git_mgr.confirm,
+            Some(GitConfirm::DeleteBranch(_, false))
+        ));
+        assert!(!app.git_busy);
+        let _ = app.update(Message::GitConfirmNo);
+        assert!(app.git_mgr.confirm.is_none());
+        assert!(!app.git_busy);
+        // Clone with no URL refuses plainly, git never runs.
+        let _ = app.update(Message::GitCloneStart);
+        assert!(app.git_notice.as_deref().unwrap().contains("URL"));
+        assert!(!app.git_busy);
+        // Invalid branch name refuses plainly.
+        app.git_mgr.new_branch = "bad name".to_string();
+        let _ = app.update(Message::GitCreateBranch);
+        assert!(app.git_notice.as_deref().unwrap().contains("branch"));
+        assert!(!app.git_busy);
     }
 
     #[test]
@@ -6442,5 +9749,221 @@ mod tests {
         app.profile_stop = Some(stop.clone());
         let _ = app.update(Message::Stop);
         assert!(stop.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    // --- Translation manager (backlog round 7) ---
+
+    #[test]
+    fn translations_without_project_are_plain_refusals() {
+        let mut app = test_app();
+        let _ = app.update(Message::TranslationsRescan);
+        assert_eq!(app.bottom_tab, BottomTab::Translations);
+        assert!(app
+            .i18n_notice
+            .as_deref()
+            .unwrap()
+            .contains("No project open"));
+        let _ = app.update(Message::TranslationsSave);
+        assert!(!app.i18n_dirty);
+        let _ = app.update(Message::TranslationsGenerate);
+        assert_eq!(app.bottom_tab, BottomTab::Translations);
+        app.i18n_new_language = "es".to_string();
+        let _ = app.update(Message::TranslationsAddLanguage);
+        assert!(app.i18n_catalog.languages.is_empty());
+    }
+
+    #[test]
+    fn translations_add_language_edit_save_generate() {
+        let dir = std::env::temp_dir().join(format!("rustide-test-i18n-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("forms")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut form = Form::new("FMain", 640, 480);
+        let b = form.add_control(ControlKind::Button, 0, 0).id.clone();
+        form.control_mut(&b).unwrap().text = "Hello".to_string();
+        std::fs::write(dir.join("forms/FMain.form.json"), form.to_json().unwrap()).unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "fn main() { println!(\"{}\", tr!(\"Hello\")); }\n",
+        )
+        .unwrap();
+
+        let mut app = test_app();
+        app.project = Some(Project::new("demo", ProjectKind::Graphical, dir.clone()));
+        let _ = app.update(Message::TranslationsRescan);
+        assert_eq!(app.i18n_catalog.current_entries().count(), 1);
+        assert_eq!(app.i18n_catalog.entries[0].locations.len(), 2);
+
+        app.i18n_new_language = "ES".to_string();
+        let _ = app.update(Message::TranslationsAddLanguage);
+        assert_eq!(app.i18n_catalog.languages, vec!["es"]);
+        assert!(app.i18n_dirty);
+        let _ = app.update(Message::TranslationChanged(
+            "Hello".to_string(),
+            "es".to_string(),
+            "Hola".to_string(),
+        ));
+        assert_eq!(app.i18n_catalog.untranslated_count("es"), 0);
+
+        // Rescan preserves the unsaved edit.
+        let _ = app.update(Message::TranslationsRescan);
+        assert_eq!(
+            app.i18n_catalog.entries[0].translations["es"], "Hola",
+            "rescan must not lose unsaved edits"
+        );
+
+        let _ = app.update(Message::TranslationsGenerate);
+        assert!(!app.i18n_dirty);
+        let saved = i18n::load_catalog(&dir).unwrap();
+        assert_eq!(saved.entries[0].translations["es"], "Hola");
+        let module = std::fs::read_to_string(dir.join("src/i18n.rs")).unwrap();
+        assert!(module.contains(i18n::GENERATED_I18N_MARKER));
+        assert!(module.contains("(\"es\", \"Hello\") => Some(\"Hola\")"));
+        assert!(app
+            .console_lines
+            .iter()
+            .any(|l| l.text.contains("mod i18n;")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translations_malformed_file_blocks_save() {
+        let dir =
+            std::env::temp_dir().join(format!("rustide-test-i18n-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("i18n")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("i18n/translations.ron"), "(languages: [").unwrap();
+        let mut app = test_app();
+        app.project = Some(Project::new("demo", ProjectKind::Graphical, dir.clone()));
+        let _ = app.update(Message::TranslationsRescan);
+        assert!(app.i18n_error.is_some());
+        let _ = app.update(Message::TranslationsSave);
+        // The malformed file is untouched.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("i18n/translations.ron")).unwrap(),
+            "(languages: ["
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn db_manager_create_insert_edit_delete_flow() {
+        let dir = std::env::temp_dir().join(format!("rustide-test-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = test_app();
+
+        // Rail opens the manager; no database yet, refusals plain.
+        let _ = app.update(Message::RailDatabase);
+        assert_eq!(app.sidebar, Sidebar::Database);
+        let _ = app.update(Message::DbRunSql);
+        assert!(app
+            .db_mgr
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("No database open"));
+
+        // Create a database at the typed path.
+        let path = dir.join("app.db");
+        app.db_mgr.path_input = path.display().to_string();
+        let _ = app.update(Message::DbCreatePath);
+        assert!(app.db_mgr.db.is_some(), "error: {:?}", app.db_mgr.error);
+        assert_eq!(app.db_mgr.recents, vec![path.clone()]);
+
+        // Create a table through the form.
+        let _ = app.update(Message::DbToggleCreateTable);
+        app.db_mgr.new_table_name = "people".to_string();
+        let _ = app.update(Message::DbAddColumn);
+        let _ = app.update(Message::DbNewColumnNameChanged(1, "name".to_string()));
+        let _ = app.update(Message::DbNewColumnNotNullToggled(1, true));
+        let _ = app.update(Message::DbCreateTable);
+        assert_eq!(app.db_mgr.selected.as_deref(), Some("people"));
+        assert_eq!(app.db_mgr.page.as_ref().unwrap().total, 0);
+
+        // Insert via the edit strip (empty id auto-assigns).
+        let _ = app.update(Message::DbEditFieldChanged(1, "Joel".to_string()));
+        let _ = app.update(Message::DbInsertRow);
+        let page = app.db_mgr.page.as_ref().unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.rows[0][1], DbValue::Text("Joel".to_string()));
+
+        // Select, edit, save.
+        let _ = app.update(Message::DbSelectRow(0));
+        assert_eq!(app.db_mgr.edit_fields[1].text, "Joel");
+        let _ = app.update(Message::DbEditFieldChanged(1, "Joel H".to_string()));
+        let _ = app.update(Message::DbSaveRow);
+        assert_eq!(
+            app.db_mgr.page.as_ref().unwrap().rows[0][1],
+            DbValue::Text("Joel H".to_string())
+        );
+
+        // Delete needs the confirm banner; No keeps the row.
+        let _ = app.update(Message::DbDeleteRow);
+        assert!(app.db_mgr.confirm.is_some());
+        let _ = app.update(Message::DbConfirmNo);
+        assert_eq!(app.db_mgr.page.as_ref().unwrap().total, 1);
+        let _ = app.update(Message::DbDeleteRow);
+        let _ = app.update(Message::DbConfirmYes);
+        assert_eq!(app.db_mgr.page.as_ref().unwrap().total, 0);
+
+        // SQL box: write + read back, error plain.
+        app.db_mgr.sql_editor =
+            EditorContent::with_text("INSERT INTO people (name) VALUES ('Erin')");
+        let _ = app.update(Message::DbRunSql);
+        assert!(matches!(
+            app.db_mgr.query_result,
+            Some(QueryOutcome::Changed {
+                rows_affected: 1,
+                ..
+            })
+        ));
+        assert_eq!(app.db_mgr.page.as_ref().unwrap().total, 1);
+        app.db_mgr.sql_editor = EditorContent::with_text("SELECT name FROM people");
+        let _ = app.update(Message::DbRunSql);
+        assert!(matches!(
+            app.db_mgr.query_result,
+            Some(QueryOutcome::Rows { .. })
+        ));
+        app.db_mgr.sql_editor = EditorContent::with_text("SELECT nope FROM people");
+        let _ = app.update(Message::DbRunSql);
+        assert!(app.db_mgr.error.as_deref().unwrap_or("").contains("nope"));
+
+        // Drop needs confirm naming the row count; then close.
+        let _ = app.update(Message::DbDropObject("people".to_string()));
+        let prompt = app.db_mgr.confirm.as_ref().unwrap().prompt();
+        assert!(
+            prompt.contains("people") && prompt.contains("1 row"),
+            "{prompt}"
+        );
+        let _ = app.update(Message::DbConfirmYes);
+        assert!(app.db_mgr.schema.is_empty());
+        let _ = app.update(Message::DbClose);
+        assert!(app.db_mgr.db.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_manager_failed_open_keeps_previous_database() {
+        let dir = std::env::temp_dir().join(format!("rustide-test-db-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = test_app();
+        app.db_mgr.path_input = dir.join("good.db").display().to_string();
+        let _ = app.update(Message::DbCreatePath);
+        assert!(app.db_mgr.db.is_some());
+        // A not-a-database file refuses and the good one stays open.
+        let bad = dir.join("bad.db");
+        std::fs::write(&bad, b"not a database").unwrap();
+        app.db_mgr.path_input = bad.display().to_string();
+        let _ = app.update(Message::DbOpenPath);
+        assert!(app.db_mgr.db.is_some(), "previous database kept");
+        assert!(app
+            .db_mgr
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("not a SQLite database"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

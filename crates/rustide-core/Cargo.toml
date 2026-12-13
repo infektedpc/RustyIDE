@@ -10,7 +10,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # v5 tree schema + codegen (Milestone 1). No GUI deps in this crate.
 ron = "0.8"
-syn = { version = "2", features = ["full", "visit-mut", "extra-traits"] }
+syn = { version = "2", features = ["full", "visit", "visit-mut", "extra-traits"] }
 quote = "1"
 # span-locations: the AST injector (Milestone 4) splices the
 # formatted match back into the original source at the match
@@ -21,3 +21,9 @@ prettyplease = "0.2"
 [target.'cfg(unix)'.dependencies]
 # killpg for process-group termination in the runner (Milestone 4).
 libc = "0.2"
+
+# DB manager (backlog round 8): SQLite via rusqlite with the
+# bundled C library, so no system sqlite3 install is needed.
+# "hooks" is for the progress handler that stops a runaway
+# query from the SQL box after a deadline.
+rusqlite = { version = "0.38", features = ["bundled", "hooks"] }
