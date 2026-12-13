@@ -110,8 +110,11 @@ pub struct Settings {
     /// Breadcrumb line above the code editor.
     #[serde(default = "default_true")]
     pub show_breadcrumbs: bool,
-    /// Open the designer window at startup (the Designer
-    /// button / rail icon opens it either way).
+    /// Retired (Erin, 2026-12-13): the designer always starts
+    /// docked in the main window — one window at launch —
+    /// whatever this says. Kept in the struct so existing
+    /// settings files still load and round-trip unchanged;
+    /// nothing reads it.
     #[serde(default = "default_true")]
     pub open_designer_on_startup: bool,
     /// Snap designer placement/dragging to the 20-unit
@@ -402,6 +405,9 @@ mod tests {
         assert!(loaded.show_bottom_panel);
         assert!(loaded.show_outline);
         assert!(loaded.show_breadcrumbs);
+        // Retired field: still defaults/loads for RON
+        // compatibility, but nothing reads it — the designer
+        // always starts docked (one window at launch).
         assert!(loaded.open_designer_on_startup);
         assert!(!loaded.designer_grid_snap);
         assert!(loaded.db_recents.is_empty());

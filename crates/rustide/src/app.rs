@@ -1,15 +1,23 @@
 //! RustyIDE main window: a Gambas-style visual Rust IDE, in the
-//! two-window layout of Joel's interface mockup (2026-12-10).
+//! layout of Joel's interface mockup (2026-12-10), refined by
+//! Erin (2026-12-13): one window at launch, designer docked in.
 //!
-//! * main window (code) — header bar with RustyIDE + menu buttons
-//!   and file tabs, left icon rail, Explorer tree + Outline,
-//!   centre code editor with breadcrumbs, bottom
+//! * main window — header bar with RustyIDE + menu buttons and
+//!   code file tabs, left icon rail, Explorer tree + Outline
+//!   (auto-collapsed while the designer is docked), centre code
+//!   editor with breadcrumbs, designer pane docked on the right
+//!   (its own header row: "Designer" + form tabs + "+" + pop-out;
+//!   Toolbox left, canvas centre, Properties right), bottom
 //!   Terminal | Tasks | Breakpoints | Problems | Debug panel,
 //!   status bar (branch, diagnostics, rust-analyzer, Ln/Col)
-//! * designer window — its own window (libcosmic multi-window):
-//!   form tabs in the title row, Toolbox left, canvas centre
-//!   (absolute Canvas or flex tree preview), Properties right,
-//!   designer status bar. Closing it never quits the IDE.
+//! * designer popped out — its own client-decorated window
+//!   (libcosmic multi-window): the form tabs + "+" live in
+//!   its title bar row itself, same row as the "Designer"
+//!   heading and the window controls (Erin, 2026-12-13).
+//!   Popping it back in (Designer button / rail / View menu,
+//!   the title bar's pop-in button, or its close control)
+//!   docks it again; closing it never quits the IDE and
+//!   never hides it.
 //!
 //! The GUI cannot run in the sandbox (no Wayland compositor); it is
 //! verified by build / test / clippy / fmt plus the headless core
@@ -103,6 +111,11 @@ const CONSOLE_CAP_LINES: usize = 500;
 const LSP_DIAGNOSTICS_CAP: usize = 200;
 /// Width of the left icon rail in the code window (mockup).
 const ICON_RAIL_WIDTH: f32 = 48.0;
+/// Docked designer side columns: narrower than the popped-out
+/// window's 230/260 (`SIDE_LEFT_WIDTH`/`SIDE_RIGHT_WIDTH`) so
+/// code + Toolbox + canvas + Properties share one window.
+const DOCKED_TOOLBOX_WIDTH: f32 = 160.0;
+const DOCKED_PROPERTIES_WIDTH: f32 = 200.0;
 /// Dotted-grid spacing on the designer canvas, in form units.
 const GRID_SPACING: f32 = 20.0;
 /// Cap on the outline recompute: a file bigger than this keeps
@@ -240,17 +253,25 @@ fn palette_srgba(hex: &str) -> cosmic::cosmic_theme::palette::Srgba {
     cosmic::cosmic_theme::palette::Srgba::new(c.r, c.g, c.b, 1.0)
 }
 
-/// The libcosmic theme for a Settings theme choice. Pluto
-/// Dark is libcosmic's own dark theme untouched — the exact
-/// current look. The other three are real custom themes
-/// built from the palette (background / containers / accent
-/// / text tint), so every libcosmic widget in both windows —
-/// header, dialogs, editor, buttons — follows the choice.
+/// The libcosmic theme for a Settings theme choice. Every
+/// theme — Pluto Dark included (Stage 4, Erin 2026-12-13:
+/// the header/window chrome must be Pluto too, not libcosmic
+/// stock dark) — is a real custom theme built from the
+/// palette (background / containers / accent / text tint),
+/// so every libcosmic widget in both windows — header,
+/// dialogs, editor, buttons — follows the choice.
 /// App-painted surfaces use the palette roles directly.
+///
+/// The builder has no hover slot (it derives hover as a
+/// translucent neutral overlay), so the exact palette
+/// `hover` colour is written into the built theme's public
+/// neutral-button components afterwards: standard, text,
+/// icon, list and link buttons hover flat Pluto `#434343`.
+/// Coloured components (accent/success/destructive/warning)
+/// keep their derived hovers; container components are
+/// crate-private in cosmic-theme and keep the derived
+/// overlay.
 fn cosmic_theme_for(theme: ThemeId) -> cosmic::Theme {
-    if theme == ThemeId::PlutoDark {
-        return cosmic::Theme::dark();
-    }
     let palette = theme.palette();
     let mut builder = match theme {
         ThemeId::PlutoLight => cosmic::cosmic_theme::ThemeBuilder::light(),
@@ -263,7 +284,14 @@ fn cosmic_theme_for(theme: ThemeId) -> cosmic::Theme {
     .text_tint(palette_srgb(palette.text))
     .neutral_tint(palette_srgb(palette.muted_text));
     builder.secondary_container_bg = Some(palette_srgba(palette.surface_alt));
-    cosmic::Theme::custom(Arc::new(builder.build()))
+    let mut built = builder.build();
+    let hover = palette_srgba(palette.hover);
+    built.button.hover = hover;
+    built.text_button.hover = hover;
+    built.icon_button.hover = hover;
+    built.list_button.hover = hover;
+    built.link_button.hover = hover;
+    cosmic::Theme::custom(Arc::new(built))
 }
 
 /// Snap a form coordinate to the dotted grid when the
@@ -281,15 +309,73 @@ fn snap_to_grid(value: f32, snap: bool) -> f32 {
     }
 }
 
-/// Which designer the designer window shows. `Form(i)` is the
+/// Which designer the designer (docked pane or popped window) shows. `Form(i)` is the
 /// i-th opened `.form.json` (v4 absolute canvas); `Flex` is the
-/// v5 tree-schema preview. The designer window's tab row switches
+/// v5 tree-schema preview. The designer header's tab row switches
 /// this. The old Design/Code centre tabs are gone: the main
 /// window is always the code window now (UI restyle round).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesignerActive {
     Form(usize),
     Flex,
+}
+
+/// Where the designer lives (Erin, 2026-12-13): docked in the
+/// main window at launch — one window — or popped out into its
+/// own window. The Designer header button, the rail icon and
+/// View > Designer Window all toggle this; the popped window's
+/// own close control pops it back in, never hides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesignerPlacement {
+    Docked,
+    PoppedOut,
+}
+
+/// What the designer "+" menu creates (Erin, 2026-12-13):
+/// another window form or a dialog form. The form model has
+/// no kind field — a dialog is name + smaller size only, no
+/// schema change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewFormKind {
+    Window,
+    Dialog,
+}
+
+impl NewFormKind {
+    /// File/form name stem: `Window1.form.json`,
+    /// `Dialog1.form.json`, numbered per kind from 1.
+    fn stem(self) -> &'static str {
+        match self {
+            NewFormKind::Window => "Window",
+            NewFormKind::Dialog => "Dialog",
+        }
+    }
+
+    /// Canvas size of a fresh form of this kind.
+    fn size(self) -> (u32, u32) {
+        match self {
+            NewFormKind::Window => (640, 480),
+            NewFormKind::Dialog => (420, 300),
+        }
+    }
+}
+
+/// What the code-tab "+" menu creates (Erin, 2026-12-13): a
+/// Rust file or a plain text file, `untitled.rs` /
+/// `untitled.txt`, first unnumbered then 2, 3, …
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewFileKind {
+    Rust,
+    Text,
+}
+
+impl NewFileKind {
+    fn extension(self) -> &'static str {
+        match self {
+            NewFileKind::Rust => "rs",
+            NewFileKind::Text => "txt",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -954,7 +1040,6 @@ enum MenuAction {
     ViewOutline(bool),
     ViewBreadcrumbs(bool),
     ViewGridSnap(bool),
-    ViewDesignerAtStartup(bool),
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -993,9 +1078,6 @@ impl cosmic::widget::menu::action::MenuAction for MenuAction {
             MenuAction::ViewOutline(value) => Message::SettingsShowOutlineToggled(*value),
             MenuAction::ViewBreadcrumbs(value) => Message::SettingsShowBreadcrumbsToggled(*value),
             MenuAction::ViewGridSnap(value) => Message::SettingsGridSnapToggled(*value),
-            MenuAction::ViewDesignerAtStartup(value) => {
-                Message::SettingsOpenDesignerOnStartupToggled(*value)
-            }
             MenuAction::ZoomIn => Message::ViewZoomIn,
             MenuAction::ZoomOut => Message::ViewZoomOut,
             MenuAction::ZoomReset => Message::ViewZoomReset,
@@ -1142,19 +1224,47 @@ pub enum Message {
     // Project browser / tabs.
     TreeFileClicked(PathBuf),
     BottomTabSelected(BottomTab),
-    // Designer window (UI restyle round): the designer lives in
-    // its own window (libcosmic multi-window). Closing it never
-    // quits the IDE — only the main window's close does that.
+    // Designer placement (Erin, 2026-12-13): docked in the
+    // main window at launch, popped out to its own window
+    // (libcosmic multi-window) and back in again. Closing the
+    // popped window pops it back in — never quits the IDE,
+    // never hides the designer.
     ToggleDesignerWindow,
     DesignerWindowOpened(window::Id),
     DesignerWindowClosed(window::Id),
     DesignerTabSelected(DesignerActive),
-    /// Create a new empty form (Designer window "+" tab).
-    DesignerNewForm,
+    /// The designer "+" button: open/close its add menu
+    /// (New window form / New dialog form).
+    ToggleDesignerAddMenu,
+    /// Close the designer add menu without creating anything
+    /// (popover outside-click; Escape closes it too).
+    CloseDesignerAddMenu,
+    /// Create a new empty form of this kind (designer add
+    /// menu item); closes the menu.
+    DesignerNewForm(NewFormKind),
+    /// Popped designer title bar controls (client-decorated
+    /// window, Erin 2026-12-13): drag moves the window,
+    /// maximise/minimise act on it, close pops the designer
+    /// back into the main window — never hides, never quits.
+    DesignerWindowDrag,
+    DesignerWindowToggleMaximize,
+    DesignerWindowMinimize,
+    DesignerWindowCloseRequested,
     // File tabs in the main window's header bar.
     FileTabSelected(PathBuf),
-    /// Create a new empty `.rs` file (header "+" tab).
-    NewFileTab,
+    /// Close a code tab (the × on an inactive tab). A clean
+    /// tab closes; a dirty tab is selected instead, so its
+    /// unsaved text is never lost without a confirm dialog.
+    FileTabClosed(PathBuf),
+    /// The code-tab "+" button: open/close its add menu
+    /// (New Rust file / New text file).
+    ToggleFileAddMenu,
+    /// Close the code-tab add menu without creating anything
+    /// (popover outside-click; Escape closes it too).
+    CloseFileAddMenu,
+    /// Create a new empty file of this kind (code-tab add
+    /// menu item); closes the menu.
+    NewFileTab(NewFileKind),
     /// Icon rail: show the Explorer (or collapse it when it is
     /// already the visible panel).
     RailFiles,
@@ -1213,7 +1323,6 @@ pub enum Message {
     SettingsShowBottomPanelToggled(bool),
     SettingsShowOutlineToggled(bool),
     SettingsShowBreadcrumbsToggled(bool),
-    SettingsOpenDesignerOnStartupToggled(bool),
     SettingsGridSnapToggled(bool),
     SettingsShowToolboxToggled(bool),
     SettingsShowPropertiesToggled(bool),
@@ -2461,15 +2570,32 @@ pub struct App {
     project: Option<Project>,
     tree: Vec<PathBuf>,
     bottom_tab: BottomTab,
-    // Designer window (UI restyle round): the designer lives in
-    // its own window (libcosmic multi-window, see
-    // `view_window`). `designer_form_tabs` are the `.form.json`
-    // files opened in it, in tab order; `designer_active`
-    // picks the visible one. Closing the window clears
-    // `designer_window` only — the IDE keeps running.
+    // Designer placement (Erin, 2026-12-13): docked in the
+    // main window at launch (`DesignerPlacement::Docked`, the
+    // default), or popped out to its own window
+    // (`designer_window`, see `view_window`). Closing the
+    // popped window docks it again — the IDE keeps running
+    // and the designer stays visible. `designer_form_tabs`
+    // are the `.form.json` files opened in it, in tab order;
+    // `designer_active` picks the visible one.
+    // `designer_focused` routes designer keyboard shortcuts
+    // while docked (set by designer interactions, cleared by
+    // code-tab/editor/Explorer interaction).
+    // `explorer_collapsed_before_dock` is the Explorer state
+    // to restore on pop-out (docking auto-collapses it).
+    designer_placement: DesignerPlacement,
     designer_window: Option<window::Id>,
+    designer_focused: bool,
+    explorer_collapsed_before_dock: bool,
     designer_form_tabs: Vec<PathBuf>,
     designer_active: DesignerActive,
+    /// The designer "+" add menu (New window form / New
+    /// dialog form) is open. One bool, whichever host shows
+    /// the tab bar (docked pane header / popped title bar).
+    designer_add_menu_open: bool,
+    /// The code-tab "+" add menu (New Rust file / New text
+    /// file) is open, in the main window's title bar.
+    file_add_menu_open: bool,
     // Editor file tabs (UI restyle round): every file opened in
     // the code window, in tab order (shown in the header bar).
     // `file_texts` stashes the text + dirty flag of the files
@@ -5481,31 +5607,65 @@ impl App {
     /// start the rust-analyzer client for it (Milestone 4).
     /// Returns the task driving the async LSP spawn — callers
     /// must return it from `update()`.
-    /// Settings for the designer window: a real server-decorated
-    /// window (the main window is the client-decorated one), big
-    /// enough for toolbox + canvas + properties. Crucially,
+    /// Settings for the designer window: client-decorated
+    /// (`decorations: false`, Erin 2026-12-13) so our
+    /// `widget::header_bar()` IS its title bar — "Designer" +
+    /// form tabs + "+" in the title bar row itself, window
+    /// controls appended by the header bar. Big enough for
+    /// toolbox + canvas + properties. Crucially,
     /// `exit_on_close_request` is false: closing the designer
     /// must never quit the IDE (the main window keeps the
-    /// default, which exits on close).
+    /// default, which exits on close); the close control pops
+    /// it back into the main window instead.
     fn designer_window_settings() -> window::Settings {
         window::Settings {
             size: Size::new(1100.0, 750.0),
             min_size: Some(Size::new(640.0, 400.0)),
+            decorations: false,
             exit_on_close_request: false,
             ..Default::default()
         }
     }
 
-    /// Open the designer window if it is closed; return the task
-    /// that reports back when it opens (none when it is already
-    /// open — the Designer button then focuses it instead).
+    /// Pop the designer out into its own window if it is
+    /// docked; return the task that reports back when it
+    /// opens. Already popped out: no-op (the id is set once,
+    /// here, synchronously — `DesignerWindowOpened` only
+    /// confirms it). Popping out restores the Explorer state
+    /// from before docking, unless the user already expanded
+    /// it by hand while docked.
     fn ensure_designer_window(&mut self) -> Task<Message> {
         if self.designer_window.is_some() {
+            self.designer_placement = DesignerPlacement::PoppedOut;
             return Task::none();
         }
+        self.designer_add_menu_open = false;
         let (id, spawn) = window::open(Self::designer_window_settings());
         self.designer_window = Some(id);
+        self.designer_placement = DesignerPlacement::PoppedOut;
+        self.designer_focused = true;
+        if self.explorer_collapsed {
+            self.explorer_collapsed = self.explorer_collapsed_before_dock;
+        }
         spawn.map(|id| cosmic::Action::App(Message::DesignerWindowOpened(id)))
+    }
+
+    /// Dock the designer back into the main window: placement
+    /// flips immediately and the window id is cleared, so the
+    /// `DesignerWindowClosed` that follows a programmatic
+    /// `window::close` is a no-op. Docking auto-collapses the
+    /// Explorer (its state is restored on pop-out) so code +
+    /// designer share the window. Designer keyboard focus is
+    /// dropped until the user clicks into the docked pane.
+    fn dock_designer(&mut self) {
+        if self.designer_placement != DesignerPlacement::Docked {
+            self.explorer_collapsed_before_dock = self.explorer_collapsed;
+        }
+        self.designer_placement = DesignerPlacement::Docked;
+        self.designer_window = None;
+        self.designer_focused = false;
+        self.designer_add_menu_open = false;
+        self.explorer_collapsed = true;
     }
 
     /// Recompute the Explorer outline + breadcrumbs from the
@@ -5544,13 +5704,16 @@ impl App {
         }
     }
 
-    /// Create a new empty form (Designer window "+" tab): the
-    /// next free `Form<N>.form.json` in the project's `forms/`
-    /// dir (or the project root), written to disk right away so
-    /// it shows in the Explorer, then opened in the designer.
-    /// The "+" is an explicit create action, so writing the
-    /// empty file immediately is the action — not a surprise.
-    fn create_new_form(&mut self) {
+    /// Create a new empty form (designer "+" add menu): the
+    /// next free `Window<N>.form.json` / `Dialog<N>.form.json`
+    /// (numbered per kind from 1) in the project's `forms/`
+    /// dir (or the project root), written to disk right away
+    /// so it shows in the Explorer, then opened in the
+    /// designer. The menu pick is an explicit create action,
+    /// so writing the empty file immediately is the action —
+    /// not a surprise. A dialog differs only in name + size
+    /// (420×300 vs 640×480); the form model has no kind.
+    fn create_new_form(&mut self, kind: NewFormKind) {
         let Some(project) = self.project.clone() else {
             self.log("Open a project first, then create a form.");
             return;
@@ -5563,9 +5726,9 @@ impl App {
                 project.path.clone()
             }
         };
-        let mut n = 2;
+        let mut n = 1;
         let (name, path) = loop {
-            let name = format!("Form{n}");
+            let name = format!("{}{n}", kind.stem());
             let path = dir.join(format!("{name}.form.json"));
             // The file is written to disk immediately on create,
             // so existence is the dedup: a second "+" takes the
@@ -5575,13 +5738,16 @@ impl App {
             }
             n += 1;
         };
-        let form = Form::new(name.clone(), 640, 480);
+        let (width, height) = kind.size();
+        let form = Form::new(name.clone(), width, height);
         match form.to_json() {
             Ok(json) => match fs::write(&path, json) {
                 Ok(()) => {
                     self.tree = project.tree_files();
+                    // Load into the designer wherever it lives
+                    // (docked pane or popped window) — creating
+                    // a form never changes the placement.
                     self.load_form(&path);
-                    let _ = self.ensure_designer_window();
                     self.log(format!("Created form {}", path.display()));
                 }
                 Err(e) => self.log(format!("Cannot create form {}: {e}", path.display())),
@@ -5590,36 +5756,40 @@ impl App {
         }
     }
 
-    /// Create a new empty `.rs` file (header "+" tab): the next
-    /// free `untitled<N>.rs` in `src/` (or the project root).
-    /// The file is NOT written to disk yet — the tab holds an
-    /// empty in-memory buffer, dirty, and Save writes it. The
-    /// Explorer gains it on save (see `save_code`).
-    fn create_new_file(&mut self) {
+    /// Create a new empty file (code-tab "+" add menu): the
+    /// next free `untitled.rs` / `untitled.txt` — first
+    /// unnumbered, then `untitled2.…`, `untitled3.…` — Rust
+    /// files in `src/` (or the project root), text files in
+    /// the project root. The file is NOT written to disk yet
+    /// — the tab holds an empty in-memory buffer, dirty, and
+    /// Save writes it. The Explorer gains it on save (see
+    /// `save_code`).
+    fn create_new_file(&mut self, kind: NewFileKind) {
         let Some(project) = self.project.clone() else {
             self.log("Open a project first, then create a file.");
             return;
         };
+        let ext = kind.extension();
         let dir = {
             let src = project.path.join("src");
-            if src.is_dir() {
+            if kind == NewFileKind::Rust && src.is_dir() {
                 src
             } else {
                 project.path.clone()
             }
         };
-        let mut n = 0;
+        let mut n = 1;
         let path = loop {
-            let name = if n == 0 {
-                "untitled.rs".to_string()
+            let name = if n == 1 {
+                format!("untitled.{ext}")
             } else {
-                format!("untitled{n}.rs")
+                format!("untitled{n}.{ext}")
             };
             let candidate = dir.join(&name);
             if !candidate.exists() && !self.open_files.contains(&candidate) {
                 break candidate;
             }
-            n += 1;
+            n = if n == 1 { 2 } else { n + 1 };
         };
         self.stash_editor();
         self.editor = EditorContent::new();
@@ -5633,8 +5803,10 @@ impl App {
         // Tell rust-analyzer about the new buffer, if it is
         // running, so completions/diagnostics cover it without
         // a restart. (An unsaved file has no disk copy, so the
-        // watched-files helper cannot didOpen it.)
-        if self.lsp_outbound.is_some() {
+        // watched-files helper cannot didOpen it.) Rust only:
+        // `did_open_params` hardcodes languageId "rust", so a
+        // text file must not be announced to rust-analyzer.
+        if kind == NewFileKind::Rust && self.lsp_outbound.is_some() {
             self.lsp_send(crate::lsp::notification_json(
                 "textDocument/didOpen",
                 crate::lsp::did_open_params(&crate::lsp::file_uri(&path), ""),
@@ -5646,6 +5818,53 @@ impl App {
             "New file {} — Save writes it to disk.",
             path.display()
         ));
+    }
+
+    /// Close a code tab (the × on an inactive tab). A clean
+    /// tab just closes. A dirty tab is NOT closed — it is
+    /// selected instead, dirty dot showing, so unsaved text
+    /// is never lost and no confirm dialog is needed. Closing
+    /// the active tab (only reachable clean, via a future ×
+    /// or programmatically) activates the neighbour that
+    /// slides into its place, else the previous tab, else no
+    /// file.
+    fn close_file_tab(&mut self, path: &PathBuf) {
+        let Some(idx) = self.open_files.iter().position(|p| p == path) else {
+            return;
+        };
+        let active = self.editor_path.as_ref() == Some(path);
+        let dirty = if active {
+            self.editor_dirty
+        } else {
+            self.file_texts.get(path).map(|(_, d)| *d).unwrap_or(false)
+        };
+        if dirty {
+            if !active {
+                self.load_code_file(path);
+            }
+            return;
+        }
+        self.open_files.remove(idx);
+        self.file_texts.remove(path);
+        if active {
+            // Clear the active slot first, or `load_code_file`
+            // would stash the just-closed file back.
+            self.editor = EditorContent::new();
+            self.editor_path = None;
+            self.editor_dirty = false;
+            self.outline.clear();
+            self.outline_dirty = false;
+            let neighbour = self
+                .open_files
+                .get(idx)
+                .or_else(|| self.open_files.last())
+                .cloned();
+            match neighbour {
+                Some(next) => self.load_code_file(&next),
+                None => self.rescan_tasks(),
+            }
+        }
+        self.log(format!("Closed {}", path.display()));
     }
 
     fn open_project(&mut self, path: PathBuf) -> Task<Message> {
@@ -5679,7 +5898,15 @@ impl App {
         self.designer_active = DesignerActive::Flex;
         self.outline.clear();
         self.outline_dirty = false;
-        self.explorer_collapsed = false;
+        // Docked designer auto-collapses the Explorer (also at
+        // startup, where `init` opens the demo project);
+        // popped out, a new project expands it as before.
+        if self.designer_placement == DesignerPlacement::Docked {
+            self.explorer_collapsed_before_dock = false;
+            self.explorer_collapsed = true;
+        } else {
+            self.explorer_collapsed = false;
+        }
         self.form = None;
         self.form_path = None;
         self.form_dirty = false;
@@ -5871,7 +6098,12 @@ impl App {
         key: keyboard::Key,
         modifiers: keyboard::Modifiers,
     ) -> Task<Message> {
-        let in_designer = Some(id) == self.designer_window;
+        // Designer shortcuts fire in the popped-out designer
+        // window, or while docked only after a designer
+        // interaction focused the pane (code-tab/editor/
+        // Explorer interaction clears that focus).
+        let in_designer = Some(id) == self.designer_window
+            || (self.designer_placement == DesignerPlacement::Docked && self.designer_focused);
         let dialog_open = self.show_settings_dialog
             || self.show_new_dialog
             || self.show_quit_dialog
@@ -5914,7 +6146,15 @@ impl App {
                     }
                 }
             }
-            // Escape: completion panel first, then Find bar.
+            // Escape: an open "+" add menu first (mockup:
+            // Escape closes the menu), then completion panel,
+            // then Find bar.
+            keyboard::Key::Named(keyboard::key::Named::Escape)
+                if self.designer_add_menu_open || self.file_add_menu_open =>
+            {
+                self.designer_add_menu_open = false;
+                self.file_add_menu_open = false;
+            }
             keyboard::Key::Named(keyboard::key::Named::Escape) if self.completion_open => {
                 self.completion_dismiss();
             }
@@ -5937,7 +6177,7 @@ impl App {
                 });
             }
             keyboard::Key::Character(c) if modifiers.command() && in_designer => {
-                // Flex undo/redo in the designer window.
+                // Flex undo/redo in the designer.
                 if self.designer_active == DesignerActive::Flex {
                     let changed = if c.as_str() == "z" && !modifiers.shift() {
                         self.flex_history.undo(&mut self.flex_schema.root)
@@ -6743,7 +6983,7 @@ impl App {
             menu::Item::Divider,
             check(
                 "Designer Window",
-                self.designer_window.is_some(),
+                self.designer_placement == DesignerPlacement::PoppedOut,
                 MenuAction::ViewDesigner,
             ),
             check(
@@ -6760,11 +7000,6 @@ impl App {
                 "Grid Snap",
                 settings.designer_grid_snap,
                 MenuAction::ViewGridSnap(!settings.designer_grid_snap),
-            ),
-            check(
-                "Designer at Startup",
-                settings.open_designer_on_startup,
-                MenuAction::ViewDesignerAtStartup(!settings.open_designer_on_startup),
             ),
             menu::Item::Divider,
             check(
@@ -7308,12 +7543,19 @@ impl Application for App {
             project: None,
             tree: Vec::new(),
             bottom_tab: BottomTab::Console,
+            designer_placement: DesignerPlacement::Docked,
             designer_window: None,
+            designer_focused: false,
+            explorer_collapsed_before_dock: false,
             designer_form_tabs: Vec::new(),
             designer_active: DesignerActive::Flex,
+            designer_add_menu_open: false,
+            file_add_menu_open: false,
             open_files: Vec::new(),
             file_texts: HashMap::new(),
-            explorer_collapsed: false,
+            // Docked at launch: Explorer auto-collapsed,
+            // restored on pop-out.
+            explorer_collapsed: true,
             sidebar: Sidebar::Explorer,
             git_status: None,
             git_error: None,
@@ -7467,27 +7709,17 @@ impl Application for App {
             app.log("No project open. Use New Project or Open Folder.");
             Task::none()
         };
-        // The designer opens in its own window at startup, like
-        // the mockup's two windows side by side (and like
-        // rv64-emu-gui's display window): `window::open` returns
-        // the id right away, the task reports back when the
-        // window actually opens, and the title is set then (see
-        // `DesignerWindowOpened`). Closing it never quits the
-        // IDE — see `DesignerWindowClosed`.
-        // Designer window at startup unless Settings says
-        // otherwise; the Designer header button / rail icon
-        // still opens it any time.
-        let mut tasks = vec![
+        // One window at launch (Erin, 2026-12-13): the
+        // designer starts docked in the main window's right
+        // pane, whatever any saved settings say — the old
+        // `open_designer_on_startup` field is kept in the
+        // settings file for compatibility but ignored. The
+        // Designer header button / rail icon / View menu pops
+        // it out to its own window and back in again.
+        let tasks = vec![
             cosmic::command::set_theme(cosmic_theme_for(app.settings.theme)),
             lsp_task,
         ];
-        if app.settings.open_designer_on_startup {
-            let (designer_id, spawn_designer) = window::open(Self::designer_window_settings());
-            app.designer_window = Some(designer_id);
-            tasks.push(
-                spawn_designer.map(|id| cosmic::Action::App(Message::DesignerWindowOpened(id))),
-            );
-        }
         (app, Task::batch(tasks))
     }
 
@@ -7496,9 +7728,11 @@ impl Application for App {
             cosmic::iced::time::every(Duration::from_millis(100)).map(|_| Message::Poll),
             // Key events carry the window they came from
             // (`listen_with`): designer shortcuts (Delete,
-            // Ctrl+Z/Y) only fire in the designer window, so
-            // typing in the main window can never delete a
-            // control or undo a form edit by accident. Only
+            // Ctrl+Z/Y) only fire in the popped-out designer
+            // window, or docked after a designer interaction
+            // focused the pane, so typing in the editor can
+            // never delete a control or undo a form edit by
+            // accident. Only
             // Ignored events are delivered (like `listen()`):
             // keys a widget already handled — typing in the
             // editor, its own Ctrl+Z — must not also reach the
@@ -7507,10 +7741,10 @@ impl Application for App {
                 event::Status::Ignored => Some(Message::IcedEvent(id, Box::new(event))),
                 event::Status::Captured => None,
             }),
-            // Window close events: only the designer window's
-            // close matters here (it clears `designer_window` so
-            // the Designer button can reopen it); the main
-            // window's close exits the app by default.
+            // Window close events: only the popped-out
+            // designer window's close matters here (it docks
+            // the designer back into the main window); the
+            // main window's close exits the app by default.
             window::close_events().map(Message::DesignerWindowClosed),
         ])
     }
@@ -7536,10 +7770,14 @@ impl Application for App {
         // Mockup right side: Build/Debug/Package/Designer,
         // then the single Run/Stop toggle. libcosmic appends
         // window controls after these.
+        // Designer is the pop-out/pop-in toggle: pressed
+        // (standard) while popped out, plain text while
+        // docked — same pressed language as the code tabs.
+        let designer_popped = self.designer_placement == DesignerPlacement::PoppedOut;
         let mut items: Vec<Element<'_, Message>> = Self::header_end_items()
             .into_iter()
             .map(|(label, message)| {
-                let button = if label == "Designer" {
+                let button = if label == "Designer" && designer_popped {
                     widget::button::standard(label)
                 } else {
                     widget::button::text(label)
@@ -7551,12 +7789,20 @@ impl Application for App {
         items
     }
 
-    /// File tabs in the title bar (interface mockup): `rs`
-    /// chip, name, dirty dot, active tab filled. At most
+    /// File tabs in the main title bar (Erin, 2026-12-13):
+    /// the same pill tabs as the designer title bar — ext
+    /// chip, name, dirty dot, selected filled with accent
+    /// top bar — in the pill container, "+" after the last
+    /// tab opening the New Rust file / New text file menu.
+    /// Inactive tabs carry a × (the mockup's active tab shows
+    /// the dirty dot instead of a ×, so the active tab has
+    /// none): × closes a clean tab, and on a dirty tab
+    /// selects it instead of losing unsaved text. At most
     /// four tabs render — a window around the active tab —
-    /// with a "+N" overflow button that jumps to the next
-    /// hidden file, so tabs can never squeeze to a grey disc
-    /// again. The Explorer always lists every file too.
+    /// with a "+N" overflow button inside the pill, before
+    /// the "+", that jumps to the next hidden file, so tabs
+    /// can never squeeze to a grey disc again. The Explorer
+    /// always lists every file too.
     fn header_center(&self) -> Vec<Element<'_, Self::Message>> {
         let palette = self.palette();
         let active_idx = self
@@ -7564,7 +7810,7 @@ impl Application for App {
             .as_ref()
             .and_then(|active| self.open_files.iter().position(|p| p == active));
         let (visible, hidden_next) = visible_tab_window(self.open_files.len(), active_idx, 4);
-        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        let mut tabs: Vec<Element<'_, Message>> = Vec::new();
         for &i in &visible {
             let path = &self.open_files[i];
             let name = path
@@ -7599,36 +7845,56 @@ impl Application for App {
                         .into(),
                 );
             }
-            let button = widget::button::custom(
-                widget::row(tab_items)
-                    .spacing(6)
-                    .align_y(cosmic::iced::Alignment::Center),
-            )
-            .class(if active {
-                cosmic::theme::Button::Standard
+            let close = if active {
+                None
             } else {
-                cosmic::theme::Button::Text
-            })
-            .padding([6, 10])
-            .on_press(Message::FileTabSelected(path.clone()));
-            items.push(button.into());
+                Some(
+                    widget::button::custom(
+                        widget::text("×")
+                            .size(12)
+                            .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
+                    )
+                    .class(cosmic::theme::Button::Text)
+                    .padding([2, 5])
+                    .on_press(Message::FileTabClosed(path.clone()))
+                    .into(),
+                )
+            };
+            tabs.push(self.pill_tab(
+                tab_items,
+                active,
+                Message::FileTabSelected(path.clone()),
+                close,
+            ));
         }
         if let Some(next) = hidden_next {
             let hidden = self.open_files.len() - visible.len();
-            items.push(
+            tabs.push(
                 widget::button::text(format!("+{hidden} ›"))
-                    .padding([6, 8])
+                    .padding([5, 8])
                     .on_press(Message::FileTabSelected(self.open_files[next].clone()))
                     .into(),
             );
         }
-        items.push(
-            widget::button::text("+")
-                .padding([6, 8])
-                .on_press(Message::NewFileTab)
-                .into(),
+        let add = self.add_menu(
+            "file-add-menu",
+            self.file_add_menu_open,
+            Message::ToggleFileAddMenu,
+            Message::CloseFileAddMenu,
+            vec![
+                (
+                    "rs",
+                    "New Rust file",
+                    Message::NewFileTab(NewFileKind::Rust),
+                ),
+                (
+                    "txt",
+                    "New text file",
+                    Message::NewFileTab(NewFileKind::Text),
+                ),
+            ],
         );
-        items
+        vec![self.pill_tab_bar(tabs, add)]
     }
 
     /// Modal dialogs, in priority order: Settings, Quit guard,
@@ -7656,6 +7922,69 @@ impl Application for App {
     }
 
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
+        // Designer keyboard focus while docked: designer
+        // interactions (form tabs, Toolbox, canvas, Properties,
+        // flex inspector) focus the pane; code-tab, editor and
+        // Explorer interaction unfocus it, so Delete / Ctrl+Z
+        // can never act on the form while the user is in the
+        // code. (Popped out, the window id routes keys instead;
+        // the flag is kept in step either way.) Form clicks in
+        // the Explorer/Git panel focus the designer — they load
+        // a form into it — so `TreeFileClicked`/`GitOpenFile`
+        // are classified in their own arms, not here.
+        match &message {
+            Message::DesignerTabSelected(_)
+            | Message::ToggleDesignerAddMenu
+            | Message::CloseDesignerAddMenu
+            | Message::DesignerNewForm(_)
+            | Message::ToolboxSelected(_)
+            | Message::CanvasPlace(..)
+            | Message::CanvasSelect(_)
+            | Message::CanvasDragTo(..)
+            | Message::CanvasDragEnd
+            | Message::CanvasDoubleClick(_)
+            | Message::DeleteSelected
+            | Message::GenerateFormProgram
+            | Message::PropNameChanged(_)
+            | Message::PropTextChanged(_)
+            | Message::PropXChanged(_)
+            | Message::PropYChanged(_)
+            | Message::PropWChanged(_)
+            | Message::PropHChanged(_)
+            | Message::PropBgChanged(_)
+            | Message::PropVisibleToggled(_)
+            | Message::PropEnabledToggled(_)
+            | Message::PropItemsChanged(_)
+            | Message::PropPageTextsChanged(_)
+            | Message::PropValueChanged(_)
+            | Message::PropMinChanged(_)
+            | Message::PropMaxChanged(_)
+            | Message::PropStepChanged(_)
+            | Message::PropSelectedChanged(_)
+            | Message::PropCheckedToggled(_)
+            | Message::PropPathChanged(_)
+            | Message::FlexSchemaSelected(_)
+            | Message::FlexSelect(_)
+            | Message::FlexLabelChanged(_)
+            | Message::FlexPlaceholderChanged(_)
+            | Message::FlexItemsChanged(_)
+            | Message::FlexNumberChanged(_)
+            | Message::FlexPaddingChanged(_)
+            | Message::FlexUndo
+            | Message::FlexRedo => self.designer_focused = true,
+            Message::FileTabSelected(_)
+            | Message::FileTabClosed(_)
+            | Message::ToggleFileAddMenu
+            | Message::CloseFileAddMenu
+            | Message::NewFileTab(_)
+            | Message::EditorAction(_)
+            | Message::EditorTab
+            | Message::EditorUnindent
+            | Message::OutlineItemClicked(_)
+            | Message::RailFiles
+            | Message::CompletionAccept(_) => self.designer_focused = false,
+            _ => {}
+        }
         match message {
             Message::Poll => {
                 // Debounced flex codegen: write the form to disk
@@ -8459,13 +8788,20 @@ impl Application for App {
                         .map(|n| n.to_string_lossy().ends_with(".form.json"))
                         .unwrap_or(false);
                 if is_form {
-                    // A form belongs to the designer window: load
-                    // it there and open that window if it is
-                    // closed — the code window never gives up
-                    // space to the form.
+                    // A form belongs to the designer: load it
+                    // wherever the designer lives (docked pane
+                    // or popped window) and leave the placement
+                    // alone — an Explorer click never pops the
+                    // designer out or back in. Already popped:
+                    // raise that window.
                     self.load_form(&path);
-                    self.ensure_designer_window()
+                    self.designer_focused = true;
+                    match self.designer_window {
+                        Some(id) => window::gain_focus(id),
+                        None => Task::none(),
+                    }
                 } else {
+                    self.designer_focused = false;
                     self.load_code_file(&path);
                     Task::none()
                 }
@@ -8474,28 +8810,45 @@ impl Application for App {
                 self.bottom_tab = tab;
                 Task::none()
             }
-            Message::ToggleDesignerWindow => match self.designer_window {
-                // Already open: raise it. Closed only from the
-                // window's own close control — see
-                // `DesignerWindowClosed`.
-                Some(id) => window::gain_focus(id),
-                None => self.ensure_designer_window(),
+            Message::ToggleDesignerWindow => match self.designer_placement {
+                // One toggle everywhere (header button, rail
+                // icon, View menu, docked pane's pop-out
+                // button): docked pops out, popped pops back
+                // in. Pop-in flips placement and clears the id
+                // immediately (`dock_designer`), so the close
+                // event that follows is a no-op.
+                DesignerPlacement::Docked => self.ensure_designer_window(),
+                DesignerPlacement::PoppedOut => {
+                    let id = self.designer_window;
+                    self.dock_designer();
+                    match id {
+                        Some(id) => window::close(id),
+                        None => Task::none(),
+                    }
+                }
             },
             Message::DesignerWindowOpened(id) => {
-                self.designer_window = Some(id);
-                self.set_window_title("RustyIDE — Designer".to_string(), id)
+                // Only confirm the window `ensure_designer_window`
+                // opened. A stale open report (popped back in
+                // before the window finished opening) must not
+                // resurrect the popped state.
+                if self.designer_window == Some(id) {
+                    self.designer_placement = DesignerPlacement::PoppedOut;
+                    self.set_window_title("RustyIDE — Designer".to_string(), id)
+                } else {
+                    Task::none()
+                }
             }
             Message::DesignerWindowClosed(id) => {
-                // The user closed the designer window from the WM
-                // (or it closed another way): forget it so the
-                // Designer button opens a fresh window. A close
-                // for any other window is ignored. The IDE keeps
-                // running — closing the designer never quits.
+                // The user closed the popped designer window
+                // from the WM: it pops back into the main
+                // window — never hidden, never quits the IDE.
+                // A close for any other window (including the
+                // already-cleared id after a toggle pop-in) is
+                // ignored.
                 if self.designer_window == Some(id) {
-                    self.designer_window = None;
-                    self.log(
-                        "Designer window closed — the IDE keeps running; Designer reopens it.",
-                    );
+                    self.dock_designer();
+                    self.log("Designer popped back into the main window.");
                 }
                 Task::none()
             }
@@ -8512,16 +8865,69 @@ impl Application for App {
                 }
                 Task::none()
             }
-            Message::DesignerNewForm => {
-                self.create_new_form();
+            Message::ToggleDesignerAddMenu => {
+                self.designer_add_menu_open = !self.designer_add_menu_open;
                 Task::none()
+            }
+            Message::CloseDesignerAddMenu => {
+                self.designer_add_menu_open = false;
+                Task::none()
+            }
+            Message::DesignerNewForm(kind) => {
+                self.designer_add_menu_open = false;
+                self.create_new_form(kind);
+                Task::none()
+            }
+            // Popped designer title bar (client-decorated):
+            // drag / maximise / minimise act on the designer
+            // window; close pops it back in. All no-ops when
+            // docked, so a stale title-bar message can never
+            // pop the designer out or touch the main window.
+            Message::DesignerWindowDrag => match self.designer_window {
+                Some(id) => window::drag(id),
+                None => Task::none(),
+            },
+            Message::DesignerWindowToggleMaximize => match self.designer_window {
+                Some(id) => window::toggle_maximize(id),
+                None => Task::none(),
+            },
+            Message::DesignerWindowMinimize => match self.designer_window {
+                Some(id) => window::minimize(id, true),
+                None => Task::none(),
+            },
+            Message::DesignerWindowCloseRequested => {
+                // Same semantics as the WM close: dock, never
+                // hide, never quit. `dock_designer` clears the
+                // id first, so the close event that follows is
+                // a no-op.
+                match self.designer_window {
+                    Some(id) => {
+                        self.dock_designer();
+                        self.log("Designer popped back into the main window.");
+                        window::close(id)
+                    }
+                    None => Task::none(),
+                }
             }
             Message::FileTabSelected(path) => {
                 self.load_code_file(&path);
                 Task::none()
             }
-            Message::NewFileTab => {
-                self.create_new_file();
+            Message::FileTabClosed(path) => {
+                self.close_file_tab(&path);
+                Task::none()
+            }
+            Message::ToggleFileAddMenu => {
+                self.file_add_menu_open = !self.file_add_menu_open;
+                Task::none()
+            }
+            Message::CloseFileAddMenu => {
+                self.file_add_menu_open = false;
+                Task::none()
+            }
+            Message::NewFileTab(kind) => {
+                self.file_add_menu_open = false;
+                self.create_new_file(kind);
                 Task::none()
             }
             Message::RailFiles => {
@@ -8777,11 +9183,6 @@ impl Application for App {
             }
             Message::SettingsShowBreadcrumbsToggled(v) => {
                 self.settings.show_breadcrumbs = v;
-                self.persist_settings_change();
-                Task::none()
-            }
-            Message::SettingsOpenDesignerOnStartupToggled(v) => {
-                self.settings.open_designer_on_startup = v;
                 self.persist_settings_change();
                 Task::none()
             }
@@ -9523,9 +9924,17 @@ impl Application for App {
                     return Task::none();
                 }
                 if path.ends_with(".form.json") {
+                    // Same as an Explorer form click: load into
+                    // the designer, placement untouched, raise
+                    // it only if already popped out.
                     self.load_form(&full);
-                    self.ensure_designer_window()
+                    self.designer_focused = true;
+                    match self.designer_window {
+                        Some(id) => window::gain_focus(id),
+                        None => Task::none(),
+                    }
                 } else {
+                    self.designer_focused = false;
                     self.load_code_file(&full);
                     // Back to the code: the editor is the point
                     // of opening the file.
@@ -10276,11 +10685,15 @@ impl Application for App {
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
-        // Main window = code window (UI restyle round). The
-        // designer lives in its own window (`view_window`); the
-        // Design/Code centre tabs are gone. The New Project
-        // dialog lives in `Application::dialog()` as a modal
-        // overlay — never in-flow here.
+        // Main window (Erin, 2026-12-13): code on the left,
+        // designer docked on the right of the middle row at
+        // launch (like risky's attached Display), popped out
+        // to its own window (`view_window`) on toggle. The
+        // whole-centre panels (Git/Database/Icon/AI) still
+        // take the centre while active; the docked designer
+        // returns with the Explorer/code layout. The New
+        // Project dialog lives in `Application::dialog()` as a
+        // modal overlay — never in-flow here.
         let mut row_items: Vec<Element<'_, Message>> = Vec::new();
 
         // --- Icon rail: Files / Source Control / Database /
@@ -10370,7 +10783,14 @@ impl Application for App {
                 self.sidebar == Sidebar::Ai && !self.explorer_collapsed,
                 None,
             ),
-            rail_button("design", Message::ToggleDesignerWindow, false, None),
+            // Design rail icon: pop-out/pop-in toggle, active
+            // while popped out.
+            rail_button(
+                "design",
+                Message::ToggleDesignerWindow,
+                self.designer_placement == DesignerPlacement::PoppedOut,
+                None,
+            ),
             // Same Run/Stop toggle as the header button: play
             // icon idle, stop icon while anything runs.
             rail_button(
@@ -10475,6 +10895,10 @@ impl Application for App {
         }
 
         // --- Centre: breadcrumbs (Settings toggle) + editor.
+        // Docked, code and designer split the middle row
+        // 2:3 by portion (designer FillPortion(3), editor
+        // FillPortion(2)); popped out, code takes it all.
+        let docked = self.designer_placement == DesignerPlacement::Docked;
         let mut centre_items: Vec<Element<'_, Message>> = Vec::new();
         if self.settings.show_breadcrumbs {
             centre_items.push(self.breadcrumbs_view());
@@ -10483,9 +10907,30 @@ impl Application for App {
         let centre = widget::column(centre_items)
             .spacing(0)
             .padding(0)
-            .width(Length::Fill)
+            .width(if docked {
+                Length::FillPortion(2)
+            } else {
+                Length::Fill
+            })
             .height(Length::Fill);
         row_items.push(centre.into());
+
+        // --- Right: docked designer pane, its own header row
+        // directly under the main title bar ("Designer" +
+        // form tabs + "+" + pop-out; code tabs stay alone in
+        // the title bar). Toolbox left / canvas centre /
+        // Properties right inside the pane, narrower columns
+        // than the popped window. The Explorer is
+        // auto-collapsed while docked (restored on pop-out),
+        // unless the user expands it by hand.
+        if docked {
+            row_items.push(
+                widget::container(self.designer_view(DesignerPlacement::Docked))
+                    .width(Length::FillPortion(3))
+                    .height(Length::Fill)
+                    .into(),
+            );
+        }
 
         // Middle row and bottom panel split the height 3:1 by
         // portion, so a short window shrinks the bottom panel
@@ -10520,8 +10965,8 @@ impl Application for App {
             .into()
     }
 
-    /// Content for non-main windows (multi-window): the designer
-    /// window. The main window's view is `view()` (via the
+    /// Content for non-main windows (multi-window): the popped-out
+    /// designer window. The main window's view is `view()` (via the
     /// `view_main` template); this is only called for other ids.
     /// The designer view paints its own background — the template
     /// does not apply here, so without the container the window
@@ -10531,7 +10976,7 @@ impl Application for App {
         if Some(id) != self.designer_window {
             return widget::text("Unknown window").into();
         }
-        self.designer_view()
+        self.designer_view(DesignerPlacement::PoppedOut)
     }
 }
 
@@ -10655,7 +11100,7 @@ impl App {
         items.push(widget::divider::horizontal::default().into());
         items.push(widget::text::heading("Editor / UI").into());
         items.push(toggle_row(
-            "Status bars (code + designer windows)",
+            "Status bars (main window + designer)",
             settings.show_status_bar,
             Message::SettingsShowStatusBarToggled,
         ));
@@ -10680,11 +11125,6 @@ impl App {
             "Breadcrumbs above the editor",
             settings.show_breadcrumbs,
             Message::SettingsShowBreadcrumbsToggled,
-        ));
-        items.push(toggle_row(
-            "Open the designer window at startup",
-            settings.open_designer_on_startup,
-            Message::SettingsOpenDesignerOnStartupToggled,
         ));
         items.push(toggle_row(
             "Designer grid snap (20-unit dotted grid)",
@@ -11149,6 +11589,212 @@ impl App {
         ])
         .spacing(2)
         .into()
+    }
+
+    /// Pill tab (Erin, 2026-12-13): the one tab style for
+    /// BOTH title bars — designer form tabs and main-window
+    /// code tabs, mockup `.dtabs`/`.tabs`. Selected: raised
+    /// `hover` fill (#434343 Pluto — the flat #2E2E2E
+    /// background/surface/surface_alt would make a
+    /// background-filled selected tab invisible inside the
+    /// pill container) + a 2px accent bar across the top
+    /// (the mockup's inset top shadow; iced has no inset
+    /// shadow, so the bar is a strip — same read).
+    /// Unselected: transparent, muted text, `hover` fill
+    /// and full text colour on hover.
+    /// `trailing` is an optional sibling button inside the
+    /// pill (the code tab's ×), never nested in the tab
+    /// button itself.
+    fn pill_tab<'a>(
+        &'a self,
+        items: Vec<Element<'a, Message>>,
+        active: bool,
+        msg: Message,
+        trailing: Option<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let palette = self.palette();
+        let style = move |background: Option<&'static str>, text: &'static str| {
+            cosmic::widget::button::Style {
+                background: background.map(|hex| cosmic::iced::Background::Color(hex_color(hex))),
+                text_color: Some(hex_color(text)),
+                border_radius: 6.0.into(),
+                ..Default::default()
+            }
+        };
+        let (idle_text, hover_bg) = if active {
+            (palette.text, Some(palette.hover))
+        } else {
+            (palette.muted_text, Some(palette.hover))
+        };
+        let main = widget::button::custom(
+            widget::row(items)
+                .spacing(6)
+                .align_y(cosmic::iced::Alignment::Center),
+        )
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_focused, _theme| style(None, idle_text)),
+            hovered: Box::new(move |_focused, _theme| style(hover_bg, palette.text)),
+            pressed: Box::new(move |_focused, _theme| style(hover_bg, palette.text)),
+            disabled: Box::new(move |_theme| style(None, idle_text)),
+        })
+        .padding([4, 10])
+        .on_press(msg);
+        let mut row_items: Vec<Element<'_, Message>> = vec![main.into()];
+        if let Some(trailing) = trailing {
+            row_items.push(trailing);
+        }
+        // Accent top bar: accent when selected, transparent
+        // otherwise, so the row height never jumps.
+        let bar = widget::container(widget::Space::new().height(Length::Fixed(2.0)))
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(move |_theme| {
+                cosmic::iced::widget::container::Style {
+                    background: if active {
+                        Some(cosmic::iced::Background::Color(hex_color(palette.accent)))
+                    } else {
+                        None
+                    },
+                    border: cosmic::iced::Border {
+                        radius: cosmic::iced::border::Radius {
+                            top_left: 6.0,
+                            top_right: 6.0,
+                            bottom_right: 0.0,
+                            bottom_left: 0.0,
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }));
+        widget::container(
+            widget::column(vec![
+                bar.into(),
+                widget::row(row_items)
+                    .spacing(0)
+                    .align_y(cosmic::iced::Alignment::Center)
+                    .into(),
+            ])
+            .spacing(0),
+        )
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            if active {
+                surface_style(palette, palette.hover, 6.0, false)
+            } else {
+                cosmic::iced::widget::container::Style::default()
+            }
+        }))
+        .into()
+    }
+
+    /// The pill container both tab bars sit in (mockup
+    /// `.tabs-wrap`/`.dtabs-wrap`): `surface_alt` fill, 1px
+    /// border, radius 9, padding 3, tabs then the "+" add
+    /// button last — the "+" is always after the last tab.
+    fn pill_tab_bar<'a>(
+        &'a self,
+        mut tabs: Vec<Element<'a, Message>>,
+        add: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let palette = self.palette();
+        tabs.push(add);
+        widget::container(
+            widget::row(tabs)
+                .spacing(2)
+                .align_y(cosmic::iced::Alignment::Center),
+        )
+        .padding(3)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface_alt, 9.0, true)
+        }))
+        .into()
+    }
+
+    /// A "+" add button with its dropdown menu (mockup
+    /// `.tab-add` + `.add-menu`), shared by both title bars:
+    /// "+" toggles, picking an item runs its message (the
+    /// handler closes the menu), outside-click closes via the
+    /// popover's `on_close`, Escape closes in `handle_key`.
+    /// Menu items are (glyph, label, message).
+    fn add_menu(
+        &self,
+        id: &'static str,
+        open: bool,
+        toggle: Message,
+        close: Message,
+        items: Vec<(&'static str, &'static str, Message)>,
+    ) -> Element<'_, Message> {
+        let palette = self.palette();
+        let style = move |background: Option<&'static str>, text: &'static str| {
+            cosmic::widget::button::Style {
+                background: background.map(|hex| cosmic::iced::Background::Color(hex_color(hex))),
+                text_color: Some(hex_color(text)),
+                border_radius: 6.0.into(),
+                ..Default::default()
+            }
+        };
+        let (idle_bg, idle_text) = if open {
+            (Some(palette.hover), palette.accent_text)
+        } else {
+            (None, palette.muted_text)
+        };
+        let button = widget::button::custom(widget::text("+").size(16))
+            .class(cosmic::theme::Button::Custom {
+                active: Box::new(move |_focused, _theme| style(idle_bg, idle_text)),
+                hovered: Box::new(move |_focused, _theme| {
+                    style(Some(palette.hover), palette.accent_text)
+                }),
+                pressed: Box::new(move |_focused, _theme| {
+                    style(Some(palette.hover), palette.accent_text)
+                }),
+                disabled: Box::new(move |_theme| style(idle_bg, idle_text)),
+            })
+            .padding([3, 9])
+            .on_press(toggle);
+        let mut popover = widget::popover(button)
+            .id(WidgetId::new(id))
+            .position(widget::popover::Position::Bottom)
+            .on_close(close);
+        if open {
+            let rows: Vec<Element<'_, Message>> = items
+                .into_iter()
+                .map(|(glyph, label, message)| {
+                    widget::button::custom(
+                        widget::row(vec![
+                            widget::text(glyph)
+                                .size(13)
+                                .class(cosmic::theme::Text::Color(hex_color(palette.accent_text)))
+                                .into(),
+                            widget::text(label).size(13).into(),
+                        ])
+                        .spacing(9)
+                        .align_y(cosmic::iced::Alignment::Center),
+                    )
+                    .class(cosmic::theme::Button::Custom {
+                        active: Box::new(move |_focused, _theme| style(None, palette.text)),
+                        hovered: Box::new(move |_focused, _theme| {
+                            style(Some(palette.hover), palette.text)
+                        }),
+                        pressed: Box::new(move |_focused, _theme| {
+                            style(Some(palette.hover), palette.text)
+                        }),
+                        disabled: Box::new(move |_theme| style(None, palette.text)),
+                    })
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .on_press(message)
+                    .into()
+                })
+                .collect();
+            popover = popover.popup(
+                widget::container(widget::column(rows).spacing(0).width(Length::Fill))
+                    .padding(4)
+                    .width(Length::Fixed(196.0))
+                    .class(cosmic::theme::Container::custom(move |_theme| {
+                        surface_style(palette, palette.background, 9.0, true)
+                    })),
+            );
+        }
+        popover.into()
     }
 
     /// Status chip for a Git file row: 18px rounded square,
@@ -14532,10 +15178,10 @@ impl App {
             .into()
     }
 
-    /// The v4 absolute canvas, as the designer window shows it
+    /// The v4 absolute canvas, as the designer shows it
     /// for a form tab: the Canvas plus its Delete / Generate-program
     /// buttons and the "Placing …" hint. The Absolute/Flex switch
-    /// is the designer window's tab row now, not a mode row here
+    /// is the designer header's tab row now, not a mode row here
     /// (UI restyle round); the Flex canvas is `flex_design_view`
     /// in flex.rs, hosted by `designer_view` directly.
     fn design_view(&self) -> Element<'_, Message> {
@@ -14578,68 +15224,127 @@ impl App {
         widget::column(items).spacing(8).height(Length::Fill).into()
     }
 
-    /// The designer window (UI restyle round, mockup): form tabs
-    /// in the title row, Toolbox left, canvas centre, Properties
-    /// right, designer status bar. The tab row is the mode
-    /// switch: one tab per opened `.form.json` (absolute canvas),
-    /// a Flex tab (tree-schema preview), "+" for a new form, and
-    /// Undo/Redo on the right while in Flex mode. Fixed sides +
-    /// Fill centre, same v4 rule as the main window, so
-    /// maximise -> un-maximise cannot overlap the panels.
-    fn designer_view(&self) -> Element<'_, Message> {
-        // Mockup designer title row: "Designer" label, form
-        // tabs with accent underline on the active one, "+".
-        let mut tabs: Vec<Element<'_, Message>> = vec![widget::text::heading("Designer").into()];
+    /// The designer tab bar: one pill tab per opened
+    /// `.form.json` (grid glyph + form name, real tabs — never
+    /// the mockup's example names), the Flex tab, then "+"
+    /// after the last tab opening the New window form / New
+    /// dialog form menu. The same pill style as the main
+    /// window's code tabs. Clicking a form tab loads that
+    /// form (canvas, Properties, count and sync follow).
+    fn designer_tab_bar(&self) -> Element<'_, Message> {
+        let palette = self.palette();
+        let glyph = |palette: ThemePalette| {
+            widget::text("▦")
+                .size(12)
+                .class(cosmic::theme::Text::Color(hex_color(palette.accent_text)))
+                .into()
+        };
+        let mut tabs: Vec<Element<'_, Message>> = Vec::new();
         for (i, path) in self.designer_form_tabs.iter().enumerate() {
-            let label = form_tab_label(path);
             let active = self.designer_active == DesignerActive::Form(i);
-            tabs.push(self.underline_tab(
-                label,
+            tabs.push(self.pill_tab(
+                vec![
+                    glyph(palette),
+                    widget::text(truncate_middle(&form_tab_label(path), 20))
+                        .size(13)
+                        .into(),
+                ],
                 active,
                 Message::DesignerTabSelected(DesignerActive::Form(i)),
+                None,
             ));
         }
-        let flex_active = self.designer_active == DesignerActive::Flex;
-        tabs.push(self.underline_tab(
-            "Flex".to_string(),
-            flex_active,
+        tabs.push(self.pill_tab(
+            vec![glyph(palette), widget::text("Flex").size(13).into()],
+            self.designer_active == DesignerActive::Flex,
             Message::DesignerTabSelected(DesignerActive::Flex),
+            None,
         ));
-        tabs.push(
-            widget::button::text("+")
-                .on_press(Message::DesignerNewForm)
-                .into(),
+        let add = self.add_menu(
+            "designer-add-menu",
+            self.designer_add_menu_open,
+            Message::ToggleDesignerAddMenu,
+            Message::CloseDesignerAddMenu,
+            vec![
+                (
+                    "▦",
+                    "New window form",
+                    Message::DesignerNewForm(NewFormKind::Window),
+                ),
+                (
+                    "▭",
+                    "New dialog form",
+                    Message::DesignerNewForm(NewFormKind::Dialog),
+                ),
+            ],
         );
-        // Flex undo/redo (Milestone 3): disabled when the history
-        // has nothing to undo/redo, via on_press_maybe — never a
-        // button that looks real but does nothing.
-        if flex_active {
-            tabs.push(
-                widget::button::standard("Undo")
-                    .on_press_maybe(if self.flex_history.can_undo() {
-                        Some(Message::FlexUndo)
-                    } else {
-                        None
-                    })
-                    .into(),
-            );
-            tabs.push(
-                widget::button::standard("Redo")
-                    .on_press_maybe(if self.flex_history.can_redo() {
-                        Some(Message::FlexRedo)
-                    } else {
-                        None
-                    })
-                    .into(),
-            );
-        }
-        let tab_row = widget::container(
-            widget::row(tabs)
+        self.pill_tab_bar(tabs, add)
+    }
+
+    /// The one designer header builder, two hosts (Erin,
+    /// 2026-12-13). Docked: the pane header row directly
+    /// under the main title bar — "Designer" + tab bar +
+    /// pop-out button, code tabs alone in the title bar
+    /// above. Popped out: the window is client-decorated, so
+    /// this `widget::header_bar()` IS the title bar — the
+    /// form tabs and "+" sit in the title bar row itself,
+    /// same row as the "Designer" heading and the window
+    /// controls the header bar appends (minimise / maximise
+    /// / close; close pops back in, never hides or quits).
+    /// The pop-in button sits at the end, before those
+    /// controls. Dragging the row moves the window,
+    /// double-click toggles maximise. The WM/taskbar title
+    /// stays "RustyIDE — Designer" (`DesignerWindowOpened`).
+    fn designer_header(&self, placement: DesignerPlacement) -> Element<'_, Message> {
+        match placement {
+            DesignerPlacement::Docked => widget::container(
+                widget::row(vec![
+                    widget::text::heading("Designer").into(),
+                    self.designer_tab_bar(),
+                    widget::text("").width(Length::Fill).into(),
+                    widget::button::standard("Pop out")
+                        .padding([4, 10])
+                        .on_press(Message::ToggleDesignerWindow)
+                        .into(),
+                ])
                 .spacing(14)
                 .align_y(cosmic::iced::Alignment::Center),
-        )
-        .padding([8, 12, 0, 12])
-        .width(Length::Fill);
+            )
+            .padding([8, 12, 0, 12])
+            .width(Length::Fill)
+            .into(),
+            DesignerPlacement::PoppedOut => widget::header_bar()
+                .focused(true)
+                .start(widget::text::heading("Designer"))
+                .start(self.designer_tab_bar())
+                .end(
+                    widget::button::standard("Pop in")
+                        .padding([4, 10])
+                        .on_press(Message::ToggleDesignerWindow),
+                )
+                .on_close(Message::DesignerWindowCloseRequested)
+                .on_drag(Message::DesignerWindowDrag)
+                .on_maximize(Message::DesignerWindowToggleMaximize)
+                .on_minimize(Message::DesignerWindowMinimize)
+                .on_double_click(Message::DesignerWindowToggleMaximize)
+                .into(),
+        }
+    }
+
+    /// The designer itself, docked pane or popped window:
+    /// header (docked pane row / popped title bar), Toolbox
+    /// left, canvas centre, Properties right, designer status
+    /// bar. Fixed sides + Fill centre,
+    /// same v4 rule as the main window, so maximise ->
+    /// un-maximise cannot overlap the panels. Docked side
+    /// columns are narrower (160/200) than popped (230/260).
+    fn designer_view(&self, placement: DesignerPlacement) -> Element<'_, Message> {
+        let flex_active = self.designer_active == DesignerActive::Flex;
+        let (left_width, right_width) = match placement {
+            DesignerPlacement::Docked => (DOCKED_TOOLBOX_WIDTH, DOCKED_PROPERTIES_WIDTH),
+            DesignerPlacement::PoppedOut => (SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH),
+        };
+        let tab_row = self.designer_header(placement);
 
         // Body: [toolbox | canvas | properties] in absolute mode,
         // [schema picker | flex canvas | flex inspector] in Flex.
@@ -14649,7 +15354,7 @@ impl App {
             Element<'_, Message>,
         ) = if flex_active {
             (
-                self.flex_left_view(),
+                self.flex_left_view(left_width),
                 flex_design_view(
                     self.flex_schema_choice,
                     &self.flex_schema,
@@ -14662,15 +15367,15 @@ impl App {
                     &self.flex_schema,
                     self.flex_selected.as_deref(),
                 ))
-                .width(Length::Fixed(SIDE_RIGHT_WIDTH))
+                .width(Length::Fixed(right_width))
                 .height(Length::Fill)
                 .into(),
             )
         } else {
             (
-                self.toolbox_view(),
+                self.toolbox_view(left_width),
                 self.design_view(),
-                self.properties_view(),
+                self.properties_view(right_width),
             )
         };
         // View menu / Settings panel toggles: Toolbox and
@@ -14714,27 +15419,59 @@ impl App {
             )
         };
         let palette = self.palette();
-        let status = widget::container(
-            widget::row(vec![
-                widget::text(count_label).into(),
-                widget::text(if self.settings.designer_grid_snap {
-                    "Grid snap on"
-                } else {
-                    "Grid snap off"
-                })
-                .into(),
-                widget::text("").width(Length::Fill).into(),
-                widget::text(sync_label)
-                    .class(cosmic::theme::Text::Color(
-                        if self.flex_codegen_dirty || self.form_dirty {
-                            hex_color(self.palette().highlight)
-                        } else {
-                            hex_color(self.palette().diff_add)
-                        },
-                    ))
+        let mut status_items: Vec<Element<'_, Message>> = vec![
+            widget::text(count_label).into(),
+            widget::text(if self.settings.designer_grid_snap {
+                "Grid snap on"
+            } else {
+                "Grid snap off"
+            })
+            .into(),
+        ];
+        // Flex undo/redo (Milestone 3) lives in the status
+        // bar now (Erin, 2026-12-13) so the "+" stays last in
+        // the tab bar. Disabled when the history has nothing
+        // to undo/redo, via on_press_maybe — never a button
+        // that looks real but does nothing. Ctrl+Z/Y still
+        // works when the status bar is hidden in Settings.
+        if flex_active {
+            status_items.push(
+                widget::button::standard("Undo")
+                    .padding([2, 8])
+                    .on_press_maybe(if self.flex_history.can_undo() {
+                        Some(Message::FlexUndo)
+                    } else {
+                        None
+                    })
                     .into(),
-            ])
-            .spacing(16),
+            );
+            status_items.push(
+                widget::button::standard("Redo")
+                    .padding([2, 8])
+                    .on_press_maybe(if self.flex_history.can_redo() {
+                        Some(Message::FlexRedo)
+                    } else {
+                        None
+                    })
+                    .into(),
+            );
+        }
+        status_items.push(widget::text("").width(Length::Fill).into());
+        status_items.push(
+            widget::text(sync_label)
+                .class(cosmic::theme::Text::Color(
+                    if self.flex_codegen_dirty || self.form_dirty {
+                        hex_color(self.palette().highlight)
+                    } else {
+                        hex_color(self.palette().diff_add)
+                    },
+                ))
+                .into(),
+        );
+        let status = widget::container(
+            widget::row(status_items)
+                .spacing(16)
+                .align_y(cosmic::iced::Alignment::Center),
         )
         .padding(6)
         .width(Length::Fill)
@@ -14742,13 +15479,22 @@ impl App {
             designer_status_bar_style(palette)
         }));
 
-        // The designer window bypasses libcosmic's main-window
-        // template (`view_main`), which is what paints the main
-        // window's dark background — without this container the
-        // window renders transparent and the desktop shows
-        // through (same trap as rv64-emu-gui's display window).
-        let mut column_items: Vec<Element<'_, Message>> =
-            vec![tab_row.into(), self.divider(), body.into()];
+        // The popped designer window bypasses libcosmic's
+        // main-window template (`view_main`), which is what
+        // paints the main window's dark background — without
+        // this container the window renders transparent and
+        // the desktop shows through (same trap as
+        // rv64-emu-gui's display window). Docked, the same
+        // container is the pane's own surface.
+        // Docked, a divider separates the pane header from
+        // the body. Popped out, the header is the title bar
+        // itself — no in-content tab row, divider or second
+        // heading under it (Erin, 2026-12-13).
+        let mut column_items: Vec<Element<'_, Message>> = vec![tab_row];
+        if placement == DesignerPlacement::Docked {
+            column_items.push(self.divider());
+        }
+        column_items.push(body.into());
         if self.settings.show_status_bar {
             column_items.push(status.into());
         }
@@ -14770,7 +15516,7 @@ impl App {
     /// flex canvas has no toolbox (there is no placement in
     /// tree mode), so the left column holds the controls that
     /// do exist instead of an empty panel.
-    fn flex_left_view(&self) -> Element<'_, Message> {
+    fn flex_left_view(&self, width: f32) -> Element<'_, Message> {
         let palette = self.palette();
         let items: Vec<Element<'_, Message>> = vec![
             self.caps_head("Form"),
@@ -14811,7 +15557,7 @@ impl App {
             .height(Length::Fill)
             .width(Length::Fill),
         )
-        .width(Length::Fixed(SIDE_LEFT_WIDTH))
+        .width(Length::Fixed(width))
         .height(Length::Fill)
         .class(cosmic::theme::Container::custom(move |_theme| {
             surface_style(palette, palette.surface, 0.0, false)
@@ -14819,12 +15565,12 @@ impl App {
         .into()
     }
 
-    /// Toolbox column for the designer window (UI restyle round):
+    /// Toolbox column for the designer (UI restyle round):
     /// the left panel in the mockup. Real buttons, not bare
     /// links: the one being placed is marked selected (accent
     /// state). Absolute mode only — the flex canvas has no
     /// placement, so it gets the schema picker instead.
-    fn toolbox_view(&self) -> Element<'_, Message> {
+    fn toolbox_view(&self, width: f32) -> Element<'_, Message> {
         let palette = self.palette();
         let mut items: Vec<Element<'_, Message>> =
             vec![widget::container(self.caps_head("Toolbox"))
@@ -14868,7 +15614,7 @@ impl App {
             .height(Length::Fill)
             .width(Length::Fill),
         )
-        .width(Length::Fixed(SIDE_LEFT_WIDTH))
+        .width(Length::Fixed(width))
         .height(Length::Fill)
         .class(cosmic::theme::Container::custom(move |_theme| {
             surface_style(palette, palette.surface, 0.0, false)
@@ -15118,14 +15864,14 @@ impl App {
         .into()
     }
 
-    /// Properties column for the designer window (UI restyle
+    /// Properties column for the designer (UI restyle
     /// round): the right panel in the mockup. The v4 Toolbox used
     /// to share this panel above the divider; it is the left
     /// panel now (`toolbox_view`), so the divider is gone — the
     /// panel edge is the separation. Absolute mode only; the
     /// flex inspector (`flex_inspector_view`) is hosted directly
     /// by `designer_view`.
-    fn properties_view(&self) -> Element<'_, Message> {
+    fn properties_view(&self, width: f32) -> Element<'_, Message> {
         let palette = self.palette();
         let mut items: Vec<Element<'_, Message>> =
             vec![widget::container(self.caps_head("Properties"))
@@ -15340,7 +16086,7 @@ impl App {
             .height(Length::Fill)
             .width(Length::Fill),
         )
-        .width(Length::Fixed(SIDE_RIGHT_WIDTH))
+        .width(Length::Fixed(width))
         .height(Length::Fill)
         .class(cosmic::theme::Container::custom(move |_theme| {
             surface_style(palette, palette.surface, 0.0, false)
@@ -16176,10 +16922,10 @@ fn profile_bar_style(palette: ThemePalette) -> cosmic::iced::widget::container::
     }
 }
 
-/// Background style for the designer window: the same theme window
+/// Background style for the designer: the same theme window
 /// background the main window gets from libcosmic's template
 /// (`view_main` paints `theme.cosmic().background(...).base`), so
-/// the designer window matches the IDE in both light and dark
+/// the designer matches the IDE in both light and dark
 /// themes. Same pattern as rv64-emu-gui's display window.
 fn designer_background_style(
     theme: &cosmic::theme::Theme,
@@ -16227,6 +16973,47 @@ mod tests {
         // Bad input falls back to white, never panics.
         let bad = hex_color("not-a-colour");
         assert_eq!((bad.r, bad.g, bad.b), (1.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn pluto_dark_cosmic_theme_is_custom_pluto_not_stock() {
+        // Stage 4 (Erin, 2026-12-13): Pluto Dark must not be
+        // libcosmic's stock dark theme — header/window chrome
+        // is Pluto #2E2E2E with #434343 button hover.
+        let theme = cosmic_theme_for(ThemeId::PlutoDark);
+        assert!(matches!(
+            theme.theme_type,
+            cosmic::theme::ThemeType::Custom(_)
+        ));
+        let built = theme.cosmic();
+        assert_eq!(built.background(false).base, palette_srgba("#2E2E2E"));
+        assert_eq!(built.primary(false).base, palette_srgba("#2E2E2E"));
+        assert_eq!(built.secondary(false).base, palette_srgba("#2E2E2E"));
+        assert_eq!(built.button.hover, palette_srgba("#434343"));
+        assert_eq!(built.text_button.hover, palette_srgba("#434343"));
+        assert_eq!(built.icon_button.hover, palette_srgba("#434343"));
+        assert_eq!(built.list_button.hover, palette_srgba("#434343"));
+        // Every theme is custom and hovers its own palette
+        // hover colour.
+        for id in ThemeId::ALL {
+            let theme = cosmic_theme_for(id);
+            assert!(matches!(
+                theme.theme_type,
+                cosmic::theme::ThemeType::Custom(_)
+            ));
+            assert_eq!(
+                theme.cosmic().button.hover,
+                palette_srgba(id.palette().hover),
+                "{} hover",
+                id.label()
+            );
+            assert_eq!(
+                theme.cosmic().background(false).base,
+                palette_srgba(id.palette().background),
+                "{} background",
+                id.label()
+            );
+        }
     }
 
     #[test]
@@ -16410,12 +17197,19 @@ mod tests {
             project: None,
             tree: Vec::new(),
             bottom_tab: BottomTab::Console,
+            designer_placement: DesignerPlacement::Docked,
             designer_window: None,
+            designer_focused: false,
+            explorer_collapsed_before_dock: false,
             designer_form_tabs: Vec::new(),
             designer_active: DesignerActive::Flex,
+            designer_add_menu_open: false,
+            file_add_menu_open: false,
             open_files: Vec::new(),
             file_texts: HashMap::new(),
-            explorer_collapsed: false,
+            // Docked at launch: Explorer auto-collapsed,
+            // restored on pop-out.
+            explorer_collapsed: true,
             sidebar: Sidebar::Explorer,
             git_status: None,
             git_error: None,
@@ -16577,22 +17371,126 @@ mod tests {
         let mut app = test_app();
         let id = window::Id::unique();
         app.designer_window = Some(id);
+        app.designer_placement = DesignerPlacement::PoppedOut;
+        app.explorer_collapsed = false;
         // A close for another window is ignored.
         let _ = app.update(Message::DesignerWindowClosed(window::Id::unique()));
         assert_eq!(app.designer_window, Some(id));
+        assert_eq!(app.designer_placement, DesignerPlacement::PoppedOut);
+        // WM close on the popped window pops it back in:
+        // docked (never hidden), id cleared, Explorer
+        // auto-collapsed for the docked layout.
         let _ = app.update(Message::DesignerWindowClosed(id));
         assert_eq!(app.designer_window, None);
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert!(app.explorer_collapsed);
     }
 
     #[test]
     fn ensure_designer_window_opens_once() {
         let mut app = test_app();
+        // Docked at launch, Explorer auto-collapsed.
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
         assert_eq!(app.designer_window, None);
+        assert!(app.explorer_collapsed);
         let _ = app.ensure_designer_window();
         assert!(app.designer_window.is_some());
+        assert_eq!(app.designer_placement, DesignerPlacement::PoppedOut);
+        // Pop-out restores the Explorer.
+        assert!(!app.explorer_collapsed);
         let id = app.designer_window;
         let _ = app.ensure_designer_window();
         assert_eq!(app.designer_window, id);
+    }
+
+    #[test]
+    fn designer_toggle_pops_out_and_back_in() {
+        let dir =
+            std::env::temp_dir().join(format!("rustide-test-placement-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("forms")).unwrap();
+        let form_path = dir.join("forms").join("FMain.form.json");
+        std::fs::write(&form_path, Form::new("FMain", 640, 480).to_json().unwrap()).unwrap();
+        let mut app = test_app();
+        // One window at launch: docked, no designer window,
+        // Explorer auto-collapsed.
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert_eq!(app.designer_window, None);
+        assert!(app.explorer_collapsed);
+        // Explorer form click loads the form, placement alone.
+        let _ = app.update(Message::TreeFileClicked(form_path.clone()));
+        assert_eq!(app.form_path.as_ref(), Some(&form_path));
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert_eq!(app.designer_window, None);
+        // Toggle: pop out (id set once, Explorer restored).
+        let _ = app.update(Message::ToggleDesignerWindow);
+        assert_eq!(app.designer_placement, DesignerPlacement::PoppedOut);
+        let id = app.designer_window.expect("popped window id");
+        assert!(!app.explorer_collapsed);
+        // Explorer form click while popped: same window, no
+        // placement change.
+        let _ = app.update(Message::TreeFileClicked(form_path.clone()));
+        assert_eq!(app.designer_placement, DesignerPlacement::PoppedOut);
+        assert_eq!(app.designer_window, Some(id));
+        // Toggle: pop back in immediately, id cleared,
+        // Explorer auto-collapsed again.
+        let _ = app.update(Message::ToggleDesignerWindow);
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert_eq!(app.designer_window, None);
+        assert!(app.explorer_collapsed);
+        // The close event for the just-closed window is a
+        // no-op, as is an unknown id.
+        let _ = app.update(Message::DesignerWindowClosed(id));
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        let _ = app.update(Message::DesignerWindowClosed(window::Id::unique()));
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert_eq!(app.designer_window, None);
+        // Pop out again, then WM-close: docks, never hides.
+        let _ = app.update(Message::ToggleDesignerWindow);
+        let id2 = app.designer_window.expect("second popped id");
+        assert_ne!(id2, id);
+        let _ = app.update(Message::DesignerWindowClosed(id2));
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert_eq!(app.designer_window, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn designer_focus_routes_docked_shortcuts() {
+        let mut app = test_app();
+        app.form = Some(sample_form());
+        app.designer_active = DesignerActive::Form(0);
+        let button_id = app.form.as_ref().unwrap().controls[0].id.clone();
+        app.selected_control = Some(button_id.clone());
+        assert!(!app.designer_focused);
+        // Docked but unfocused: Delete must not touch the form.
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Named(keyboard::key::Named::Delete),
+            keyboard::Modifiers::empty(),
+        );
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 2);
+        // A designer interaction focuses the pane; Delete now
+        // deletes the selected control.
+        let _ = app.update(Message::CanvasSelect(Some(button_id)));
+        assert!(app.designer_focused);
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Named(keyboard::key::Named::Delete),
+            keyboard::Modifiers::empty(),
+        );
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 1);
+        // Editor / code-tab / Explorer interaction unfocuses.
+        let _ = app.update(Message::DesignerTabSelected(DesignerActive::Flex));
+        assert!(app.designer_focused);
+        let _ = app.update(Message::EditorAction(EditorAction::Move(
+            EditorMotion::Right,
+        )));
+        assert!(!app.designer_focused);
+        let _ = app.update(Message::ToolboxSelected(ControlKind::Label));
+        assert!(app.designer_focused);
+        let _ = app.update(Message::RailFiles);
+        assert!(!app.designer_focused);
     }
 
     #[test]
@@ -16602,20 +17500,221 @@ mod tests {
         std::fs::create_dir_all(dir.join("forms")).unwrap();
         let mut app = test_app();
         app.project = Some(Project::new("demo", ProjectKind::Graphical, dir.clone()));
-        let _ = app.update(Message::DesignerNewForm);
-        let created = dir.join("forms").join("Form2.form.json");
+        // The "+" menu pick creates Window1 (numbered from 1),
+        // loaded on the canvas at window size, menu closed.
+        app.designer_add_menu_open = true;
+        let _ = app.update(Message::DesignerNewForm(NewFormKind::Window));
+        assert!(!app.designer_add_menu_open);
+        let created = dir.join("forms").join("Window1.form.json");
         assert!(created.exists());
         assert_eq!(app.designer_form_tabs, vec![created.clone()]);
         assert_eq!(app.designer_active, DesignerActive::Form(0));
         assert_eq!(app.form_path.as_ref(), Some(&created));
-        // A second "+" takes the next free name.
-        let _ = app.update(Message::DesignerNewForm);
+        let form = app.form.as_ref().expect("new form loaded");
+        assert_eq!(form.name, "Window1");
+        assert_eq!((form.width, form.height), (640, 480));
+        // Creating a form never pops the designer out.
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert_eq!(app.designer_window, None);
+        // A second window form takes the next free name, and
+        // its tab lands after the first (the "+" stays last in
+        // the bar by construction — `pill_tab_bar`).
+        let _ = app.update(Message::DesignerNewForm(NewFormKind::Window));
         assert_eq!(app.designer_form_tabs.len(), 2);
         assert_eq!(
             app.designer_form_tabs[1],
-            dir.join("forms").join("Form3.form.json")
+            dir.join("forms").join("Window2.form.json")
         );
+        assert_eq!(app.designer_active, DesignerActive::Form(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn designer_new_dialog_form_numbered_per_kind() {
+        let dir =
+            std::env::temp_dir().join(format!("rustide-test-newdialog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("forms")).unwrap();
+        let mut app = test_app();
+        app.project = Some(Project::new("demo", ProjectKind::Graphical, dir.clone()));
+        // Dialog first: Dialog1 at dialog size (name + size
+        // only — the form model has no kind field).
+        let _ = app.update(Message::DesignerNewForm(NewFormKind::Dialog));
+        let dialog = dir.join("forms").join("Dialog1.form.json");
+        assert!(dialog.exists());
+        let form = app.form.as_ref().expect("dialog form loaded");
+        assert_eq!(form.name, "Dialog1");
+        assert_eq!((form.width, form.height), (420, 300));
+        // Numbering is per kind: the first window form is
+        // still Window1, the next dialog is Dialog2.
+        let _ = app.update(Message::DesignerNewForm(NewFormKind::Window));
+        assert_eq!(
+            app.designer_form_tabs[1],
+            dir.join("forms").join("Window1.form.json")
+        );
+        let _ = app.update(Message::DesignerNewForm(NewFormKind::Dialog));
+        assert_eq!(
+            app.designer_form_tabs[2],
+            dir.join("forms").join("Dialog2.form.json")
+        );
+        assert_eq!(app.designer_active, DesignerActive::Form(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_file_tab_rust_and_text_naming() {
+        let dir = std::env::temp_dir().join(format!("rustide-test-newfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut app = test_app();
+        app.project = Some(Project::new("demo", ProjectKind::Graphical, dir.clone()));
+        // Rust: untitled.rs in src/, dirty, not on disk yet;
+        // the menu pick closes the menu.
+        app.file_add_menu_open = true;
+        let _ = app.update(Message::NewFileTab(NewFileKind::Rust));
+        assert!(!app.file_add_menu_open);
+        let first = dir.join("src").join("untitled.rs");
+        assert_eq!(app.editor_path.as_ref(), Some(&first));
+        assert!(app.editor_dirty);
+        assert!(!first.exists());
+        // Second Rust file: untitled2.rs (never untitled1).
+        let _ = app.update(Message::NewFileTab(NewFileKind::Rust));
+        assert_eq!(
+            app.editor_path.as_ref(),
+            Some(&dir.join("src").join("untitled2.rs"))
+        );
+        // Text: untitled.txt in the project root, then
+        // untitled2.txt — numbering is per extension.
+        let _ = app.update(Message::NewFileTab(NewFileKind::Text));
+        assert_eq!(app.editor_path.as_ref(), Some(&dir.join("untitled.txt")));
+        assert!(app.editor_dirty);
+        let _ = app.update(Message::NewFileTab(NewFileKind::Text));
+        assert_eq!(app.editor_path.as_ref(), Some(&dir.join("untitled2.txt")));
+        assert_eq!(app.open_files.len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_tab_close_clean_and_dirty() {
+        let dir =
+            std::env::temp_dir().join(format!("rustide-test-closetab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.rs");
+        let b = dir.join("b.rs");
+        let c = dir.join("c.rs");
+        for path in [&a, &b, &c] {
+            std::fs::write(path, "fn x() {}\n").unwrap();
+        }
+        let mut app = test_app();
+        app.load_code_file(&a);
+        app.load_code_file(&b);
+        app.load_code_file(&c);
+        assert_eq!(app.open_files, vec![a.clone(), b.clone(), c.clone()]);
+        // × on a clean inactive tab closes it; active stays.
+        let _ = app.update(Message::FileTabClosed(b.clone()));
+        assert_eq!(app.open_files, vec![a.clone(), c.clone()]);
+        assert_eq!(app.editor_path.as_ref(), Some(&c));
+        // Make a dirty, then switch away so it stashes dirty.
+        app.load_code_file(&a);
+        app.editor = EditorContent::with_text("fn a() { 1 }\n");
+        app.editor_dirty = true;
+        app.load_code_file(&c);
+        // × on the dirty inactive tab selects it instead of
+        // closing — unsaved text intact, dot showing.
+        let _ = app.update(Message::FileTabClosed(a.clone()));
+        assert_eq!(app.open_files, vec![a.clone(), c.clone()]);
+        assert_eq!(app.editor_path.as_ref(), Some(&a));
+        assert!(app.editor_dirty);
+        assert_eq!(app.editor.text(), "fn a() { 1 }\n");
+        // × on the dirty active tab also keeps it.
+        let _ = app.update(Message::FileTabClosed(a.clone()));
+        assert_eq!(app.editor_path.as_ref(), Some(&a));
+        // Once clean, closing the active tab activates the
+        // neighbour that slides into its place.
+        app.editor_dirty = false;
+        let _ = app.update(Message::FileTabClosed(a.clone()));
+        assert_eq!(app.open_files, vec![c.clone()]);
+        assert_eq!(app.editor_path.as_ref(), Some(&c));
+        // Closing the last tab leaves no file open.
+        let _ = app.update(Message::FileTabClosed(c.clone()));
+        assert!(app.open_files.is_empty());
+        assert_eq!(app.editor_path, None);
+        assert!(!app.editor_dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_menus_open_close_and_escape() {
+        let mut app = test_app();
+        assert!(!app.designer_add_menu_open && !app.file_add_menu_open);
+        // "+" toggles each menu; outside-click close messages
+        // close without creating anything.
+        let _ = app.update(Message::ToggleDesignerAddMenu);
+        assert!(app.designer_add_menu_open);
+        let _ = app.update(Message::ToggleDesignerAddMenu);
+        assert!(!app.designer_add_menu_open);
+        let _ = app.update(Message::ToggleFileAddMenu);
+        assert!(app.file_add_menu_open);
+        let _ = app.update(Message::CloseFileAddMenu);
+        assert!(!app.file_add_menu_open);
+        let _ = app.update(Message::ToggleDesignerAddMenu);
+        let _ = app.update(Message::CloseDesignerAddMenu);
+        assert!(!app.designer_add_menu_open);
+        // Escape closes whichever menu is open (both, here).
+        app.designer_add_menu_open = true;
+        app.file_add_menu_open = true;
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Named(keyboard::key::Named::Escape),
+            keyboard::Modifiers::empty(),
+        );
+        assert!(!app.designer_add_menu_open && !app.file_add_menu_open);
+        // Picking an item closes its menu even when creation
+        // cannot proceed (no project open in this app).
+        app.designer_add_menu_open = true;
+        let _ = app.update(Message::DesignerNewForm(NewFormKind::Window));
+        assert!(!app.designer_add_menu_open);
+        app.file_add_menu_open = true;
+        let _ = app.update(Message::NewFileTab(NewFileKind::Text));
+        assert!(!app.file_add_menu_open);
+    }
+
+    #[test]
+    fn designer_title_bar_close_pops_in_never_out() {
+        let mut app = test_app();
+        // Docked: title-bar messages are no-ops — a stale one
+        // must never pop the designer out.
+        for message in [
+            Message::DesignerWindowDrag,
+            Message::DesignerWindowToggleMaximize,
+            Message::DesignerWindowMinimize,
+            Message::DesignerWindowCloseRequested,
+        ] {
+            let _ = app.update(message);
+            assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+            assert_eq!(app.designer_window, None);
+        }
+        // Popped: the title bar's close control pops back in
+        // (same semantics as the WM close), id cleared.
+        let id = window::Id::unique();
+        app.designer_window = Some(id);
+        app.designer_placement = DesignerPlacement::PoppedOut;
+        app.explorer_collapsed = false;
+        let _ = app.update(Message::DesignerWindowCloseRequested);
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert_eq!(app.designer_window, None);
+        assert!(app.explorer_collapsed);
+    }
+
+    #[test]
+    fn designer_window_is_client_decorated() {
+        // The header_bar IS the title bar (tabs in the title
+        // row), so no server decorations; closing must never
+        // quit the IDE.
+        let settings = App::designer_window_settings();
+        assert!(!settings.decorations);
+        assert!(!settings.exit_on_close_request);
     }
 
     #[test]
@@ -16651,6 +17750,10 @@ mod tests {
     fn rail_switches_sidebar_and_collapses() {
         let mut app = test_app();
         assert_eq!(app.sidebar, Sidebar::Explorer);
+        // Docked designer at launch auto-collapses Explorer;
+        // Files on the rail expands it by hand.
+        assert!(app.explorer_collapsed);
+        let _ = app.update(Message::RailFiles);
         assert!(!app.explorer_collapsed);
         // Source Control opens the Git panel (no project here,
         // so no worker spawns and the panel state stays plain).
@@ -17514,10 +18617,6 @@ mod tests {
             (Message::SettingsShowBottomPanelToggled(false), "bottom"),
             (Message::SettingsShowOutlineToggled(false), "outline"),
             (Message::SettingsShowBreadcrumbsToggled(false), "crumbs"),
-            (
-                Message::SettingsOpenDesignerOnStartupToggled(false),
-                "designer",
-            ),
             (Message::SettingsGridSnapToggled(true), "snap"),
         ] {
             let _ = app.update(message);
@@ -17528,7 +18627,9 @@ mod tests {
         assert!(!app.settings.show_bottom_panel);
         assert!(!app.settings.show_outline);
         assert!(!app.settings.show_breadcrumbs);
-        assert!(!app.settings.open_designer_on_startup);
+        // Retired startup field: no toggle anywhere, value
+        // untouched (designer always starts docked).
+        assert!(app.settings.open_designer_on_startup);
         assert!(app.settings.designer_grid_snap);
         let loaded = settings::load_settings_from(&app.settings_path).unwrap();
         assert_eq!(loaded, app.settings);
@@ -18044,10 +19145,104 @@ mod tests {
         parts.extend(app.header_center());
         parts.extend(app.header_end());
         build_frame(&mut header_tree, widget::row(parts).into());
-        // Designer window frames (own cache in the real app).
+        // Code-tab pill bar with the "+" add menu open, then
+        // closed again (popover popup appears/disappears).
+        app.file_add_menu_open = true;
+        for _ in 0..2 {
+            let mut parts = app.header_start();
+            parts.extend(app.header_center());
+            parts.extend(app.header_end());
+            build_frame(&mut header_tree, widget::row(parts).into());
+        }
+        app.file_add_menu_open = false;
+        let mut parts = app.header_start();
+        parts.extend(app.header_center());
+        parts.extend(app.header_end());
+        build_frame(&mut header_tree, widget::row(parts).into());
+        // Designer frames (own cache in the real app): both
+        // placements on one tree, alternating — docked pane
+        // header with pop-out button and narrower side
+        // columns, popped title bar (header_bar) with the
+        // pill tabs + pop-in and no divider. Flex mode first
+        // (Undo/Redo in the status bar), then form tabs
+        // (Toolbox/Properties), then the "+" add menu open in
+        // both hosts.
         let mut designer_tree = cosmic::iced::core::widget::Tree::empty();
-        build_frame(&mut designer_tree, app.designer_view());
-        build_frame(&mut designer_tree, app.designer_view());
+        for placement in [
+            DesignerPlacement::Docked,
+            DesignerPlacement::PoppedOut,
+            DesignerPlacement::Docked,
+            DesignerPlacement::PoppedOut,
+        ] {
+            build_frame(&mut designer_tree, app.designer_view(placement));
+            build_frame(&mut designer_tree, app.designer_view(placement));
+        }
+        app.form = Some(sample_form());
+        app.designer_form_tabs = vec![
+            PathBuf::from("/tmp/repo/forms/FMain.form.json"),
+            PathBuf::from("/tmp/repo/forms/Window1.form.json"),
+            PathBuf::from("/tmp/repo/forms/Dialog1.form.json"),
+        ];
+        app.designer_active = DesignerActive::Form(0);
+        for placement in [
+            DesignerPlacement::Docked,
+            DesignerPlacement::PoppedOut,
+            DesignerPlacement::Docked,
+        ] {
+            build_frame(&mut designer_tree, app.designer_view(placement));
+            build_frame(&mut designer_tree, app.designer_view(placement));
+        }
+        // Designer "+" add menu open in both hosts, then
+        // closed (popover popup appears/disappears).
+        app.designer_add_menu_open = true;
+        for placement in [
+            DesignerPlacement::Docked,
+            DesignerPlacement::PoppedOut,
+            DesignerPlacement::Docked,
+            DesignerPlacement::PoppedOut,
+        ] {
+            build_frame(&mut designer_tree, app.designer_view(placement));
+            build_frame(&mut designer_tree, app.designer_view(placement));
+        }
+        app.designer_add_menu_open = false;
+        build_frame(
+            &mut designer_tree,
+            app.designer_view(DesignerPlacement::PoppedOut),
+        );
+        build_frame(
+            &mut designer_tree,
+            app.designer_view(DesignerPlacement::Docked),
+        );
+        // Main-window frames alternating docked/popped on one
+        // tree (Erin, 2026-12-13): the designer pane appears/
+        // disappears on the right, the Explorer auto-collapses
+        // docked and restores popped, the editor (named id)
+        // must survive every swap.
+        app.sidebar = Sidebar::Explorer;
+        app.designer_placement = DesignerPlacement::Docked;
+        app.designer_window = None;
+        app.explorer_collapsed = true;
+        app.explorer_collapsed_before_dock = false;
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        // Pop out via the toggle.
+        let _ = app.update(Message::ToggleDesignerWindow);
+        assert_eq!(app.designer_placement, DesignerPlacement::PoppedOut);
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        // Pop back in via the toggle.
+        let _ = app.update(Message::ToggleDesignerWindow);
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        // Pop out, then WM-close pops back in.
+        let _ = app.update(Message::ToggleDesignerWindow);
+        build_frame(&mut tree, app.view());
+        let popped_id = app.designer_window.expect("popped id");
+        let _ = app.update(Message::DesignerWindowClosed(popped_id));
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
         // Find bar frames (menu round): open with a query,
         // then closed again — editor tree must stay sound.
         app.sidebar = Sidebar::Explorer;

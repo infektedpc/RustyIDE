@@ -16,11 +16,12 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The themes Settings offers. `PlutoDark` is the default and
-/// is the look RustyIDE has always had: COSMIC Dark window
-/// surfaces with Joel's Pluto palette on the app's own
-/// surfaces (`#2E2E2E` canvas, `#3E88FF` accent, `#A1C0EB`
-/// glow trail, `#CF7DFF` highlight, `#232323` status bar).
+/// The themes Settings offers. `PlutoDark` is the default:
+/// Erin's Pluto palette exactly (2026-12-13) — `#2E2E2E`
+/// dark grey background/surfaces/canvas, `#434343` hover,
+/// `#FFFFFF` text, `#3E88FF` accent, `#A1C0EB` secondary,
+/// `#CF7DFF` highlight purple, `#232323` status bar. No
+/// Ubuntu purple/orange anywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeId {
     #[default]
@@ -84,6 +85,10 @@ pub struct ThemePalette {
     pub surface: &'static str,
     /// Secondary container surface.
     pub surface_alt: &'static str,
+    /// Hover fill for app-painted interactive surfaces
+    /// (title-bar pill tabs, "+" menus, menu items) and the
+    /// selected pill tab's raised fill. Pluto: `#434343`.
+    pub hover: &'static str,
     /// Panel borders / dividers (mockup resemblance round:
     /// the Git manager and interface mockups separate their
     /// regions with 1px lines, not gaps).
@@ -166,11 +171,12 @@ pub struct ThemePalette {
 }
 
 const PLUTO_DARK: ThemePalette = ThemePalette {
-    // COSMIC Dark's own surfaces, so the default theme is the
-    // current look byte-for-byte; Pluto colours on top.
-    background: "#1B1B1B",
-    surface: "#262626",
+    // Erin's Pluto palette exactly: flat #2E2E2E everywhere,
+    // regions separated by 1px borders, #434343 on hover.
+    background: "#2E2E2E",
+    surface: "#2E2E2E",
     surface_alt: "#2E2E2E",
+    hover: "#434343",
     border: "#3D3D3D",
     text: "#FFFFFF",
     muted_text: "#BEBEBE",
@@ -218,6 +224,7 @@ const PLUTO_LIGHT: ThemePalette = ThemePalette {
     background: "#F4F6F8",
     surface: "#FFFFFF",
     surface_alt: "#E8EEF5",
+    hover: "#DCE6F2",
     border: "#C9D4E0",
     text: "#17202A",
     muted_text: "#435364",
@@ -262,15 +269,16 @@ const PLUTO_LIGHT: ThemePalette = ThemePalette {
 const PLUTO_PURPLE: ThemePalette = ThemePalette {
     // Pluto Dark with accent/highlight swapped: purple leads,
     // blue becomes the highlight (diff removals, NULLs).
-    background: "#1B1B1B",
-    surface: "#262626",
+    background: "#2E2E2E",
+    surface: "#2E2E2E",
     surface_alt: "#2E2E2E",
+    hover: "#434343",
     border: "#3D3D3D",
     text: "#FFFFFF",
     muted_text: "#BEBEBE",
     accent: "#CF7DFF",
     accent_text: "#CF7DFF",
-    on_accent: "#1B1B1B",
+    on_accent: "#2E2E2E",
     secondary_text: "#A1C0EB",
     highlight: "#7FB3FF",
     diff_add: "#CF7DFF",
@@ -284,7 +292,7 @@ const PLUTO_PURPLE: ThemePalette = ThemePalette {
     canvas_grid_alpha: 0.10,
     canvas_border: "#A1C0EB",
     canvas_title_background: "#CF7DFF",
-    canvas_title_text: "#1B1B1B",
+    canvas_title_text: "#2E2E2E",
     canvas_control_track: "#4A4A4A",
     canvas_panel_default: "#3A3A3A",
     canvas_control_border: "#FFFFFF",
@@ -310,6 +318,7 @@ const HIGH_CONTRAST_DARK: ThemePalette = ThemePalette {
     background: "#000000",
     surface: "#111111",
     surface_alt: "#1C1C1C",
+    hover: "#333333",
     border: "#5A5A5A",
     text: "#FFFFFF",
     muted_text: "#E6E6E6",
@@ -395,6 +404,8 @@ mod tests {
             p.background,
             p.surface,
             p.surface_alt,
+            p.hover,
+            p.border,
             p.text,
             p.muted_text,
             p.accent,
@@ -464,15 +475,48 @@ mod tests {
     }
 
     #[test]
-    fn pluto_dark_is_the_current_look() {
+    fn pluto_dark_is_erins_palette_exactly() {
+        // Erin, 2026-12-13: background dark grey #2E2E2E,
+        // hover #434343, white text, accent #3E88FF,
+        // secondary #A1C0EB, highlight purple #CF7DFF.
         let p = ThemeId::PlutoDark.palette();
+        assert_eq!(p.background, "#2E2E2E");
+        assert_eq!(p.surface, "#2E2E2E");
+        assert_eq!(p.surface_alt, "#2E2E2E");
         assert_eq!(p.canvas_background, "#2E2E2E");
+        assert_eq!(p.hover, "#434343");
         assert_eq!(p.text, "#FFFFFF");
         assert_eq!(p.accent, "#3E88FF");
         assert_eq!(p.secondary_text, "#A1C0EB");
         assert_eq!(p.highlight, "#CF7DFF");
         assert_eq!(p.status_background, "#232323");
         assert_eq!(ThemeId::default(), ThemeId::PlutoDark);
+        // Pluto Purple is Pluto Dark with the purple leading:
+        // same surfaces, same hover.
+        let purple = ThemeId::PlutoPurple.palette();
+        assert_eq!(purple.background, "#2E2E2E");
+        assert_eq!(purple.surface, "#2E2E2E");
+        assert_eq!(purple.hover, "#434343");
+        assert_eq!(purple.accent, "#CF7DFF");
+    }
+
+    #[test]
+    fn every_theme_has_a_distinct_hover() {
+        // Hover must read against every surface it can sit
+        // on, in every theme — never the same colour as the
+        // background or containers behind it.
+        for theme in ThemeId::ALL {
+            let p = theme.palette();
+            for behind in [p.background, p.surface, p.surface_alt] {
+                assert_ne!(
+                    p.hover,
+                    behind,
+                    "{} hover {} vanishes on {behind}",
+                    theme.label(),
+                    p.hover
+                );
+            }
+        }
     }
 
     #[test]
@@ -485,6 +529,7 @@ mod tests {
             let pairs = [
                 ("text/background", p.text, p.background),
                 ("text/surface", p.text, p.surface),
+                ("text/hover", p.text, p.hover),
                 ("muted/background", p.muted_text, p.background),
                 ("accent_text/background", p.accent_text, p.background),
                 ("accent_text/status", p.accent_text, p.status_background),
@@ -501,8 +546,22 @@ mod tests {
             ];
             for (name, fg, bg) in pairs {
                 let ratio = contrast_ratio(fg, bg).unwrap();
+                // One documented exception, same shape as the
+                // canvas title below: Pluto Dark's accent text
+                // is Erin's exact #3E88FF on her exact #2E2E2E
+                // background — 3.99:1 by construction, and
+                // neither colour may move. It still clears
+                // 3.5:1, and every other pair in every theme
+                // (Pluto Purple's accent included) clears AA.
+                let bar = if theme == ThemeId::PlutoDark
+                    && matches!(name, "accent_text/background" | "diff_add/background")
+                {
+                    3.5
+                } else {
+                    4.5
+                };
                 assert!(
-                    ratio >= 4.5,
+                    ratio >= bar,
                     "{} {name}: {fg} on {bg} is only {ratio:.2}:1",
                     theme.label()
                 );
