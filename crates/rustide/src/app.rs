@@ -60,8 +60,10 @@ use rustide_core::package::{self, PackageOutput};
 use rustide_core::profile::{
     self, ProfileEvent, ProfileReport, DEFAULT_SAMPLE_INTERVAL, PROFILE_BUILD_ENV,
 };
-use rustide_core::project::{git_branch, scaffold_project, Project, ProjectKind};
-use rustide_core::run::{OutputLine, Running};
+use rustide_core::project::{
+    ensure_libcosmic_dependency, git_branch, scaffold_project, Project, ProjectKind,
+};
+use rustide_core::run::{plan_run, OutputLine, RunRegeneration, Running};
 use rustide_core::settings::{self, Settings};
 use rustide_core::sync_form_to_disk;
 use rustide_core::theme::{ThemeId, ThemePalette};
@@ -5573,6 +5575,178 @@ impl App {
         }
     }
 
+    /// Run (header button / F5). The rule lives in
+    /// `rustide_core::run::plan_run` and is logged before the
+    /// exact cargo command: no form open runs the main binary; a
+    /// graphical project's form regenerates its UI module (and
+    /// gains any missing handler stubs in `src/main.rs`) and
+    /// runs `cargo run`; a form in any other project regenerates
+    /// `src/bin/<form>.rs` and runs that binary, leaving the
+    /// project's own `main.rs` untouched. Either form path adds
+    /// the libcosmic dependency to Cargo.toml when absent —
+    /// logged, never silent.
+    fn run_project(&mut self) {
+        if self.dap_status.is_active() {
+            self.log(
+                "Already debugging — Continue (F5) resumes the debuggee; \
+                 Stop ends the session.",
+            );
+            return;
+        }
+        let Some(project_path) = self.project.as_ref().map(|p| p.path.clone()) else {
+            self.log("No project open — create or open a project first.");
+            return;
+        };
+        if self.running.is_some() {
+            self.log("A process is already running — Stop it first.");
+            return;
+        }
+        // Build what is on screen: save the form and the editor
+        // before regenerating anything from them.
+        if self.form_dirty {
+            self.save_form();
+        }
+        if self.editor_dirty {
+            self.save_code();
+        }
+        let plan = plan_run(&project_path, self.form.as_ref());
+        self.log(plan.explanation.clone());
+        if plan.ensure_libcosmic && !self.ensure_libcosmic_dep(&project_path) {
+            return;
+        }
+        if let (Some(regen), Some(form)) = (plan.regenerate, self.form.clone()) {
+            let (path, code) = match regen {
+                RunRegeneration::UiModule => (
+                    project_path
+                        .join("src")
+                        .join(codegen::form_ui_module_file_name(&form)),
+                    codegen::form_to_ui_module(&form),
+                ),
+                RunRegeneration::FormBin => (
+                    project_path
+                        .join("src")
+                        .join("bin")
+                        .join(codegen::form_program_file_name(&form)),
+                    codegen::form_to_rust_code(&form),
+                ),
+            };
+            let write = path
+                .parent()
+                .map(std::fs::create_dir_all)
+                .unwrap_or(Ok(()))
+                .and_then(|()| std::fs::write(&path, code));
+            match write {
+                Ok(()) => self.log(format!("Regenerated {}.", path.display())),
+                Err(e) => {
+                    self.log(format!(
+                        "Could not write {}: {e} — not running.",
+                        path.display()
+                    ));
+                    return;
+                }
+            }
+            if plan.insert_handler_stubs && !self.insert_missing_handler_stubs(&project_path, &form)
+            {
+                return;
+            }
+            // A regenerated file may be new to the Explorer tree.
+            if let Some(project) = &self.project {
+                self.tree = project.tree_files();
+            }
+        }
+        let args: Vec<&str> = plan.args.iter().map(String::as_str).collect();
+        self.spawn_cargo(&args, &plan.label);
+    }
+
+    /// Add the pinned libcosmic dependency to the project's
+    /// Cargo.toml when the generated form code needs it and it
+    /// is absent. Logged when added; false (and logged) when
+    /// the manifest cannot be read or written.
+    fn ensure_libcosmic_dep(&mut self, project_path: &std::path::Path) -> bool {
+        let manifest = project_path.join("Cargo.toml");
+        let current = match std::fs::read_to_string(&manifest) {
+            Ok(c) => c,
+            Err(e) => {
+                self.log(format!(
+                    "Cannot read {}: {e} — not running.",
+                    manifest.display()
+                ));
+                return false;
+            }
+        };
+        match ensure_libcosmic_dependency(&current) {
+            None => true,
+            Some(updated) => match std::fs::write(&manifest, updated) {
+                Ok(()) => {
+                    self.log(format!(
+                        "Added the libcosmic dependency to {} (the generated form program needs it).",
+                        manifest.display()
+                    ));
+                    true
+                }
+                Err(e) => {
+                    self.log(format!(
+                        "Cannot write {}: {e} — not running.",
+                        manifest.display()
+                    ));
+                    false
+                }
+            },
+        }
+    }
+
+    /// Insert any handler stubs the regenerated UI module calls
+    /// but `src/main.rs` lacks (a control added in the designer
+    /// since the last Run). Existing handlers are never touched.
+    /// Keeps the editor tab and its stash in sync with the file.
+    fn insert_missing_handler_stubs(
+        &mut self,
+        project_path: &std::path::Path,
+        form: &Form,
+    ) -> bool {
+        let main_path = project_path.join("src").join("main.rs");
+        let mut text = match std::fs::read_to_string(&main_path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.log(format!(
+                    "Cannot read {}: {e} — not running.",
+                    main_path.display()
+                ));
+                return false;
+            }
+        };
+        let mut changed = false;
+        for (fn_name, stub) in codegen::form_handler_stubs(form) {
+            let (updated, inserted) = codegen::insert_stub_if_missing(&text, &stub, &fn_name);
+            if inserted {
+                text = updated;
+                changed = true;
+                self.log(format!(
+                    "Added event stub {fn_name}() to src/main.rs (new control in the form)."
+                ));
+            }
+        }
+        if changed {
+            if let Err(e) = std::fs::write(&main_path, &text) {
+                self.log(format!(
+                    "Cannot write {}: {e} — not running.",
+                    main_path.display()
+                ));
+                return false;
+            }
+            if self.editor_path.as_ref() == Some(&main_path) {
+                self.editor = EditorContent::with_text(&text);
+                self.editor_dirty = false;
+                self.rescan_tasks();
+                self.recompute_outline();
+            }
+            if self.file_texts.contains_key(&main_path) {
+                self.file_texts.insert(main_path, (text, false));
+            }
+        }
+        true
+    }
+
     /// Spawn `cargo <args...>` in the project dir, streaming output
     /// into the console. Flushes pending flex form changes and
     /// saves the editor first, so Run builds the code on screen,
@@ -5770,17 +5944,17 @@ impl App {
     /// overwrite a file that does not carry the generated marker,
     /// so hand-written code is never clobbered.
     fn generate_form_program(&mut self) {
-        let Some(form) = &self.form else {
+        let Some(form) = self.form.clone() else {
             self.log("No form open — nothing to generate.");
             return;
         };
-        let Some(project) = &self.project else {
+        let Some(project_path) = self.project.as_ref().map(|p| p.path.clone()) else {
             self.log("No project open — open a project first, the program is written into it.");
             return;
         };
-        let file_name = codegen::form_program_file_name(form);
+        let file_name = codegen::form_program_file_name(&form);
         let bin_stem = file_name.trim_end_matches(".rs").to_string();
-        let path = project.path.join("src").join("bin").join(&file_name);
+        let path = project_path.join("src").join("bin").join(&file_name);
         if let Ok(existing) = std::fs::read_to_string(&path) {
             if !existing.contains(codegen::GENERATED_PROGRAM_MARKER) {
                 self.log(format!(
@@ -5791,7 +5965,11 @@ impl App {
                 return;
             }
         }
-        let code = codegen::form_to_rust_code(form);
+        if !self.ensure_libcosmic_dep(&project_path) {
+            self.bottom_tab = BottomTab::Console;
+            return;
+        }
+        let code = codegen::form_to_rust_code(&form);
         let write = path
             .parent()
             .map(std::fs::create_dir_all)
@@ -5799,7 +5977,8 @@ impl App {
             .and_then(|()| std::fs::write(&path, code));
         match write {
             Ok(()) => self.log(format!(
-                "Generated program: {} — run it with `cargo run --bin {bin_stem}`.",
+                "Generated program: {} — Run (F5) regenerates and launches the \
+                 open form; by hand it is `cargo run --bin {bin_stem}`.",
                 path.display()
             )),
             Err(e) => self.log(format!("Could not write {}: {e}", path.display())),
@@ -6295,7 +6474,7 @@ impl Application for App {
                             if matches!(self.dap_status, DapStatus::Paused { .. }) {
                                 self.dap_continue();
                             } else if !self.dap_status.is_active() {
-                                self.spawn_cargo(&["run"], "cargo run");
+                                self.run_project();
                             }
                         }
                         // Step Over (F10) / Step Into (F11) /
@@ -6482,14 +6661,7 @@ impl Application for App {
                 Task::none()
             }
             Message::Run => {
-                if self.dap_status.is_active() {
-                    self.log(
-                        "Already debugging — Continue (F5) resumes the debuggee; \
-                         Stop ends the session.",
-                    );
-                } else {
-                    self.spawn_cargo(&["run"], "cargo run");
-                }
+                self.run_project();
                 Task::none()
             }
             Message::Stop => {

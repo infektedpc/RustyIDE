@@ -5,7 +5,8 @@ A Gambas-style **visual Rust IDE**, written in Rust with [libcosmic](https://git
 Gambas is a visual BASIC IDE: a project browser, a form designer with a
 toolbox and properties panel, a code editor, and a bottom panel with console,
 tasks and breakpoints. RustyIDE copies that shape, adapted to Rust: forms are
-`.form.json` files, code is real Rust, and Run means `cargo run`.
+`.form.json` files, code is real Rust, and Run builds and launches the
+project — with a form open, its window (see the Run rule below).
 
 ## What Gambas maps to what
 
@@ -21,8 +22,8 @@ tasks and breakpoints. RustyIDE copies that shape, adapted to Rust: forms are
 | Console | Bottom Terminal tab: `cargo check` / `cargo run` output streamed live, monospace |
 | Breakpoints | Bottom Breakpoints tab: list + "Add breakpoint at cursor line" + Remove (stored in `rustide-breakpoints.json` in the project); Debug tab runs the binary under gdb with step/continue/watches |
 | Problems | Bottom Problems tab: rust-analyzer diagnostics, click a row to jump to it; counts also in the status bar |
-| New Project dialog | In-app dialog: Graphical Application / Console Application / Library, name + location; creates a real Cargo project, Graphical ones get a HelloWorld form (FMain + Button "Hello") — as a **modal overlay** (libcosmic `Application::dialog`), never in-flow, so opening it cannot squeeze or overlap the IDE underneath |
-| Run with F5 | Header Run / F5 runs `cargo run` in the project dir on a background thread, streaming stdout/stderr; Stop kills it |
+| New Project dialog | In-app dialog: Graphical Application / Console Application / Library, name + location; creates a real Cargo project — Graphical ones get a HelloWorld form (FMain + Button "Hello"), a GUI `src/main.rs` whose handlers you own, the generated `src/f_main_ui.rs` module it runs, and the pinned libcosmic dependency, so plain `cargo run` opens the form window — as a **modal overlay** (libcosmic `Application::dialog`), never in-flow, so opening it cannot squeeze or overlap the IDE underneath |
+| Run with F5 | Header Run / F5 launches the project on a background thread, streaming stdout/stderr; Stop kills it. The rule, logged in the Terminal before the exact cargo command: no form open → `cargo run` (the main binary); a form open in a Graphical project → the form's generated UI module is regenerated from the current design, missing handler stubs are added to `src/main.rs`, then `cargo run` opens the window; a form open in any other project → `src/bin/<form>.rs` is regenerated and run with `cargo run --bin <form>`, the project's own `main.rs` untouched. A hand-written file at a generated path is run as-is, never overwritten. The libcosmic dependency is added to `Cargo.toml` (and logged) only when a form program needs it and it is absent |
 | Status bar | Branch (from `.git/HEAD`), error/warning counts, rust-analyzer status, Ln/Col, UTF-8, language — dark bar, live bits in Pluto blue `#3E88FF` |
 
 ## Resize fix (2026-12-08, v1.1)
@@ -91,7 +92,9 @@ cargo run -p rustide
 
 On first run it opens the HelloWorld demo project (`examples/hello-world/`),
 so the IDE is never an empty grey window. If the demo folder is missing it is
-scaffolded automatically.
+scaffolded automatically. The demo is a real GUI app: Run (F5) inside the IDE
+opens its FMain window (Button "Hello" prints `Hello!` to the Terminal), and
+plain `cargo run` inside `examples/hello-world/` does the same.
 
 ## Controls audit (v1)
 
@@ -99,17 +102,21 @@ Every visible button is wired — there are no decorative controls:
 
 - Header: New Project (modal dialog), Open Folder (xdg-portal folder picker, plus a
   path text field fallback under the tree), Save (saves form + code),
-  Build (`cargo check`), Run (`cargo run`, F5), Stop (kills the running
-  process; says so in the console when nothing runs).
+  Build (`cargo check`), Run (F5; the Run rule in the table above — the
+  Terminal logs what will launch and the exact cargo command), Stop (kills
+  the running process; says so in the console when nothing runs).
 - Project Browser: every file button opens that file; the Open path field
   opens a project folder by path.
 - Designer window: Toolbox buttons arm placement (the armed one says "✓ placing"); Delete selected removes the
   selected control; "Generate program → src/bin" writes a complete,
   compilable libcosmic program for the form to `src/bin/<form>.rs` in the
   open project (controls at their designed absolute positions, state,
-  messages and `button1_click`-style handlers wired; run it with
-  `cargo run --bin <form>`). It refuses to overwrite a file RustyIDE did
-  not generate. Hidden controls (Visible off) do not paint on the canvas
+  messages and `button1_click`-style handlers wired; by hand it runs with
+  `cargo run --bin <form>`, and Run (F5) with the form open regenerates
+  and launches it — or, in a Graphical project, regenerates the UI module
+  behind `src/main.rs` instead). It refuses to overwrite a file RustyIDE
+  did not generate, and adds the pinned libcosmic dependency to
+  `Cargo.toml` (logged) when the project lacks one. Hidden controls (Visible off) do not paint on the canvas
   and are omitted from the generated program.
 - Code tab: "Add breakpoint at cursor line" toggles a breakpoint at the
   cursor; Breakpoints tab Remove buttons remove them.
@@ -391,8 +398,8 @@ Every visible button is wired — there are no decorative controls:
 scripts/run-gate.sh   # cargo test + clippy + fmt --check
 ```
 
-Gate: `cargo test --workspace` (315 tests: 230 in rustide-core + 85 in rustide,
-plus 11 ignored live tests — run them explicitly with
+Gate: `cargo test --workspace` (322 tests: 237 in rustide-core + 85 in rustide,
+plus 12 ignored live tests — run them explicitly with
 `cargo test -p rustide --bin rustide live_gdb_breakpoint_round_trip -- --ignored`,
 `cargo test -p rustide-core live_git_round_trip -- --ignored`,
 `cargo test -p rustide-core live_git_manager_round_trip -- --ignored` (bare
@@ -400,6 +407,9 @@ remote + clone/commit/push/pull/branch/stash/per-hunk stage),
 `cargo test -p rustide-core live_package_round_trip -- --ignored`,
 `cargo test -p rustide-core live_profile_round_trip -- --ignored`, and
 `cargo test -p rustide-core live_generated_program_compiles -- --ignored`,
+`cargo test -p rustide-core live_graphical_scaffold_and_example_check -- --ignored`
+(a fresh Graphical scaffold and a copy of `examples/hello-world` both
+`cargo check` as GUI programs),
 `cargo test -p rustide-core live_i18n_module_compiles_and_translates -- --ignored`,
 `cargo test -p rustide-core live_db_manager_round_trip -- --ignored`,
 `cargo test -p rustide-core live_icon_export_found_by_package_builder -- --ignored`,
@@ -461,7 +471,9 @@ layout code:
   and delete them, double-click for the handler stub, then Generate
   program and run it — every control behaves; flex tab equivalents too.
 - Double-click the Button — the Code tab opens with `button1_click()` stub.
-- F5 — the demo prints "Hello from hello-world!" in the Console; Stop works.
+- F5 — the demo's FMain window opens (Button "Hello"); clicking it prints
+  "Hello!" in the Terminal; Stop works. Move the button in the designer,
+  F5 again — the window shows the new position, handler edits intact.
 - New Project dialog creates a Graphical project that opens with FMain.
 - Open Folder portal picker opens a project.
 - **Resize check (v4 fix):** maximise, then un-maximise to ~1024x700 — the form's blue title bar stops at the form's right edge, no panel is clipped, the Console spans the full window width with its scrollbar at the right edge, nothing overlaps; then maximise again, same. At ~800x600 the same must hold.
