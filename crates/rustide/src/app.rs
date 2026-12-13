@@ -11881,6 +11881,20 @@ impl App {
         let mut column_items: Vec<Element<'_, Message>> =
             vec![widget::TextEditor::new(&self.editor)
                 .id(WidgetId::new(CODE_EDITOR_ID))
+                // Context menu OFF, deliberately: pinned
+                // libcosmic's TextEditor wrapper delegates id()
+                // to the inner editor, so wrapper and inner tree
+                // nodes both carry CODE_EDITOR_ID. The named-state
+                // drain (take_all_named) stores both under one
+                // name, the inner node is left State::None, and
+                // layout panics "Downcast on stateless state" on
+                // the second frame (Joel's startup panic,
+                // 2026-12-13). With the menu off the wrapper
+                // delegates tag/state/children to the inner
+                // editor — one node, one id. Trade-off: no
+                // right-click menu in the code editor; the SQL
+                // editor keeps its menu (it has no id).
+                .context_menu(false)
                 .on_action(Message::EditorAction)
                 .font(cosmic::iced::Font::MONOSPACE)
                 .size(self.settings.editor_font_size)
@@ -14382,5 +14396,106 @@ mod tests {
         app.settings.api_key = "sk-test".to_string();
         assert!(app.settings.is_configured());
         assert!(app.settings.chat_is_configured());
+    }
+
+    /// Simulate one `UserInterface::build` diff pass the way
+    /// iced_winit does it (drain named states, diff, clear),
+    /// then walk the tree: a node with a stateful tag but
+    /// `State::None` is exactly what panics in layout with
+    /// "Downcast on stateless state" (Joel, 2026-12-13).
+    fn build_frame(tree: &mut cosmic::iced::core::widget::Tree, mut element: Element<'_, Message>) {
+        use cosmic::iced::core::widget::tree::{State, Tag, NAMED};
+        NAMED.with(|named| {
+            *named.borrow_mut() = tree.take_all_named();
+        });
+        tree.diff(element.as_widget_mut());
+        NAMED.with(|named| named.borrow_mut().clear());
+        fn walk(tree: &cosmic::iced::core::widget::Tree, path: &str, bad: &mut Vec<String>) {
+            if tree.tag != Tag::stateless() && matches!(tree.state, State::None) {
+                bad.push(format!("{path} id={:?}", tree.id));
+            }
+            for (i, child) in tree.children.iter().enumerate() {
+                walk(child, &format!("{path}/{i}"), bad);
+            }
+        }
+        let mut bad = Vec::new();
+        walk(tree, "root", &mut bad);
+        assert!(bad.is_empty(), "stateless-state nodes after diff: {bad:?}");
+    }
+
+    #[test]
+    fn view_frames_never_leave_stateless_state_nodes() {
+        // Regression test for Joel's 2026-12-13 startup panic
+        // ("Downcast on stateless state" in TextEditor layout):
+        // cosmic's TextEditor wrapper duplicated CODE_EDITOR_ID
+        // onto wrapper + inner nodes. Also covers the sibling
+        // swaps: bottom-tab switches (named console scrollable
+        // vs unnamed tab scrollables), whole-centre sidebar
+        // switches, Settings toggles, and designer frames.
+        let mut app = test_app();
+        app.console_lines.push(ConsoleLine {
+            text: "hello".to_string(),
+            level: LogLevel::Stdout,
+            location: None,
+        });
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        // Startup: identical frames (the panic was frame 2).
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        // Bottom tabs: Terminal (named scrollable) <-> others.
+        for tab in [
+            BottomTab::Tasks,
+            BottomTab::Breakpoints,
+            BottomTab::Diagnostics,
+            BottomTab::Debug,
+            BottomTab::Profile,
+            BottomTab::Translations,
+            BottomTab::Console,
+            BottomTab::Tasks,
+            BottomTab::Console,
+        ] {
+            app.bottom_tab = tab;
+            build_frame(&mut tree, app.view());
+            build_frame(&mut tree, app.view());
+        }
+        // Whole-centre sidebar switches and back.
+        for sidebar in [
+            Sidebar::Git,
+            Sidebar::Database,
+            Sidebar::Icon,
+            Sidebar::Ai,
+            Sidebar::Explorer,
+            Sidebar::Database,
+            Sidebar::Explorer,
+        ] {
+            app.sidebar = sidebar;
+            build_frame(&mut tree, app.view());
+            build_frame(&mut tree, app.view());
+        }
+        // Settings toggles changing the view shape.
+        app.settings.show_status_bar = false;
+        build_frame(&mut tree, app.view());
+        app.settings.show_bottom_panel = false;
+        build_frame(&mut tree, app.view());
+        app.settings.show_breadcrumbs = false;
+        build_frame(&mut tree, app.view());
+        app.settings.show_status_bar = true;
+        app.settings.show_bottom_panel = true;
+        app.settings.show_breadcrumbs = true;
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        // Designer window frames (own cache in the real app).
+        let mut designer_tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut designer_tree, app.designer_view());
+        build_frame(&mut designer_tree, app.designer_view());
+        // Dialog frames (Settings, then New Project).
+        let mut dialog_tree = cosmic::iced::core::widget::Tree::empty();
+        app.show_settings_dialog = true;
+        build_frame(&mut dialog_tree, app.dialog().unwrap());
+        build_frame(&mut dialog_tree, app.dialog().unwrap());
+        app.show_settings_dialog = false;
+        app.show_new_dialog = true;
+        build_frame(&mut dialog_tree, app.dialog().unwrap());
+        build_frame(&mut dialog_tree, app.dialog().unwrap());
     }
 }
