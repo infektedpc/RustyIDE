@@ -13,8 +13,8 @@ tasks and breakpoints. RustyIDE copies that shape, adapted to Rust: forms are
 |---|---|
 | Menu + toolbar | Header bar: RustyIDE, New Project, Open Folder, Save, Build, Run (F5, accent), Debug, Package, Stop, Designer — plus file tabs in the header centre (`main.rs`, `app.rs`, …) and `+` for a new file |
 | Project Browser (Sources/Data tree) | Left panel: real files of the open project, grouped by directory (`Cargo.toml`, `src/`, `forms/`) — click a `.rs` file to edit it, a `.form.json` to design it (opens the designer window); Outline below lists the open file's structs/fns — click one to jump the cursor there |
-| Form designer + Toolbox | **Designer window** (its own window, closes without quitting the IDE): form tabs in the title row, Toolbox on the left (Button, Label, TextBox, CheckBox, Slider, Panel), dotted-grid canvas in the centre, Properties on the right; Flex tab shows the v5 tree-schema preview with its own inspector; `+` creates a new form |
-| Properties panel (changed = bold) | Designer window, right panel: Name, Text, X, Y, W, H, Bg colour, Visible, Enabled — edits apply live; properties that differ from a fresh control's default are shown **bold** |
+| Form designer + Toolbox | **Designer window** (its own window, closes without quitting the IDE): form tabs in the title row, Toolbox on the left (19 controls, grouped: Basic / Input / Choice / Numeric / Status / Display / Containers — Button, Label, TextBox, SearchBox, CheckBox, Toggler, RadioGroup, Dropdown, ListBox, Slider, SpinBox, ProgressBar, Spinner, Image, Divider, Panel, Frame, ScrollArea, Tabs), dotted-grid canvas in the centre, Properties on the right; Flex tab shows the v5 tree-schema preview with its own inspector; `+` creates a new form |
+| Properties panel (changed = bold) | Designer window, right panel: Name, Text/Label/Placeholder/Title/Content, Items / page titles + page texts (`|` separated), Value/Min/Max/Step, Selected index, Checked, Image path, X, Y, W, H, Bg colour, Visible, Enabled — only the fields the selected control actually has — edits apply live; properties that differ from a fresh control's default are shown **bold** |
 | Double-click a control → its event | Double-click a control on the canvas → opens the code file and inserts the handler stub if missing, cursor on the stub |
 | Code editor + syntax highlighting | Main window: multiline editor (libcosmic `TextEditor`) with breadcrumbs (`src > main.rs > fn main`), line count + cursor line shown, Save writes the file, tasks rescanned on save; autocomplete panel under the editor (`.` / `::` trigger, Enter/click accepts) |
 | Tasks (TODO/FIXME) | Bottom Tasks tab: TODO / FIXME / NOTE from the open file, with file + line |
@@ -54,26 +54,28 @@ own; closing the designer never quits the IDE (its window is opened with
 exits on close). The designer opens at startup next to the code window;
 the Designer button (header, and the icon rail) raises it again if closed.
 
-- Main window: icon rail (Files / Source Control / Design / Run — bundled
-  SVG icons, Pluto's pattern, not system-theme lookups), Explorer tree
-  grouped by directory with the Outline below (the Source Control rail
-  button swaps the centre for the full Git manager view), breadcrumbs
-  above the editor, bottom
-  panel Terminal | Tasks | Breakpoints | Problems | Debug, status bar
-  (branch + change count, diagnostics, rust-analyzer, Ln/Col).
+- Main window: icon rail (Files / Source Control / Database / Icon / AI /
+  Design / Run, Settings gear pinned at the bottom — bundled SVG icons,
+  Pluto's pattern, not system-theme lookups), Explorer tree grouped by
+  directory with the Outline below (rail buttons swap the centre for the
+  Git manager / DB manager / icon editor / AI panel), breadcrumbs above
+  the editor, bottom panel Terminal | Tasks | Breakpoints | Problems |
+  Debug | Profile | Translations, status bar (branch + change count,
+  diagnostics, rust-analyzer, Ln/Col, Spaces: N, UTF-8, language).
 - Designer window: form tabs in the title row (one per opened `.form.json`,
   Flex tab, `+` for a new form), Toolbox left, dotted-grid canvas centre,
-  Properties right, status bar with control count + sync state.
-- Pluto colours throughout: `#2E2E2E` base, `#FFFFFF`, `#3E88FF` accent,
-  `#A1C0EB` glow trail, `#CF7DFF` highlight. The mockup's orange is blue
-  here; the status bar is dark `#232323` with blue live bits, not a solid
-  blue bar.
+  Properties right, status bar with control count + grid snap + sync state.
+- Pluto Dark by default: `#2E2E2E` canvas, `#FFFFFF`, `#3E88FF` accent,
+  `#A1C0EB` glow trail, `#CF7DFF` highlight, `#232323` status bar with
+  blue live bits (not a solid blue bar). Settings offers Pluto Light
+  (dark text on light, Pluto-blue accent), Pluto Purple and High
+  Contrast Dark; themes apply live across both windows and persist.
 
 Not built (mockup shows them, the IDE does not fake them): File/Edit/View/
 Run/Help dropdown menus (the same actions are header buttons); minimap (the
 pinned text editor exposes no minimap); icon-rail Search / Extensions
-buttons (no search or extensions yet); an Output tab (no separate output channel — Terminal is the
-output); "Spaces: 4" (no indent setting to report). Keyboard shortcuts are
+buttons (no search or extensions yet); an Output tab (no separate output
+channel — Terminal is the output). Keyboard shortcuts are
 routed per window: Delete and Ctrl+Z/Y only fire in the designer window
 (the event listener now carries the window id); F5/F10/F11 stay global.
 File tabs keep unsaved text when switching (undo history does not survive a
@@ -235,15 +237,153 @@ Every visible button is wired — there are no decorative controls:
   does not modify it (read probe only; a read-only file opens
   read-only and says so); locked and not-a-database files refuse
   plainly. SQLite only — no PostgreSQL/MySQL server connections.
+- Icon editor (backlog round 9): the image rail button swaps the
+  code window's centre for a pixel icon editor (core `icon.rs`).
+  Tools left (pencil, eraser, fill, line, rectangle, ellipse,
+  eyedropper; filled-shape toggle), Pluto palette swatches + custom
+  `#RRGGBB` entry, master size 16/32/48/64/128/256, zoom with a
+  pixel grid, snapshot undo/redo, Clear. Canvas centre with a
+  transparency checkerboard; shape drags preview and commit on
+  release. Right: live previews at every standard size, Open
+  (path entry, xdg-portal Browse, or the project icon the package
+  builder would install), Save PNG, and "Export set → assets/"
+  writing `assets/icon.png` (256 — exactly where the package
+  builder's `find_icon` looks, so Package installs it into
+  `hicolor/256x256/apps/`) plus `assets/icons/icon-{16,32,48,64,
+  128,256}.png`. PNG only — SVG editing is not built, and the
+  view says so. AI generation (Joel asked "can we hook it to an
+  ai"): a prompt box + Generate wired to an OpenAI-compatible
+  images endpoint (`POST {base_url}/images/generations`) with
+  Joel's own API key; base URL, model and key are configurable in
+  Settings (gear button) and stored in the IDE settings file
+  (`~/.config/rustide/settings.ron`, chmod 0600, never in the
+  project, key shown masked only). A local image model cannot run
+  on the Haswell box, so generation is API-only and the view says
+  so; with no key the Generate area names what is missing and the
+  button is disabled — never a fake button. The request runs on a
+  worker thread; the generated image lands on the canvas at the
+  master size (undoable), provider errors surface the provider's
+  own message. Request construction and response parsing are
+  unit-tested against canned responses; a live generation needs
+  Joel's key and is unproven until he runs it.
+
+- AI coding assistant + MCP both ways (Joel: "add in a hook to ai to
+  help with coding", "make it compatable with the way these ai's hook
+  in with the connectors stuff", "both"): the sparkles rail button
+  swaps the centre for the AI panel (core `ai.rs` + `mcp.rs`).
+  Chat over an OpenAI-compatible chat completions endpoint with the
+  same provider/key as icon generation (chat base URL + chat model
+  configurable in Settings, gear button; same settings file, key
+  masked, never in the project; no key = plain setup message and
+  disabled buttons). Whole-response, not streaming — a "Thinking…"
+  indicator shows meanwhile. Context is explicit: Open file /
+  Selection / Diagnostics toggles with a "Will send: …" preview
+  line naming exactly what is attached (same helper builds the
+  preview and the request). Explain selection, Fix diagnostics and
+  Generate code actions; fix/generate replies become a proposed
+  edit shown as a diff (Git manager colours) with Apply / Reject —
+  Apply writes through the editor (undoable, unsaved until Save)
+  and refuses if the file changed since the proposal; code blocks
+  in replies get an explicit Insert-at-cursor button. Nothing is
+  ever applied silently.
+  MCP client (connectors in): add MCP servers (name + command +
+  args, the standard connector shape) in Settings, Connect in the
+  panel starts
+  the server over stdio, its `tools/list` tools are offered to the
+  model, and every tool call shows in the transcript with server,
+  tool, arguments and result (max 8 tool rounds per message). A
+  server that fails to start or dies mid-call is reported plainly
+  and chat continues without it.
+  MCP server (connectors out): `rustide --mcp [project]` serves the
+  project to an outside AI over stdio JSON-RPC, no GUI needed.
+  Tools: `list_files`, `read_file`, `write_file`, `edit_file`,
+  `search` (jailed to the project root — absolute paths, `..` and
+  symlink escapes refused), `diagnostics` (`cargo check`
+  JSON), `build`, `run_tests` (fixed cargo commands). There is
+  deliberately no shell tool. Read-only vs write is stated in
+  every tool description and `annotations.readOnlyHint`. Hook an
+  MCP client in with e.g.:
+  ```json
+  {
+    "mcpServers": {
+      "rustide": {
+        "command": "rustide",
+        "args": ["--mcp", "/path/to/project"]
+      }
+    }
+  }
+  ```
+  Live chat against a real provider is unproven until Joel runs it
+  with his key (request/response/tool loop are unit-tested against
+  canned data and a fake MCP server); the MCP server and client
+  are proven live against the built binary (ignored tests below).
+
+- Settings (gear button at the bottom of the icon rail, modal dialog):
+  Appearance (theme — Pluto Dark default / Pluto Light / Pluto Purple /
+  High Contrast Dark, applied live across both windows via a real
+  libcosmic custom theme plus palette roles for app-painted surfaces:
+  designer canvas + dotted grid, flex selection/guides, Git/AI diff
+  colours, DB NULL/BLOB, status bars, icon checkerboard; editor font
+  size 10–24 pt for the code editor, SQL editor and Terminal rows;
+  tab width 2/4/8 — Tab inserts spaces to the next tab stop, Shift+Tab
+  unindents, status bar reports Spaces: N; existing literal tabs keep
+  the pinned editor's built-in rendering width, which it does not
+  expose; word-wrap toggle), Editor/UI toggles (status bars, bottom
+  panel, Explorer Outline, breadcrumbs, designer window at startup,
+  designer grid snap to the 20-unit dotted grid, off by default so the
+  free drag stays free), and AI (provider base URL, image model, chat
+  base URL, chat model, masked/secure API key, MCP server add/remove —
+  moved here from the icon editor and AI panel, which now point at
+  Settings; the panel keeps Connect/Disconnect + tool display).
+  Everything persists in `~/.config/rustide/settings.ron` (chmod 0600):
+  appearance/editor/UI changes save at once, a typed replacement key
+  applies on Save/Close,
+  a malformed file needs a second informed Save and is never silently
+  overwritten, old settings files load with new fields defaulted.
+  DB-manager recents persist in settings too (they were session-only).
+  Authored form-control colours, icon pixels and swatches are user
+  data and are not themed.
+
+- Designer toolbox (2026-12-12, Joel: "i want all of those"): thirteen
+  new controls — Dropdown, Toggler, RadioGroup (one control with an
+  item list, both designers agree), ProgressBar, Spinner, Image,
+  Divider, SearchBox, SpinBox, ListBox, Tabs, ScrollArea, Frame —
+  grouped under category headers with a glyph each. Every one is
+  real end to end: placeable/draggable/selectable/deletable on the
+  absolute canvas with a faithful theme-palette preview, Properties
+  fields (changed-from-default bold), saved in `.form.json` (old
+  files load with defaults), generated into the flat-form program as
+  working libcosmic code with state + Message + handler
+  (`dropdown1_change(selected: usize)`, `toggler1_toggle(checked:
+  bool)`, `spin_box1_change(value: f64)`, …; double-click stubs use
+  the same signatures), present in the flex RON schema + flex
+  preview + inspector + `generate_ui_file`, and their texts/items/
+  page bodies are picked up by translation extraction. Honest
+  floors: Panel was always purely visual in the flat model (no
+  parent/children — controls paint over it in canvas order), so
+  Frame/ScrollArea/Tabs match that rather than half-nesting; Tabs
+  hold page titles + page text and the generated code switches
+  pages, but controls cannot live inside a tab page yet; a flat
+  ScrollArea scrolls its text content, controls over it do not
+  scroll (flex ScrollArea/Frame really nest children); the canvas
+  Image preview is a labelled placeholder naming the path (the
+  generated program and flex preview show the real image, and a
+  missing file shows "Image missing: …" instead of crashing);
+  flex Dropdown/RadioGroup/Slider/SpinBox with no event bound yet
+  generate a labelled "unbound — double-click to bind" placeholder
+  because libcosmic requires their callbacks. The ignored
+  live-compile test now generates a flat program containing EVERY
+  toolbox control plus a flex form with every new kind (bound, plus
+  one unbound) and `cargo check`s both against pinned libcosmic.
 
 ## What is NOT built yet
 
-- **Icon editor, online help** —
-  Gambas has both; RustyIDE does not yet.
+- **Online help** —
+  Gambas has it; RustyIDE does not yet.
   (Autocomplete, debugger stepping, the Git manager, the package
   builder, the profiler, the layout-sketch fix, the translation
-  manager and the DB manager from this list are built — see the
-  controls audit.)
+  manager, the DB manager and the icon editor from this list are
+  built — see the controls audit.)
 
 ## Verification
 
@@ -251,8 +391,8 @@ Every visible button is wired — there are no decorative controls:
 scripts/run-gate.sh   # cargo test + clippy + fmt --check
 ```
 
-Gate: `cargo test --workspace` (257 tests: 188 in rustide-core + 69 in rustide,
-plus 8 ignored live tests — run them explicitly with
+Gate: `cargo test --workspace` (314 tests: 230 in rustide-core + 84 in rustide,
+plus 11 ignored live tests — run them explicitly with
 `cargo test -p rustide --bin rustide live_gdb_breakpoint_round_trip -- --ignored`,
 `cargo test -p rustide-core live_git_round_trip -- --ignored`,
 `cargo test -p rustide-core live_git_manager_round_trip -- --ignored` (bare
@@ -261,7 +401,11 @@ remote + clone/commit/push/pull/branch/stash/per-hunk stage),
 `cargo test -p rustide-core live_profile_round_trip -- --ignored`, and
 `cargo test -p rustide-core live_generated_program_compiles -- --ignored`,
 `cargo test -p rustide-core live_i18n_module_compiles_and_translates -- --ignored`,
-and `cargo test -p rustide-core live_db_manager_round_trip -- --ignored`
+`cargo test -p rustide-core live_db_manager_round_trip -- --ignored`,
+`cargo test -p rustide-core live_icon_export_found_by_package_builder -- --ignored`,
+and `cargo test -p rustide-core live_mcp -- --ignored` (build `rustide`
+first: spawns the binary in `--mcp` server mode and drives it with real
+JSON-RPC, and connects the MCP client to it as an external process)
 — the generated-program one `cargo check`s a generated flat-form program
 and a generated v5 `.ui.rs` against the pinned libcosmic in a throwaway
 project under `target/`; the i18n one compiles and runs a generated
@@ -310,6 +454,12 @@ layout code:
   opens with the HelloWorld demo project.
 - Click a toolbox Button, click the canvas — the button appears; drag it —
   it moves; change Text in Properties — the canvas updates live.
+- **Toolbox check (2026-12-12):** place each of the thirteen new controls
+  (Dropdown, Toggler, RadioGroup, ProgressBar, Spinner, Image, Divider,
+  SearchBox, SpinBox, ListBox, Tabs, ScrollArea, Frame), edit their
+  Properties (items, value/range, selected, checked, image path), drag
+  and delete them, double-click for the handler stub, then Generate
+  program and run it — every control behaves; flex tab equivalents too.
 - Double-click the Button — the Code tab opens with `button1_click()` stub.
 - F5 — the demo prints "Hello from hello-world!" in the Console; Stop works.
 - New Project dialog creates a Graphical project that opens with FMain.

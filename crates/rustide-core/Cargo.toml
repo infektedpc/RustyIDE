@@ -27,3 +27,14 @@ libc = "0.2"
 # "hooks" is for the progress handler that stops a runaway
 # query from the SQL box after a deadline.
 rusqlite = { version = "0.38", features = ["bundled", "hooks"] }
+
+# Icon editor (backlog round 9): PNG decode/encode for the
+# pixel canvas + export set. `image`/`png` are already in the
+# workspace lockfile via libcosmic, so this adds no new crates.
+image = { version = "0.25", default-features = false, features = ["png"] }
+# AI icon generation: the provider returns base64 PNG
+# (OpenAI-compatible `b64_json`); already in the lockfile too.
+base64 = "0.22"
+# AI icon generation transport: one blocking HTTPS POST on a
+# worker thread. rustls, no OpenSSL system dependency.
+ureq = { version = "2", default-features = false, features = ["tls"] }

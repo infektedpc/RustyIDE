@@ -79,11 +79,9 @@ impl WidgetNode {
         if self.id == id {
             return Some(self);
         }
-        match &self.kind {
-            WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } => {
-                children.iter().find_map(|c| c.find(id))
-            }
-            _ => None,
+        match self.kind.children() {
+            Some(children) => children.iter().find_map(|c| c.find(id)),
+            None => None,
         }
     }
 
@@ -92,28 +90,24 @@ impl WidgetNode {
         if self.id == id {
             return Some(self);
         }
-        match &mut self.kind {
-            WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } => {
-                children.iter_mut().find_map(|c| c.find_mut(id))
-            }
-            _ => None,
+        match self.kind.children_mut() {
+            Some(children) => children.iter_mut().find_map(|c| c.find_mut(id)),
+            None => None,
         }
     }
 
     /// Number of nodes in this subtree, self included.
     pub fn count_nodes(&self) -> usize {
-        match &self.kind {
-            WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } => {
-                1 + children.iter().map(WidgetNode::count_nodes).sum::<usize>()
-            }
-            _ => 1,
+        match self.kind.children() {
+            Some(children) => 1 + children.iter().map(WidgetNode::count_nodes).sum::<usize>(),
+            None => 1,
         }
     }
 
     /// All node ids in this subtree, depth-first, self first.
     pub fn collect_ids(&self) -> Vec<String> {
         let mut ids = vec![self.id.clone()];
-        if let WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } = &self.kind {
+        if let Some(children) = self.kind.children() {
             for child in children {
                 ids.extend(child.collect_ids());
             }
@@ -207,6 +201,111 @@ pub enum WidgetKind {
         state_field: String,
         on_toggle: Option<String>,
     },
+    CheckBox {
+        label: String,
+        /// Generates a `bool` field on the form struct.
+        state_field: String,
+        #[serde(default)]
+        checked: bool,
+        on_toggle: Option<String>,
+    },
+    Slider {
+        #[serde(default)]
+        min: f32,
+        #[serde(default = "default_slider_max")]
+        max: f32,
+        /// Generates an `f32` field on the form struct.
+        state_field: String,
+        #[serde(default)]
+        value: f32,
+        on_change: Option<String>,
+    },
+    /// Dropdown/combo: `items` + selected index state.
+    Dropdown {
+        items: Vec<String>,
+        /// Generates an `Option<usize>` field.
+        state_field: String,
+        #[serde(default)]
+        selected: Option<usize>,
+        on_select: Option<String>,
+    },
+    /// A radio group as ONE node with options (the flat
+    /// designer models it the same way, so the two designers
+    /// agree): generated as a column of real radio buttons
+    /// sharing the selected-index state.
+    RadioGroup {
+        items: Vec<String>,
+        state_field: String,
+        #[serde(default)]
+        selected: Option<usize>,
+        on_select: Option<String>,
+    },
+    /// Determinate progress, `value` as a percent 0..=100
+    /// (same units as the flat designer's ProgressBar).
+    ProgressBar {
+        #[serde(default = "default_progress_value")]
+        value: f32,
+    },
+    /// Indeterminate circular spinner (libcosmic
+    /// `indeterminate_circular`).
+    Spinner,
+    /// Picture from a file path. Generated code checks the
+    /// file exists and shows a placeholder text when it does
+    /// not — a missing image never crashes the program.
+    Image {
+        path: String,
+    },
+    Divider,
+    SearchInput {
+        placeholder: String,
+        state_field: String,
+        on_input: Option<String>,
+    },
+    SpinBox {
+        label: String,
+        /// Generates an `f64` field on the form struct.
+        state_field: String,
+        #[serde(default)]
+        value: f64,
+        #[serde(default)]
+        min: f64,
+        #[serde(default = "default_spin_max")]
+        max: f64,
+        #[serde(default = "default_spin_step")]
+        step: f64,
+        on_change: Option<String>,
+    },
+    /// Selectable list: generated as a scrollable column of
+    /// buttons, the selected row highlighted.
+    ListBox {
+        items: Vec<String>,
+        state_field: String,
+        #[serde(default)]
+        selected: Option<usize>,
+        on_select: Option<String>,
+    },
+    /// Tab pages (title + body text). Generated as a row of
+    /// tab buttons switching the page body below — nested
+    /// controls inside a page are not modelled this round
+    /// (stated plainly, same floor as the flat designer).
+    Tabs {
+        pages: Vec<TabPage>,
+        state_field: String,
+        #[serde(default)]
+        selected: Option<usize>,
+        on_select: Option<String>,
+    },
+    /// Scrollable container around a child column.
+    ScrollArea {
+        spacing: u16,
+        children: Vec<WidgetNode>,
+    },
+    /// Titled group box around a child column.
+    Frame {
+        title: String,
+        spacing: u16,
+        children: Vec<WidgetNode>,
+    },
     /// A user-defined component discovered by the `syn` scanner
     /// (spec section 14). The canvas renders a proxy placeholder;
     /// codegen emits the real `module_path::constructor_fn(...)` call.
@@ -215,6 +314,59 @@ pub enum WidgetKind {
         constructor_fn: String,
         args: BTreeMap<String, ParamValue>,
     },
+}
+
+fn default_slider_max() -> f32 {
+    100.0
+}
+
+fn default_progress_value() -> f32 {
+    50.0
+}
+
+fn default_spin_max() -> f64 {
+    100.0
+}
+
+fn default_spin_step() -> f64 {
+    1.0
+}
+
+/// One tab page: a title on the tab strip, body text below it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TabPage {
+    pub title: String,
+    pub text: String,
+}
+
+impl WidgetKind {
+    /// Child nodes for container kinds (Column / Row /
+    /// ScrollArea / Frame); `None` for leaf kinds. The one
+    /// place that knows which kinds nest, so tree walks
+    /// (find / count / history / i18n) cannot drift apart.
+    pub fn children(&self) -> Option<&[WidgetNode]> {
+        match self {
+            WidgetKind::Column { children, .. }
+            | WidgetKind::Row { children, .. }
+            | WidgetKind::ScrollArea { children, .. }
+            | WidgetKind::Frame { children, .. } => Some(children),
+            _ => None,
+        }
+    }
+
+    pub fn children_mut(&mut self) -> Option<&mut Vec<WidgetNode>> {
+        match self {
+            WidgetKind::Column { children, .. }
+            | WidgetKind::Row { children, .. }
+            | WidgetKind::ScrollArea { children, .. }
+            | WidgetKind::Frame { children, .. } => Some(children),
+            _ => None,
+        }
+    }
+
+    pub fn is_container(&self) -> bool {
+        self.children().is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,5 +514,94 @@ mod tests {
         assert_eq!(schema.find_node("root_column").unwrap().id, "root_column");
         assert!(schema.find_node("nope").is_none());
         assert!(schema.root.find("btn_ok").is_some());
+    }
+
+    #[test]
+    fn new_kinds_ron_round_trip_and_tree_walk() {
+        let leaf = |id: &str, kind: WidgetKind| WidgetNode {
+            id: id.to_string(),
+            kind,
+            layout: LayoutProps {
+                width: SizeRule::Fill,
+                height: SizeRule::Shrink,
+                padding: 0,
+            },
+        };
+        let schema = FormSchema {
+            struct_name: "AllKinds".to_string(),
+            message_enum_name: "AllKindsMessage".to_string(),
+            kind: FormKind::MainWindow,
+            title: "All".to_string(),
+            root: WidgetNode {
+                id: "root_column".to_string(),
+                kind: WidgetKind::Column {
+                    spacing: 8,
+                    children: vec![
+                        leaf(
+                            "dd",
+                            WidgetKind::Dropdown {
+                                items: vec!["One".into(), "Two".into()],
+                                state_field: "dd".into(),
+                                selected: Some(1),
+                                on_select: Some("DdSelected".into()),
+                            },
+                        ),
+                        leaf(
+                            "frame",
+                            WidgetKind::Frame {
+                                title: "Group".into(),
+                                spacing: 4,
+                                children: vec![leaf(
+                                    "spin",
+                                    WidgetKind::SpinBox {
+                                        label: "Count".into(),
+                                        state_field: "count".into(),
+                                        value: 3.0,
+                                        min: 0.0,
+                                        max: 10.0,
+                                        step: 1.0,
+                                        on_change: Some("CountChanged".into()),
+                                    },
+                                )],
+                            },
+                        ),
+                        leaf(
+                            "tabs",
+                            WidgetKind::Tabs {
+                                pages: vec![TabPage {
+                                    title: "First".into(),
+                                    text: "Body".into(),
+                                }],
+                                state_field: "tab".into(),
+                                selected: Some(0),
+                                on_select: None,
+                            },
+                        ),
+                        leaf(
+                            "scroll",
+                            WidgetKind::ScrollArea {
+                                spacing: 4,
+                                children: vec![leaf(
+                                    "prog",
+                                    WidgetKind::ProgressBar { value: 25.0 },
+                                )],
+                            },
+                        ),
+                    ],
+                },
+                layout: LayoutProps {
+                    width: SizeRule::Fill,
+                    height: SizeRule::Fill,
+                    padding: 16,
+                },
+            },
+        };
+        let ron = ron::ser::to_string_pretty(&schema, ron::ser::PrettyConfig::default()).unwrap();
+        let back: FormSchema = ron::from_str(&ron).unwrap();
+        assert_eq!(back, schema);
+        // Tree walks descend into Frame / ScrollArea children.
+        assert!(schema.find_node("spin").is_some());
+        assert!(schema.find_node("prog").is_some());
+        assert_eq!(schema.root.count_nodes(), 7);
     }
 }

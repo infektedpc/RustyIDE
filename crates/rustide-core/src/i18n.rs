@@ -238,11 +238,17 @@ pub fn extract_from_form_json(json: &str, rel_path: &str) -> Result<Vec<Extracte
         .map_err(|e| format!("{rel_path}: cannot parse form: {e}"))?;
     let mut out = Vec::new();
     for control in &form.controls {
-        push_extracted(
-            &mut out,
-            &control.text,
-            format!("{rel_path}: {} ({})", control.name, control.kind.label()),
-        );
+        let loc = format!("{rel_path}: {} ({})", control.name, control.kind.label());
+        push_extracted(&mut out, &control.text, loc.clone());
+        // Item lists and tab pages are user-facing text too
+        // (toolbox expansion): dropdown/radio/list options,
+        // tab titles and page bodies. An image path is not.
+        for item in &control.items {
+            push_extracted(&mut out, item, loc.clone());
+        }
+        for page in &control.page_texts {
+            push_extracted(&mut out, page, loc.clone());
+        }
     }
     Ok(out)
 }
@@ -259,21 +265,50 @@ pub fn extract_from_form_ron(
     fn walk(node: &crate::ui_schema::WidgetNode, rel_path: &str, out: &mut Vec<ExtractedString>) {
         use crate::ui_schema::WidgetKind;
         let loc = |what: &str| format!("{rel_path}: {} ({what})", node.id);
+        // Own text before children, so a Frame's title precedes
+        // the strings inside it (reading order).
         match &node.kind {
-            WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } => {
-                for child in children {
-                    walk(child, rel_path, out);
-                }
-            }
             WidgetKind::Text { content, .. } => push_extracted(out, content, loc("text")),
             WidgetKind::Button { label, .. } => push_extracted(out, label, loc("button")),
-            WidgetKind::TextInput { placeholder, .. } => {
+            WidgetKind::TextInput { placeholder, .. }
+            | WidgetKind::SearchInput { placeholder, .. } => {
                 push_extracted(out, placeholder, loc("placeholder"))
             }
-            WidgetKind::Toggler { label, .. } => push_extracted(out, label, loc("toggler")),
-            // Custom widget string args are as often paths or ids
-            // as captions — not collected (state it, don't guess).
-            WidgetKind::Custom { .. } => {}
+            WidgetKind::Toggler { label, .. }
+            | WidgetKind::CheckBox { label, .. }
+            | WidgetKind::SpinBox { label, .. } => push_extracted(out, label, loc("label")),
+            WidgetKind::Dropdown { items, .. }
+            | WidgetKind::RadioGroup { items, .. }
+            | WidgetKind::ListBox { items, .. } => {
+                for item in items {
+                    push_extracted(out, item, loc("item"));
+                }
+            }
+            WidgetKind::Tabs { pages, .. } => {
+                for page in pages {
+                    push_extracted(out, &page.title, loc("tab"));
+                    push_extracted(out, &page.text, loc("tab page"));
+                }
+            }
+            WidgetKind::Frame { title, .. } => push_extracted(out, title, loc("frame")),
+            // No user-facing text: containers, numeric/status/
+            // display kinds, and Custom (its string args are as
+            // often paths or ids as captions — not collected,
+            // state it, don't guess). An image path is not text.
+            WidgetKind::Column { .. }
+            | WidgetKind::Row { .. }
+            | WidgetKind::ScrollArea { .. }
+            | WidgetKind::Slider { .. }
+            | WidgetKind::ProgressBar { .. }
+            | WidgetKind::Spinner
+            | WidgetKind::Image { .. }
+            | WidgetKind::Divider
+            | WidgetKind::Custom { .. } => {}
+        }
+        if let Some(children) = node.kind.children() {
+            for child in children {
+                walk(child, rel_path, out);
+            }
         }
     }
     walk(&schema.root, rel_path, &mut out);
@@ -705,6 +740,62 @@ mod tests {
         let found = extract_from_form_ron(ron, "forms/login.form.ron").unwrap();
         let sources: Vec<&str> = found.iter().map(|f| f.source.as_str()).collect();
         assert_eq!(sources, vec!["Sign in", "Username", "Go", "Remember me"]);
+    }
+
+    #[test]
+    fn extract_new_toolbox_texts_items_and_pages() {
+        // Flat: items and tab page bodies are user-visible text;
+        // the image path is not.
+        let mut form = crate::form::Form::new("FMain", 640, 480);
+        let d = form
+            .add_control(crate::form::ControlKind::Dropdown, 10, 10)
+            .id
+            .clone();
+        form.control_mut(&d).unwrap().items = vec!["Red".to_string(), "Green".to_string()];
+        let t = form
+            .add_control(crate::form::ControlKind::Tabs, 10, 60)
+            .id
+            .clone();
+        let tabs = form.control_mut(&t).unwrap();
+        tabs.items = vec!["General".to_string()];
+        tabs.page_texts = vec!["General settings".to_string()];
+        let img = form
+            .add_control(crate::form::ControlKind::Image, 10, 300)
+            .id
+            .clone();
+        form.control_mut(&img).unwrap().path = "assets/icon.png".to_string();
+        let found =
+            extract_from_form_json(&form.to_json().unwrap(), "forms/FMain.form.json").unwrap();
+        let sources: Vec<&str> = found.iter().map(|f| f.source.as_str()).collect();
+        assert_eq!(
+            sources,
+            vec!["Red", "Green", "General", "General settings"],
+            "path must not be extracted"
+        );
+
+        // Flex: items, tab titles/bodies, frame title, search
+        // placeholder and spin label inside containers.
+        let ron = r#"(
+            struct_name: "F",
+            message_enum_name: "FMessage",
+            title: "F",
+            root: (
+                id: "root_column",
+                kind: Frame(title: "Group", spacing: 4, children: [
+                    (id: "d", kind: Dropdown(items: ["Red"], state_field: "d", selected: Some(0), on_select: None), layout: (width: Fill, height: Shrink, padding: 0)),
+                    (id: "s", kind: SearchInput(placeholder: "Find", state_field: "q", on_input: None), layout: (width: Fill, height: Shrink, padding: 0)),
+                    (id: "n", kind: SpinBox(label: "Count", state_field: "n", value: 1.0, on_change: None), layout: (width: Fill, height: Shrink, padding: 0)),
+                    (id: "t", kind: Tabs(pages: [(title: "General", text: "Body")], state_field: "t", selected: Some(0), on_select: None), layout: (width: Fill, height: Shrink, padding: 0)),
+                ]),
+                layout: (width: Fill, height: Fill, padding: 16),
+            ),
+        )"#;
+        let found = extract_from_form_ron(ron, "forms/f.form.ron").unwrap();
+        let sources: Vec<&str> = found.iter().map(|f| f.source.as_str()).collect();
+        assert_eq!(
+            sources,
+            vec!["F", "Group", "Red", "Find", "Count", "General", "Body"]
+        );
     }
 
     #[test]

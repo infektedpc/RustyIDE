@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cosmic::app::{ApplicationExt, Core, Task};
@@ -29,28 +29,32 @@ use cosmic::iced::{
     alignment, event, keyboard, mouse, window, Color, Length, Point, Rectangle, Size,
 };
 use cosmic::widget::text_editor::{
-    Action as EditorAction, Content as EditorContent, Edit as EditorEdit, Motion as EditorMotion,
+    Action as EditorAction, Binding as EditorBinding, Content as EditorContent, Edit as EditorEdit,
+    KeyPress as EditorKeyPress, Motion as EditorMotion,
 };
 use cosmic::widget::{self, Id as WidgetId};
 use cosmic::{Application, Element};
 
+use rustide_core::ai::{self, ChatMessage, ContextPiece, ToolDef, ToolOutcome, TurnEvent};
 use rustide_core::breakpoints::Breakpoints;
 use rustide_core::codegen;
 use rustide_core::console::{classify_stderr_line, classify_stdout_line, ConsoleLine, LogLevel};
 use rustide_core::db::{
     self, Database, DbValue, GridPage, NewColumn, ObjectKind, QueryOutcome, TableInfo,
 };
-use rustide_core::form::{Control, ControlKind, Form};
+use rustide_core::form::{format_items, format_number, parse_items, Control, ControlKind, Form};
 use rustide_core::git::{
     self, BlameLine, Branch, CommitInfo, DiffFile, DiffLineKind, GitError, GitSnapshot, GitStatus,
     Remote, StashEntry,
 };
 use rustide_core::history::{read_property, CommandHistory, EditCommand, PropertyValue};
 use rustide_core::i18n::{self, Catalog};
+use rustide_core::icon::{self, IconImage, Rgba, ICON_SIZES};
 use rustide_core::layout::{
     canvas_to_form, canvas_transform, clamp_rect_to, clip_rect_to_bounds, control_rect, form_rect,
     plural, truncate_middle, window_to_form, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
 };
+use rustide_core::mcp::{self, McpClient, McpServerConfig, McpTool};
 use rustide_core::outline::{fn_at_line, outline_items, OutlineItem};
 use rustide_core::package::{self, PackageOutput};
 use rustide_core::profile::{
@@ -58,7 +62,9 @@ use rustide_core::profile::{
 };
 use rustide_core::project::{git_branch, scaffold_project, Project, ProjectKind};
 use rustide_core::run::{OutputLine, Running};
+use rustide_core::settings::{self, Settings};
 use rustide_core::sync_form_to_disk;
+use rustide_core::theme::{ThemeId, ThemePalette};
 use rustide_core::ui_schema::{FormSchema, WidgetKind};
 use rustide_core::{ensure_handler_exists, scan_tasks, user_logic_template, TaskItem};
 
@@ -70,11 +76,11 @@ use crate::dap::{
 use crate::flex::{flex_design_view, flex_inspector_view, login_demo_schema, FlexSchemaChoice};
 use crate::lsp::{CompletionItem, LspDiagnostic, LspEvent, LspStatus};
 
-// Joel's Pluto palette, used for the form canvas and accents.
-const BASE_GREY: &str = "#2E2E2E";
-const ACCENT_BLUE: &str = "#3E88FF";
-const GLOW_TRAIL: &str = "#A1C0EB";
-const HIGHLIGHT_PURPLE: &str = "#CF7DFF";
+// Colours come from the selected theme's palette
+// (`rustide_core::theme`): Pluto Dark is Joel's exact palette
+// (#2E2E2E canvas, #3E88FF accent, #A1C0EB glow trail,
+// #CF7DFF highlight, #232323 status bar) and the current
+// look; the other themes redefine every role.
 
 const CONSOLE_SCROLL_ID: &str = "console-scroll";
 /// Widget id of the code editor, so the completion panel can
@@ -94,9 +100,6 @@ const GRID_SPACING: f32 = 20.0;
 /// whatever outline was last computed — parsing a megabyte file
 /// on every Poll tick would stall typing.
 const OUTLINE_MAX_BYTES: usize = 200_000;
-/// Status-bar background: a shade darker than the #2E2E2E base so
-/// the bar reads as a bar, white text, blue live bits.
-const STATUS_BAR_BG: &str = "#232323";
 
 /// `PascalCase` struct name -> `snake_case` file stem
 /// (`"LoginForm"` -> `"login_form"`, `"MainForm"` ->
@@ -159,6 +162,116 @@ fn hex_color(hex: &str) -> Color {
     Color::from_rgb8(r, g, b)
 }
 
+/// `hex_color` with an alpha channel (grid dots, guides).
+fn hex_color_alpha(hex: &str, alpha: f32) -> Color {
+    Color {
+        a: alpha.clamp(0.0, 1.0),
+        ..hex_color(hex)
+    }
+}
+
+// Canvas preview helpers (toolbox expansion): faithful
+// per-kind painting for the designer canvas. Colours come
+// from the active theme palette; authored bg/fg stay user
+// data. Geometry is already clipped to the form rect by the
+// caller — helpers never draw outside (x, y, w, h) by design.
+fn canvas_fill_rect(frame: &mut Frame, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    if w > 0.0 && h > 0.0 {
+        frame.fill(
+            &Path::rectangle(Point::new(x, y), Size::new(w, h)),
+            Fill::from(color),
+        );
+    }
+}
+
+fn canvas_stroke_rect(frame: &mut Frame, x: f32, y: f32, w: f32, h: f32, color: Color, width: f32) {
+    if w > 0.0 && h > 0.0 {
+        frame.stroke(
+            &Path::rectangle(Point::new(x, y), Size::new(w, h)),
+            Stroke::default().with_color(color).with_width(width),
+        );
+    }
+}
+
+fn canvas_line(frame: &mut Frame, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) {
+    frame.stroke(
+        &Path::line(Point::new(x1, y1), Point::new(x2, y2)),
+        Stroke::default().with_color(color).with_width(width),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn canvas_text(
+    frame: &mut Frame,
+    content: String,
+    x: f32,
+    y: f32,
+    size: f32,
+    color: Color,
+    align_x: alignment::Horizontal,
+) {
+    frame.fill_text(Text {
+        content,
+        position: Point::new(x, y),
+        color,
+        size: size.into(),
+        align_x: align_x.into(),
+        align_y: alignment::Vertical::Center,
+        ..Default::default()
+    });
+}
+
+fn palette_srgb(hex: &str) -> cosmic::cosmic_theme::palette::Srgb {
+    let c = hex_color(hex);
+    cosmic::cosmic_theme::palette::Srgb::new(c.r, c.g, c.b)
+}
+
+fn palette_srgba(hex: &str) -> cosmic::cosmic_theme::palette::Srgba {
+    let c = hex_color(hex);
+    cosmic::cosmic_theme::palette::Srgba::new(c.r, c.g, c.b, 1.0)
+}
+
+/// The libcosmic theme for a Settings theme choice. Pluto
+/// Dark is libcosmic's own dark theme untouched — the exact
+/// current look. The other three are real custom themes
+/// built from the palette (background / containers / accent
+/// / text tint), so every libcosmic widget in both windows —
+/// header, dialogs, editor, buttons — follows the choice.
+/// App-painted surfaces use the palette roles directly.
+fn cosmic_theme_for(theme: ThemeId) -> cosmic::Theme {
+    if theme == ThemeId::PlutoDark {
+        return cosmic::Theme::dark();
+    }
+    let palette = theme.palette();
+    let mut builder = match theme {
+        ThemeId::PlutoLight => cosmic::cosmic_theme::ThemeBuilder::light(),
+        ThemeId::HighContrastDark => cosmic::cosmic_theme::ThemeBuilder::dark_high_contrast(),
+        _ => cosmic::cosmic_theme::ThemeBuilder::dark(),
+    }
+    .bg_color(palette_srgba(palette.background))
+    .primary_container_bg(palette_srgba(palette.surface))
+    .accent(palette_srgb(palette.accent))
+    .text_tint(palette_srgb(palette.text))
+    .neutral_tint(palette_srgb(palette.muted_text));
+    builder.secondary_container_bg = Some(palette_srgba(palette.surface_alt));
+    cosmic::Theme::custom(Arc::new(builder.build()))
+}
+
+/// Snap a form coordinate to the dotted grid when the
+/// Settings grid-snap toggle is on; identity when off (the
+/// free drag stays free). Applied after the existing
+/// canvas→form conversion — `layout.rs` drag math is
+/// untouched. Form-edge clamping in `add_control` /
+/// `move_control` still wins at the edges, so a control can
+/// sit off-grid only where the form edge forces it.
+fn snap_to_grid(value: f32, snap: bool) -> f32 {
+    if snap {
+        (value / GRID_SPACING).round() * GRID_SPACING
+    } else {
+        value
+    }
+}
+
 /// Which designer the designer window shows. `Form(i)` is the
 /// i-th opened `.form.json` (v4 absolute canvas); `Flex` is the
 /// v5 tree-schema preview. The designer window's tab row switches
@@ -204,6 +317,16 @@ pub enum Sidebar {
     /// whole centre — a grid in the 230px sidebar would be
     /// unreadable.
     Database,
+    /// Icon editor (backlog round 9): pixel canvas + tools,
+    /// export set for the package builder, AI generation with
+    /// Joel's own API key. Whole centre, like Git/Database —
+    /// the canvas needs the width.
+    Icon,
+    /// AI coding assistant (Joel: "add in a hook to ai to
+    /// help with coding", MCP-compatible both ways): chat
+    /// with visible context, proposed-edit diffs, MCP client
+    /// connectors. Whole centre, like Git/Database/Icon.
+    Ai,
 }
 
 /// One git operation for the background worker thread. Every
@@ -477,12 +600,11 @@ impl DbConfirm {
 /// DB manager state (backlog round 8). The open `Database`
 /// lives here; schema/page snapshots are refreshed after every
 /// write so the grid can never show stale rows as current.
-/// `recents` is session-only (the IDE has no user-level
-/// settings store yet) and is labelled as such in the view.
+/// Recent databases live in `App::settings.db_recents`
+/// (persisted in the settings file since the Settings round).
 struct DbManagerState {
     db: Option<Database>,
     path_input: String,
-    recents: Vec<PathBuf>,
     schema: Vec<TableInfo>,
     selected: Option<String>,
     page: Option<GridPage>,
@@ -504,7 +626,6 @@ impl Default for DbManagerState {
         Self {
             db: None,
             path_input: String::new(),
-            recents: Vec::new(),
             schema: Vec::new(),
             selected: None,
             page: None,
@@ -532,6 +653,237 @@ impl DbManagerState {
     fn selected_table(&self) -> Option<&TableInfo> {
         let name = self.selected.as_ref()?;
         self.schema.iter().find(|t| &t.name == name)
+    }
+}
+
+/// Icon editor tools (backlog round 9). A small honest set —
+/// every one mutates the canvas for real; there is no airbrush
+/// or layer stack pretending to exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconTool {
+    Pencil,
+    Eraser,
+    Fill,
+    Line,
+    Rect,
+    Ellipse,
+    Eyedropper,
+}
+
+impl IconTool {
+    fn label(self) -> &'static str {
+        match self {
+            IconTool::Pencil => "Pencil",
+            IconTool::Eraser => "Eraser",
+            IconTool::Fill => "Fill",
+            IconTool::Line => "Line",
+            IconTool::Rect => "Rectangle",
+            IconTool::Ellipse => "Ellipse",
+            IconTool::Eyedropper => "Eyedropper",
+        }
+    }
+}
+
+/// Icon editor state (backlog round 9): the master canvas,
+/// tool/colour, snapshot undo/redo (the flex history is
+/// command-based on a tree; pixels snapshot simpler and the
+/// canvas is at most 256x256 in normal use), open/save paths,
+/// the AI prompt, and cached size previews. Provider
+/// settings are NOT here: they live in `App::settings`,
+/// edited only in the Settings dialog (gear button).
+struct IconEditorState {
+    image: IconImage,
+    tool: IconTool,
+    colour: Rgba,
+    hex_input: String,
+    filled: bool,
+    /// Display size of one canvas pixel, in points.
+    cell_px: f32,
+    undo: Vec<IconImage>,
+    redo: Vec<IconImage>,
+    /// Last pencil/eraser point of the current stroke, for
+    /// line interpolation between mouse samples.
+    stroke_last: Option<(i32, i32)>,
+    /// Shape drag in progress: (start, current) pixel.
+    shape_drag: Option<((i32, i32), (i32, i32))>,
+    path_input: String,
+    notice: Option<String>,
+    error: Option<String>,
+    prompt: String,
+    generating: bool,
+    rx: Option<Receiver<Result<IconImage, String>>>,
+    /// Cached previews at the standard sizes, refreshed when
+    /// the canvas changes (`previews_dirty`), not per frame.
+    previews: Vec<(u32, cosmic::iced::widget::image::Handle)>,
+    previews_dirty: bool,
+}
+
+impl Default for IconEditorState {
+    fn default() -> Self {
+        Self {
+            image: IconImage::new(128),
+            tool: IconTool::Pencil,
+            // Pluto accent blue, opaque.
+            colour: [0x3E, 0x88, 0xFF, 255],
+            hex_input: "#3E88FF".to_string(),
+            filled: false,
+            cell_px: 4.0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            stroke_last: None,
+            shape_drag: None,
+            path_input: String::new(),
+            notice: None,
+            error: None,
+            prompt: String::new(),
+            generating: false,
+            rx: None,
+            previews: Vec::new(),
+            previews_dirty: true,
+        }
+    }
+}
+
+impl IconEditorState {
+    /// Snapshot the canvas for undo (cap 50), clearing redo.
+    /// Called once per stroke/shape/fill/generation, not per
+    /// mouse sample.
+    fn snapshot(&mut self) {
+        self.undo.push(self.image.clone());
+        if self.undo.len() > 50 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// The colour the current tool paints with (eraser paints
+    /// transparency).
+    fn paint_colour(&self) -> Rgba {
+        if self.tool == IconTool::Eraser {
+            icon::TRANSPARENT
+        } else {
+            self.colour
+        }
+    }
+}
+
+/// One line in the AI panel transcript. Tool calls are their
+/// own entries — every MCP tool the model uses is visible
+/// with its arguments and result, never invisible.
+#[derive(Debug, Clone)]
+enum AiEntry {
+    User(String),
+    Assistant(String),
+    Tool {
+        server: String,
+        tool: String,
+        args_summary: String,
+        result: Option<(String, bool)>,
+    },
+    Error(String),
+}
+
+/// Which code action a chat turn is, so the reply's code
+/// block becomes a proposed edit (Fix/Generate) or stays
+/// plain chat (Send/Explain).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AiActionKind {
+    Chat,
+    Explain,
+    Fix,
+    Generate,
+}
+
+/// A model-proposed complete-file replacement awaiting
+/// Apply/Reject. `old_text` is the editor text at send time;
+/// Apply refuses if the file changed since, so a stale
+/// proposal can never clobber newer edits.
+#[derive(Debug, Clone)]
+struct AiProposedEdit {
+    path: PathBuf,
+    old_text: String,
+    new_text: String,
+}
+
+/// Events from the AI worker thread (chat turn or MCP
+/// connect), drained on the Poll tick like git/package.
+enum AiEvent {
+    Turn(TurnEvent),
+    Done {
+        /// Conversation history after the turn (assistant/tool
+        /// messages appended by the core loop).
+        history: Vec<ChatMessage>,
+        text: String,
+    },
+    Failed(String),
+    McpConnected {
+        name: String,
+        server_name: String,
+        tools: Vec<McpTool>,
+    },
+    McpConnectFailed {
+        name: String,
+        message: String,
+    },
+}
+
+/// AI coding assistant state. Provider settings and the MCP
+/// server list are NOT here: they live in `App::settings`,
+/// edited only in the Settings dialog (gear button), so the
+/// key exists in exactly one place. The panel keeps
+/// connect/disconnect + tool display. Connected MCP clients
+/// live behind a mutex shared with the chat worker thread.
+struct AiPanelState {
+    input: String,
+    entries: Vec<AiEntry>,
+    /// Conversation history (user/assistant/tool messages;
+    /// system + context are assembled fresh per send).
+    history: Vec<ChatMessage>,
+    busy: bool,
+    rx: Option<Receiver<AiEvent>>,
+    /// MCP connect workers report here (separate from the
+    /// chat channel so a connect never disturbs a turn).
+    mcp_rxs: Vec<Receiver<AiEvent>>,
+    /// Context toggles — what will be sent is listed in the
+    /// panel before sending, never a surprise.
+    include_file: bool,
+    include_selection: bool,
+    include_diagnostics: bool,
+    pending_action: AiActionKind,
+    /// Editor snapshot for a Fix/Generate turn in flight.
+    pending_target: Option<(PathBuf, String)>,
+    proposed: Option<AiProposedEdit>,
+    notice: Option<String>,
+    error: Option<String>,
+    /// Connected servers by configured name: tools discovered
+    /// at connect time (the clients themselves are in
+    /// `mcp_clients`).
+    mcp_connected: HashMap<String, Vec<McpTool>>,
+    mcp_connecting: HashSet<String>,
+    mcp_clients: Arc<Mutex<HashMap<String, McpClient>>>,
+}
+
+impl Default for AiPanelState {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            entries: Vec::new(),
+            history: Vec::new(),
+            busy: false,
+            rx: None,
+            mcp_rxs: Vec::new(),
+            include_file: true,
+            include_selection: true,
+            include_diagnostics: true,
+            pending_action: AiActionKind::Chat,
+            pending_target: None,
+            proposed: None,
+            notice: None,
+            error: None,
+            mcp_connected: HashMap::new(),
+            mcp_connecting: HashSet::new(),
+            mcp_clients: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 }
 
@@ -624,6 +976,112 @@ pub enum Message {
     /// Icon rail: show the DB manager (or collapse it when it
     /// is already visible).
     RailDatabase,
+    /// Icon rail: show the icon editor (or collapse it when it
+    /// is already visible).
+    RailIcon,
+    /// Icon rail: show the AI coding assistant (or collapse
+    /// it when it is already visible).
+    RailAi,
+    // AI coding assistant (MCP both ways).
+    AiInputChanged(String),
+    /// Send the input box as a chat message.
+    AiSend,
+    /// Explain the selection (or the open file).
+    AiExplain,
+    /// Ask the model to fix the current diagnostics; the
+    /// reply's code block becomes a proposed edit.
+    AiFix,
+    /// Generate code from the input box prompt; proposed edit.
+    AiGenerate,
+    /// Apply the proposed edit through the editor (undoable).
+    AiApplyEdit,
+    /// Reject the proposed edit; editor untouched.
+    AiRejectEdit,
+    /// Insert a code block from an assistant entry at the
+    /// editor cursor: (entry index, block index). Explicit
+    /// click only, never automatic.
+    AiInsertBlock(usize, usize),
+    AiIncludeFileToggled(bool),
+    AiIncludeSelectionToggled(bool),
+    AiIncludeDiagnosticsToggled(bool),
+    AiMcpConnect(String),
+    AiMcpDisconnect(String),
+    // Settings dialog (gear button, bottom of the icon rail).
+    // Appearance/editor/UI changes apply live and save at
+    // once; AI text fields save on Save / Close (the key
+    // entry is separate from the stored key).
+    SettingsOpen,
+    SettingsClose,
+    /// Close the dialog without writing the settings file
+    /// (the escape hatch when the file is malformed or
+    /// unwritable; changes already applied stay for this
+    /// session but are not persisted).
+    SettingsCloseWithoutSaving,
+    SettingsThemeSelected(ThemeId),
+    SettingsFontSizeChanged(u16),
+    SettingsTabWidthSelected(u16),
+    SettingsWordWrapToggled(bool),
+    SettingsShowStatusBarToggled(bool),
+    SettingsShowBottomPanelToggled(bool),
+    SettingsShowOutlineToggled(bool),
+    SettingsShowBreadcrumbsToggled(bool),
+    SettingsOpenDesignerOnStartupToggled(bool),
+    SettingsGridSnapToggled(bool),
+    SettingsBaseUrlChanged(String),
+    SettingsImageModelChanged(String),
+    SettingsChatBaseUrlChanged(String),
+    SettingsChatModelChanged(String),
+    SettingsKeyChanged(String),
+    SettingsKeyVisibility,
+    /// Save the AI fields (and everything else) to the
+    /// settings file, honouring the malformed-file guard.
+    SettingsSave,
+    SettingsMcpNameChanged(String),
+    SettingsMcpCommandChanged(String),
+    SettingsMcpArgsChanged(String),
+    /// Add the MCP server in the form to settings (saved).
+    SettingsMcpAdd,
+    /// Remove a configured MCP server (disconnects first).
+    SettingsMcpRemove(String),
+    // Icon editor (backlog round 9).
+    IconToolSelected(IconTool),
+    IconColourSelected(Rgba),
+    IconHexChanged(String),
+    /// Apply the hex entry as the current colour.
+    IconHexApply,
+    IconFilledToggled(bool),
+    /// Canvas mouse press at pixel (x, y).
+    IconCanvasPress(i32, i32),
+    /// Canvas mouse drag to pixel (x, y).
+    IconCanvasDrag(i32, i32),
+    /// Canvas mouse release: commit a shape drag.
+    IconCanvasRelease,
+    IconUndo,
+    IconRedo,
+    /// Clear the canvas to transparent (undoable).
+    IconClear,
+    /// Change the master canvas size (resizes the image).
+    IconMasterSize(u32),
+    /// Zoom the canvas display (+1 / -1 step).
+    IconZoom(i32),
+    IconPathChanged(String),
+    /// Open the PNG at the path in the entry box.
+    IconOpenPath,
+    /// Pick a PNG with the xdg-portal chooser.
+    IconOpenPicker,
+    IconPicked(Option<String>),
+    IconPickFailed(String),
+    /// Open the icon the package builder would use, if any.
+    IconOpenProjectIcon,
+    /// Save the canvas as PNG at the entry-box path (or
+    /// `assets/icon.png` in the project when empty).
+    IconSave,
+    /// Write the standard-size set into the project's assets/.
+    IconExportSet,
+    IconPromptChanged(String),
+    /// Generate an icon from the prompt via the configured AI
+    /// provider (worker thread; refuses plainly with no key).
+    IconGenerate,
     // DB manager (backlog round 8).
     DbPathChanged(String),
     /// Open the database at the path in the entry box.
@@ -748,6 +1206,18 @@ pub enum Message {
     PropBgChanged(String),
     PropVisibleToggled(bool),
     PropEnabledToggled(bool),
+    /// Toolbox-expansion properties: item list / tab page
+    /// bodies (`|` separated), numeric value + range, selected
+    /// index, checked state, image path.
+    PropItemsChanged(String),
+    PropPageTextsChanged(String),
+    PropValueChanged(String),
+    PropMinChanged(String),
+    PropMaxChanged(String),
+    PropStepChanged(String),
+    PropSelectedChanged(String),
+    PropCheckedToggled(bool),
+    PropPathChanged(String),
     // Flex canvas (v5 Milestone 2): click-to-select and live
     // inspector edits on the in-memory FormSchema. Milestone 3
     // routes those edits through CommandHistory and debounced
@@ -755,11 +1225,21 @@ pub enum Message {
     FlexSchemaSelected(FlexSchemaChoice),
     FlexSelect(String),
     FlexLabelChanged(String),
+    FlexPlaceholderChanged(String),
+    FlexItemsChanged(String),
+    FlexNumberChanged(String),
     FlexPaddingChanged(String),
     FlexUndo,
     FlexRedo,
     // Code editor.
     EditorAction(EditorAction),
+    /// Tab in the code editor: accept the completion when
+    /// the panel is open, else insert spaces to the next
+    /// tab stop (Settings tab width).
+    EditorTab,
+    /// Shift+Tab: remove up to one tab width of leading
+    /// spaces from the cursor line / selected lines.
+    EditorUnindent,
     /// Insert the visible completion item at `index` (filtered
     /// list order, see `completion_visible_items`) at the cursor.
     CompletionAccept(usize),
@@ -800,6 +1280,10 @@ struct FormCanvasData {
     form: Form,
     selected: Option<String>,
     pending: Option<ControlKind>,
+    /// Active theme palette: canvas chrome (form bg, grid,
+    /// title strip, borders) follows it; authored control
+    /// bg/fg colours are user data and stay as authored.
+    palette: ThemePalette,
 }
 
 /// Drag state held by the canvas program.
@@ -985,13 +1469,15 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
         {
             frame.fill(
                 &Path::rectangle(Point::new(sx, sy), Size::new(sw, sh)),
-                Fill::from(Color::from_rgba(0.0, 0.0, 0.0, 0.35)),
+                Fill::from(Color::from_rgba(0.0, 0.0, 0.0, self.palette.shadow_alpha)),
             );
         }
-        // Form background: Joel's dark grey base, so white text reads.
+        // Form background from the theme palette (Pluto Dark:
+        // Joel's #2E2E2E base; Pluto Light: near-white with
+        // dark grid/name tags, never white-on-off-white).
         frame.fill(
             &Path::rectangle(Point::new(fx, fy), Size::new(fw, fh)),
-            Fill::from(hex_color(BASE_GREY)),
+            Fill::from(hex_color(self.palette.canvas_background)),
         );
         // Dotted grid (UI restyle round): the mockup's designer
         // canvas has a dotted grid. Dots every 20 form units,
@@ -1006,7 +1492,10 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 while gx < fx + fw {
                     frame.fill(
                         &Path::circle(Point::new(gx, gy), (1.2 * scale).max(0.8)),
-                        Fill::from(Color::from_rgba(1.0, 1.0, 1.0, 0.10)),
+                        Fill::from(hex_color_alpha(
+                            self.palette.canvas_grid,
+                            self.palette.canvas_grid_alpha,
+                        )),
                     );
                     gx += step;
                 }
@@ -1019,12 +1508,12 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
             let bar_h = (22.0 * scale).max(10.0);
             frame.fill(
                 &Path::rectangle(Point::new(fx, fy), Size::new(fw, bar_h)),
-                Fill::from(hex_color(ACCENT_BLUE)),
+                Fill::from(hex_color(self.palette.canvas_title_background)),
             );
             frame.fill_text(Text {
                 content: self.form.name.clone(),
                 position: Point::new(fx + 8.0 * scale, fy + bar_h / 2.0),
-                color: Color::WHITE,
+                color: hex_color(self.palette.canvas_title_text),
                 size: (12.0 * scale).max(7.0).into(),
                 align_x: alignment::Horizontal::Left.into(),
                 align_y: alignment::Vertical::Center,
@@ -1035,7 +1524,7 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
         frame.stroke(
             &Path::rectangle(Point::new(fx, fy), Size::new(fw, fh)),
             Stroke::default()
-                .with_color(hex_color(GLOW_TRAIL))
+                .with_color(hex_color(self.palette.canvas_border))
                 .with_width(1.0),
         );
         for c in &self.form.controls {
@@ -1056,25 +1545,441 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 continue;
             };
             let rect = Path::rectangle(Point::new(x, y), Size::new(w, h));
+            // Faithful per-kind preview (toolbox expansion).
+            // Palette roles for chrome, authored bg/fg for the
+            // control itself. Kinds that draw their own text
+            // suppress the generic centred caption below.
+            let fg = hex_color(&c.fg);
+            let accent = hex_color(self.palette.accent);
+            let muted = hex_color(self.palette.muted_text);
+            let track = hex_color(self.palette.canvas_control_track);
+            let text_size = (13.0 * scale).clamp(7.0, 14.0);
+            let small_size = (11.0 * scale).clamp(6.5, 12.0);
+            let show_text = h >= 12.0;
+            let panel_fill: &str = if c.bg == "#2E2E2E" {
+                self.palette.canvas_panel_default
+            } else {
+                &c.bg
+            };
             match c.kind {
                 // A slider is a dark track with a thumb, not a solid
                 // bar of colour: a solid #A1C0EB rect is what read
                 // as a "giant blue rectangle" in the bug screenshot.
+                // Thumb position follows the value in its range.
                 ControlKind::Slider => {
-                    frame.fill(&rect, Fill::from(hex_color("#4A4A4A")));
+                    frame.fill(&rect, Fill::from(track));
                     let thumb_w = (14.0 * scale).max(6.0).min(w);
+                    let frac = if c.max > c.min {
+                        ((c.clamped_value() - c.min) / (c.max - c.min)) as f32
+                    } else {
+                        0.0
+                    };
                     let thumb = Path::rectangle(
-                        Point::new(x + (w - thumb_w) / 2.0, y),
+                        Point::new(x + (w - thumb_w) * frac.clamp(0.0, 1.0), y),
                         Size::new(thumb_w, h),
                     );
                     frame.fill(&thumb, Fill::from(hex_color(&c.bg)));
                 }
-                // A panel's default bg is the same #2E2E2E as the
-                // form, so it was invisible; lighten it so the
-                // container reads as a container.
+                // Containers whose default bg is the Pluto Dark
+                // form colour use the palette panel shade so
+                // they stay readable in every theme; a
+                // recoloured container keeps its authored bg.
+                // Panel/Frame/ScrollArea/Tabs are visual
+                // containers in the flat model: controls placed
+                // over them paint in canvas order (no nesting),
+                // exactly as Panel always behaved.
                 ControlKind::Panel => {
-                    let fill: &str = if c.bg == BASE_GREY { "#3A3A3A" } else { &c.bg };
-                    frame.fill(&rect, Fill::from(hex_color(fill)));
+                    frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+                }
+                ControlKind::Frame => {
+                    frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+                    if show_text && !c.text.is_empty() {
+                        canvas_text(
+                            &mut frame,
+                            c.text.clone(),
+                            x + 8.0,
+                            y + text_size,
+                            text_size,
+                            fg,
+                            alignment::Horizontal::Left,
+                        );
+                    }
+                    canvas_line(
+                        &mut frame,
+                        x + 4.0,
+                        y + text_size * 2.0,
+                        x + w - 4.0,
+                        y + text_size * 2.0,
+                        muted,
+                        1.0,
+                    );
+                }
+                ControlKind::ScrollArea => {
+                    frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+                    if show_text {
+                        for (i, line) in c.text.lines().take(12).enumerate() {
+                            let ly = y + text_size + i as f32 * text_size * 1.4;
+                            if ly > y + h - 4.0 {
+                                break;
+                            }
+                            canvas_text(
+                                &mut frame,
+                                line.to_string(),
+                                x + 8.0,
+                                ly,
+                                small_size,
+                                fg,
+                                alignment::Horizontal::Left,
+                            );
+                        }
+                    }
+                    // Scrollbar hint on the right edge.
+                    canvas_fill_rect(&mut frame, x + w - 8.0, y + 4.0, 4.0, h - 8.0, track);
+                    canvas_fill_rect(
+                        &mut frame,
+                        x + w - 8.0,
+                        y + 4.0,
+                        4.0,
+                        (h - 8.0) * 0.4,
+                        accent,
+                    );
+                }
+                ControlKind::Tabs => {
+                    frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+                    let strip_h = (26.0 * scale).clamp(14.0, 30.0).min(h);
+                    if !c.items.is_empty() {
+                        let tab_w = w / c.items.len() as f32;
+                        for (i, title) in c.items.iter().enumerate() {
+                            let tx = x + i as f32 * tab_w;
+                            if c.selected_index() == Some(i) {
+                                canvas_fill_rect(&mut frame, tx, y, tab_w, strip_h, accent);
+                            }
+                            if strip_h >= 12.0 {
+                                canvas_text(
+                                    &mut frame,
+                                    title.clone(),
+                                    tx + tab_w / 2.0,
+                                    y + strip_h / 2.0,
+                                    small_size,
+                                    if c.selected_index() == Some(i) {
+                                        hex_color(self.palette.on_accent)
+                                    } else {
+                                        fg
+                                    },
+                                    alignment::Horizontal::Center,
+                                );
+                            }
+                        }
+                    }
+                    canvas_line(&mut frame, x, y + strip_h, x + w, y + strip_h, muted, 1.0);
+                    if show_text {
+                        if let Some(i) = c.selected_index() {
+                            if let Some(body) = c.page_texts.get(i) {
+                                canvas_text(
+                                    &mut frame,
+                                    body.clone(),
+                                    x + 8.0,
+                                    y + strip_h + text_size,
+                                    small_size,
+                                    fg,
+                                    alignment::Horizontal::Left,
+                                );
+                            }
+                        }
+                    }
+                }
+                ControlKind::CheckBox => {
+                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+                    let box_size = (16.0 * scale).clamp(8.0, 20.0).min(h).min(w);
+                    let bx = x + 6.0;
+                    let by = y + (h - box_size) / 2.0;
+                    canvas_stroke_rect(&mut frame, bx, by, box_size, box_size, muted, 1.5);
+                    if c.checked {
+                        canvas_fill_rect(&mut frame, bx, by, box_size, box_size, accent);
+                        canvas_text(
+                            &mut frame,
+                            "✓".to_string(),
+                            bx + box_size / 2.0,
+                            by + box_size / 2.0,
+                            box_size * 0.8,
+                            hex_color(self.palette.on_accent),
+                            alignment::Horizontal::Center,
+                        );
+                    }
+                    if show_text && !c.text.is_empty() {
+                        canvas_text(
+                            &mut frame,
+                            c.text.clone(),
+                            bx + box_size + 6.0,
+                            y + h / 2.0,
+                            text_size,
+                            fg,
+                            alignment::Horizontal::Left,
+                        );
+                    }
+                }
+                ControlKind::Dropdown => {
+                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+                    if show_text {
+                        let (label, color) = match c.selected_index() {
+                            Some(i) => (c.items[i].clone(), fg),
+                            None => ("(no selection)".to_string(), muted),
+                        };
+                        canvas_text(
+                            &mut frame,
+                            label,
+                            x + 8.0,
+                            y + h / 2.0,
+                            text_size,
+                            color,
+                            alignment::Horizontal::Left,
+                        );
+                        canvas_text(
+                            &mut frame,
+                            "▾".to_string(),
+                            x + w - 10.0,
+                            y + h / 2.0,
+                            text_size,
+                            fg,
+                            alignment::Horizontal::Center,
+                        );
+                    }
+                }
+                ControlKind::Toggler => {
+                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+                    let pill_w = (44.0 * scale).clamp(24.0, 52.0).min(w);
+                    let pill_h = (22.0 * scale).clamp(12.0, 26.0).min(h);
+                    let px = x + 6.0;
+                    let py = y + (h - pill_h) / 2.0;
+                    canvas_fill_rect(
+                        &mut frame,
+                        px,
+                        py,
+                        pill_w,
+                        pill_h,
+                        if c.checked { accent } else { track },
+                    );
+                    let knob_r = pill_h / 2.0 - 2.0;
+                    let knob_x = if c.checked {
+                        px + pill_w - pill_h / 2.0
+                    } else {
+                        px + pill_h / 2.0
+                    };
+                    frame.fill(
+                        &Path::circle(Point::new(knob_x, y + h / 2.0), knob_r.max(2.0)),
+                        Fill::from(hex_color(self.palette.text)),
+                    );
+                    if show_text && !c.text.is_empty() {
+                        canvas_text(
+                            &mut frame,
+                            c.text.clone(),
+                            px + pill_w + 8.0,
+                            y + h / 2.0,
+                            text_size,
+                            fg,
+                            alignment::Horizontal::Left,
+                        );
+                    }
+                }
+                ControlKind::RadioGroup => {
+                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+                    if c.items.is_empty() {
+                        if show_text {
+                            canvas_text(
+                                &mut frame,
+                                "(no items)".to_string(),
+                                x + 8.0,
+                                y + h / 2.0,
+                                small_size,
+                                muted,
+                                alignment::Horizontal::Left,
+                            );
+                        }
+                    } else {
+                        let row_h = h / c.items.len() as f32;
+                        for (i, item) in c.items.iter().enumerate() {
+                            let cy = y + row_h * (i as f32 + 0.5);
+                            let r = (7.0 * scale).clamp(3.5, 8.0).min(row_h / 2.0 - 1.0);
+                            if r > 1.0 {
+                                frame.stroke(
+                                    &Path::circle(Point::new(x + 14.0, cy), r),
+                                    Stroke::default().with_color(muted).with_width(1.5),
+                                );
+                                if c.selected_index() == Some(i) {
+                                    frame.fill(
+                                        &Path::circle(Point::new(x + 14.0, cy), r * 0.55),
+                                        Fill::from(accent),
+                                    );
+                                }
+                            }
+                            if row_h >= 10.0 {
+                                canvas_text(
+                                    &mut frame,
+                                    item.clone(),
+                                    x + 28.0,
+                                    cy,
+                                    small_size,
+                                    fg,
+                                    alignment::Horizontal::Left,
+                                );
+                            }
+                        }
+                    }
+                }
+                ControlKind::ProgressBar => {
+                    frame.fill(&rect, Fill::from(track));
+                    let frac = (c.value / 100.0).clamp(0.0, 1.0) as f32;
+                    canvas_fill_rect(&mut frame, x, y, w * frac, h, accent);
+                    if show_text {
+                        canvas_text(
+                            &mut frame,
+                            format!("{}%", format_number(c.value)),
+                            x + w / 2.0,
+                            y + h / 2.0,
+                            small_size,
+                            fg,
+                            alignment::Horizontal::Center,
+                        );
+                    }
+                }
+                ControlKind::Spinner => {
+                    let r = (w.min(h) / 2.0 - 3.0).max(2.0);
+                    frame.stroke(
+                        &Path::circle(Point::new(x + w / 2.0, y + h / 2.0), r),
+                        Stroke::default().with_color(track).with_width(3.0),
+                    );
+                    frame.fill(
+                        &Path::circle(
+                            Point::new(x + w / 2.0, y + h / 2.0 - r),
+                            (3.5 * scale).clamp(2.0, 5.0),
+                        ),
+                        Fill::from(accent),
+                    );
+                }
+                ControlKind::Image => {
+                    // The canvas cannot decode the file cheaply
+                    // per frame, so the preview is an honest
+                    // placeholder naming the path (or its
+                    // absence); the generated program and the
+                    // flex preview show the real image.
+                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+                    canvas_line(&mut frame, x, y, x + w, y + h, muted, 1.0);
+                    canvas_line(&mut frame, x + w, y, x, y + h, muted, 1.0);
+                    if show_text {
+                        let label = if c.path.is_empty() {
+                            "Image (no file chosen)".to_string()
+                        } else if std::path::Path::new(&c.path).exists() {
+                            format!("▣ {}", c.path)
+                        } else {
+                            format!("Image missing: {}", c.path)
+                        };
+                        canvas_text(
+                            &mut frame,
+                            label,
+                            x + w / 2.0,
+                            y + h / 2.0,
+                            small_size,
+                            fg,
+                            alignment::Horizontal::Center,
+                        );
+                    }
+                }
+                ControlKind::Divider => {
+                    canvas_line(
+                        &mut frame,
+                        x + 2.0,
+                        y + h / 2.0,
+                        x + w - 2.0,
+                        y + h / 2.0,
+                        muted,
+                        2.0,
+                    );
+                }
+                ControlKind::SearchBox => {
+                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+                    if show_text {
+                        canvas_text(
+                            &mut frame,
+                            "⌕".to_string(),
+                            x + 12.0,
+                            y + h / 2.0,
+                            text_size,
+                            muted,
+                            alignment::Horizontal::Center,
+                        );
+                        canvas_text(
+                            &mut frame,
+                            c.text.clone(),
+                            x + 24.0,
+                            y + h / 2.0,
+                            text_size,
+                            muted,
+                            alignment::Horizontal::Left,
+                        );
+                    }
+                }
+                ControlKind::SpinBox => {
+                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+                    if show_text {
+                        canvas_text(
+                            &mut frame,
+                            format!("{}: {}", c.text, format_number(c.clamped_value())),
+                            x + 8.0,
+                            y + h / 2.0,
+                            text_size,
+                            fg,
+                            alignment::Horizontal::Left,
+                        );
+                        canvas_text(
+                            &mut frame,
+                            "↕".to_string(),
+                            x + w - 10.0,
+                            y + h / 2.0,
+                            text_size,
+                            fg,
+                            alignment::Horizontal::Center,
+                        );
+                    }
+                }
+                ControlKind::ListBox => {
+                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+                    if c.items.is_empty() {
+                        if show_text {
+                            canvas_text(
+                                &mut frame,
+                                "(no items)".to_string(),
+                                x + 8.0,
+                                y + h / 2.0,
+                                small_size,
+                                muted,
+                                alignment::Horizontal::Left,
+                            );
+                        }
+                    } else {
+                        let row_h = (22.0 * scale).clamp(12.0, 26.0);
+                        for (i, item) in c.items.iter().enumerate() {
+                            let ry = y + i as f32 * row_h;
+                            if ry + row_h > y + h {
+                                break;
+                            }
+                            if c.selected_index() == Some(i) {
+                                canvas_fill_rect(&mut frame, x, ry, w, row_h, accent);
+                            }
+                            canvas_text(
+                                &mut frame,
+                                item.clone(),
+                                x + 8.0,
+                                ry + row_h / 2.0,
+                                small_size,
+                                if c.selected_index() == Some(i) {
+                                    hex_color(self.palette.on_accent)
+                                } else {
+                                    fg
+                                },
+                                alignment::Horizontal::Left,
+                            );
+                        }
+                    }
                 }
                 _ => {
                     frame.fill(&rect, Fill::from(hex_color(&c.bg)));
@@ -1082,21 +1987,31 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
             }
             let border = if Some(&c.id) == self.selected.as_ref() {
                 Stroke::default()
-                    .with_color(hex_color(ACCENT_BLUE))
+                    .with_color(hex_color(self.palette.selection))
                     .with_width(2.5)
             } else {
                 Stroke::default()
-                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.35))
+                    .with_color(hex_color_alpha(
+                        self.palette.canvas_control_border,
+                        self.palette.canvas_control_border_alpha,
+                    ))
                     .with_width(1.0)
             };
             frame.stroke(&rect, border);
-            // Caption text, centred — but only when it actually fits
-            // in the scaled rect. The old code clamped the size to a
-            // 9px minimum, so at a small canvas scale the text
-            // overflowed its rect and overlapped the neighbours.
-            // At a tiny scale the rect alone carries the control;
-            // the text comes back as the canvas grows.
-            if !c.text.is_empty() && h >= 12.0 {
+            // Generic centred caption only for the kinds that do
+            // not draw their own text above — but only when it
+            // actually fits in the scaled rect. The old code
+            // clamped the size to a 9px minimum, so at a small
+            // canvas scale the text overflowed its rect and
+            // overlapped the neighbours.
+            let draws_own_text = !matches!(
+                c.kind,
+                ControlKind::Button
+                    | ControlKind::Label
+                    | ControlKind::TextBox
+                    | ControlKind::Panel
+            );
+            if !draws_own_text && !c.text.is_empty() && h >= 12.0 {
                 let size = (14.0 * scale).clamp(7.0, 14.0);
                 let est_w = c.text.chars().count() as f32 * size * 0.55;
                 if est_w <= w * 0.9 {
@@ -1118,7 +2033,10 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 frame.fill_text(Text {
                     content: c.name.clone(),
                     position: Point::new(x + 2.0, y + h - 4.0),
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.55),
+                    color: hex_color_alpha(
+                        self.palette.canvas_name_tag,
+                        self.palette.canvas_name_tag_alpha,
+                    ),
                     size: (9.0 * scale).max(7.0).into(),
                     align_x: alignment::Horizontal::Left.into(),
                     align_y: alignment::Vertical::Bottom,
@@ -1131,13 +2049,187 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 content: "Empty form — pick a control in the Toolbox, then click here to place it."
                     .to_string(),
                 position: Point::new(bounds.width / 2.0, bounds.height / 2.0),
-                color: hex_color(HIGHLIGHT_PURPLE),
+                color: hex_color(self.palette.highlight),
                 size: 14.0.into(),
                 align_x: alignment::Horizontal::Center.into(),
                 align_y: alignment::Vertical::Center,
                 ..Default::default()
             });
         }
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        _state: &Self::State,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        mouse::Interaction::Crosshair
+    }
+}
+
+/// Snapshot of the icon canvas the editor draws (cloned each
+/// view(), like `FormCanvasData`). Shape drags preview by
+/// applying the shape to the clone at draw time — the real
+/// canvas only changes on release, where the undo snapshot is.
+#[derive(Clone)]
+struct IconCanvasData {
+    image: IconImage,
+    cell_px: f32,
+    tool: IconTool,
+    colour: Rgba,
+    filled: bool,
+    shape_drag: Option<((i32, i32), (i32, i32))>,
+    /// Active theme palette for the checkerboard / grid /
+    /// border (the pixels themselves are user data).
+    palette: ThemePalette,
+}
+
+#[derive(Default)]
+struct IconCanvasState {
+    pressed: bool,
+}
+
+impl IconCanvasData {
+    fn pixel_at(&self, bounds: Rectangle, pos: Point) -> (i32, i32) {
+        (
+            ((pos.x - bounds.x) / self.cell_px).floor() as i32,
+            ((pos.y - bounds.y) / self.cell_px).floor() as i32,
+        )
+    }
+}
+
+impl Program<Message, cosmic::Theme, cosmic::Renderer> for IconCanvasData {
+    type State = IconCanvasState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let canvas::Event::Mouse(mouse_event) = event else {
+            return None;
+        };
+        match mouse_event {
+            mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                let pos = cursor.position_in(bounds)?;
+                state.pressed = true;
+                let (x, y) = self.pixel_at(bounds, pos);
+                Some(canvas::Action::publish(Message::IconCanvasPress(x, y)))
+            }
+            mouse::Event::CursorMoved { position } => {
+                if !state.pressed {
+                    return None;
+                }
+                // Window-absolute position: pixel_at subtracts
+                // the bounds origin (the v3 drag lesson).
+                let (x, y) = self.pixel_at(bounds, *position);
+                Some(canvas::Action::publish(Message::IconCanvasDrag(x, y)))
+            }
+            mouse::Event::ButtonReleased(mouse::Button::Left) => {
+                if state.pressed {
+                    state.pressed = false;
+                    Some(canvas::Action::publish(Message::IconCanvasRelease))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<cosmic::Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let size = self.image.size() as i32;
+        let cell = self.cell_px;
+        // The image actually painted: with a shape preview
+        // applied when a shape drag is in progress.
+        let mut shown = self.image.clone();
+        if let Some(((x0, y0), (x1, y1))) = self.shape_drag {
+            match self.tool {
+                IconTool::Line => shown.draw_line(x0, y0, x1, y1, self.colour),
+                IconTool::Rect => shown.draw_rect(x0, y0, x1, y1, self.colour, self.filled),
+                IconTool::Ellipse => shown.draw_ellipse(x0, y0, x1, y1, self.colour, self.filled),
+                _ => {}
+            }
+        }
+        // Transparency checkerboard under everything (theme
+        // palette: dark greys in Pluto Dark, white/grey-blue
+        // in Pluto Light).
+        for y in 0..size {
+            for x in 0..size {
+                let shade = if (x + y) % 2 == 0 {
+                    self.palette.checker_light
+                } else {
+                    self.palette.checker_dark
+                };
+                frame.fill(
+                    &Path::rectangle(
+                        Point::new(x as f32 * cell, y as f32 * cell),
+                        Size::new(cell, cell),
+                    ),
+                    Fill::from(hex_color(shade)),
+                );
+            }
+        }
+        // Pixels, run-merged per row so a 256 master does not
+        // emit 65k rects.
+        for y in 0..size {
+            let mut x = 0;
+            while x < size {
+                let Some(c) = shown.get(x, y) else { break };
+                if c[3] == 0 {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < size && shown.get(x, y) == Some(c) {
+                    x += 1;
+                }
+                frame.fill(
+                    &Path::rectangle(
+                        Point::new(start as f32 * cell, y as f32 * cell),
+                        Size::new((x - start) as f32 * cell, cell),
+                    ),
+                    Fill::from(Color::from_rgba8(c[0], c[1], c[2], c[3] as f32 / 255.0)),
+                );
+            }
+        }
+        // Pixel grid when cells are big enough to read.
+        if cell >= 6.0 {
+            let grid = hex_color_alpha(self.palette.icon_grid, self.palette.icon_grid_alpha);
+            for i in 0..=size {
+                let p = i as f32 * cell;
+                frame.stroke(
+                    &Path::line(Point::new(p, 0.0), Point::new(p, size as f32 * cell)),
+                    Stroke::default().with_color(grid).with_width(1.0),
+                );
+                frame.stroke(
+                    &Path::line(Point::new(0.0, p), Point::new(size as f32 * cell, p)),
+                    Stroke::default().with_color(grid).with_width(1.0),
+                );
+            }
+        }
+        // Canvas border.
+        frame.stroke(
+            &Path::rectangle(
+                Point::new(0.0, 0.0),
+                Size::new(size as f32 * cell, size as f32 * cell),
+            ),
+            Stroke::default()
+                .with_color(hex_color(self.palette.canvas_border))
+                .with_width(1.0),
+        );
         vec![frame.into_geometry()]
     }
 
@@ -1361,6 +2453,39 @@ pub struct App {
     // of the open project (a database file lives where it
     // lives), so it survives project switches.
     db_mgr: DbManagerState,
+    /// Icon editor (backlog round 9): pixel canvas, tools,
+    /// export set, AI generation. Independent of the open
+    /// project (an icon file lives where it lives), so it
+    /// survives project switches.
+    icon_ed: IconEditorState,
+    /// AI coding assistant: chat transcript, context toggles,
+    /// proposed edits, MCP client connectors.
+    ai_panel: AiPanelState,
+    /// IDE settings (Settings round): theme, editor/UI
+    /// preferences, AI provider + MCP server list, DB
+    /// recents. One struct, one file
+    /// (`~/.config/rustide/settings.ron`), edited only in
+    /// the Settings dialog (gear button, rail bottom).
+    settings: Settings,
+    /// Where settings persist. A field (not a constant) so
+    /// tests can point it at a temp file and never write
+    /// the real config.
+    settings_path: PathBuf,
+    /// Settings file failed to load (malformed): shown in
+    /// the dialog; saving then needs a second, informed
+    /// click (the long-standing key rule).
+    settings_error: Option<String>,
+    settings_overwrite_armed: bool,
+    /// Last save result shown inside the dialog.
+    settings_notice: Option<String>,
+    show_settings_dialog: bool,
+    /// New-key entry; empty means "keep the stored key".
+    settings_key_input: String,
+    settings_key_visible: bool,
+    // MCP server add form (Settings dialog).
+    settings_mcp_name: String,
+    settings_mcp_command: String,
+    settings_mcp_args: String,
     /// Stop was requested while debugging: `terminate` was sent
     /// to gdb, and the gdb child is killed when this deadline
     /// passes (or as soon as the `terminated`/`exited` event
@@ -1551,9 +2676,14 @@ impl App {
                 let read_only = db.read_only();
                 self.db_mgr.db = Some(db);
                 self.db_mgr.path_input = path.display().to_string();
-                self.db_mgr.recents.retain(|p| p != &path);
-                self.db_mgr.recents.insert(0, path.clone());
-                self.db_mgr.recents.truncate(8);
+                // Recents persist in settings now (Settings
+                // round — they were session-only before the
+                // settings store existed).
+                if self.settings.remember_db(path.clone()) {
+                    if let Err(msg) = self.save_settings_now() {
+                        self.log(format!("Database: recent not saved to settings: {msg}"));
+                    }
+                }
                 self.db_mgr.selected = None;
                 self.db_mgr.page = None;
                 self.db_mgr.selected_row = None;
@@ -1736,6 +2866,914 @@ impl App {
         self.db_mgr.error = None;
         self.db_mgr.notice = Some(msg.clone());
         self.log(format!("Database: {msg}"));
+    }
+
+    // --- Icon editor (backlog round 9) ---
+
+    fn icon_fail(&mut self, msg: String) {
+        self.icon_ed.error = Some(msg.clone());
+        self.log(format!("Icon editor: {msg}"));
+    }
+
+    fn icon_succeed(&mut self, msg: String) {
+        self.icon_ed.error = None;
+        self.icon_ed.notice = Some(msg.clone());
+        self.log(format!("Icon editor: {msg}"));
+    }
+
+    /// Canvas press: one undo snapshot per stroke/shape/fill.
+    /// The eyedropper only reads, so it snapshots nothing.
+    fn icon_press(&mut self, x: i32, y: i32) {
+        let ed = &mut self.icon_ed;
+        match ed.tool {
+            IconTool::Eyedropper => {
+                if let Some(c) = ed.image.get(x, y) {
+                    if c[3] == 0 {
+                        ed.notice =
+                            Some("That pixel is transparent — colour unchanged.".to_string());
+                    } else {
+                        ed.colour = c;
+                        ed.hex_input = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+                        ed.tool = IconTool::Pencil;
+                        ed.error = None;
+                    }
+                }
+            }
+            IconTool::Pencil | IconTool::Eraser => {
+                ed.snapshot();
+                let colour = ed.paint_colour();
+                ed.image.set(x, y, colour);
+                ed.stroke_last = Some((x, y));
+                ed.previews_dirty = true;
+            }
+            IconTool::Fill => {
+                ed.snapshot();
+                let colour = ed.paint_colour();
+                ed.image.flood_fill(x, y, colour);
+                ed.previews_dirty = true;
+            }
+            IconTool::Line | IconTool::Rect | IconTool::Ellipse => {
+                ed.shape_drag = Some(((x, y), (x, y)));
+            }
+        }
+    }
+
+    fn icon_drag(&mut self, x: i32, y: i32) {
+        let ed = &mut self.icon_ed;
+        match ed.tool {
+            IconTool::Pencil | IconTool::Eraser => {
+                if let Some((lx, ly)) = ed.stroke_last {
+                    let colour = ed.paint_colour();
+                    ed.image.draw_line(lx, ly, x, y, colour);
+                    ed.stroke_last = Some((x, y));
+                    ed.previews_dirty = true;
+                }
+            }
+            IconTool::Line | IconTool::Rect | IconTool::Ellipse => {
+                if let Some((start, _)) = ed.shape_drag {
+                    ed.shape_drag = Some((start, (x, y)));
+                }
+            }
+            IconTool::Fill | IconTool::Eyedropper => {}
+        }
+    }
+
+    fn icon_release(&mut self) {
+        let ed = &mut self.icon_ed;
+        ed.stroke_last = None;
+        if let Some(((x0, y0), (x1, y1))) = ed.shape_drag.take() {
+            ed.snapshot();
+            let colour = ed.paint_colour();
+            match ed.tool {
+                IconTool::Line => ed.image.draw_line(x0, y0, x1, y1, colour),
+                IconTool::Rect => ed.image.draw_rect(x0, y0, x1, y1, colour, ed.filled),
+                IconTool::Ellipse => ed.image.draw_ellipse(x0, y0, x1, y1, colour, ed.filled),
+                _ => {}
+            }
+            ed.previews_dirty = true;
+        }
+    }
+
+    /// Open a PNG onto the canvas. A failed open keeps the
+    /// current canvas — losing work to a typo'd path would be
+    /// hostile.
+    fn icon_open(&mut self, path: PathBuf) {
+        match IconImage::load_png(&path) {
+            Ok(image) => {
+                let size = image.size();
+                let ed = &mut self.icon_ed;
+                ed.image = image;
+                ed.undo.clear();
+                ed.redo.clear();
+                ed.shape_drag = None;
+                ed.stroke_last = None;
+                ed.path_input = path.display().to_string();
+                ed.cell_px = (512.0 / size as f32).clamp(1.0, 32.0);
+                ed.previews_dirty = true;
+                self.icon_succeed(format!("Opened {} ({size}x{size})", path.display()));
+            }
+            Err(msg) => self.icon_fail(msg),
+        }
+    }
+
+    /// Refresh the cached standard-size previews when the
+    /// canvas changed. Called from the view's data path via
+    /// `icon_previews` — no, views take &self; the Poll tick
+    /// calls this instead, so previews lag at most 100 ms.
+    fn icon_refresh_previews(&mut self) {
+        if !self.icon_ed.previews_dirty {
+            return;
+        }
+        self.icon_ed.previews_dirty = false;
+        self.icon_ed.previews = ICON_SIZES
+            .iter()
+            .map(|&size| {
+                let small = self.icon_ed.image.resized(size);
+                let mut raw = Vec::with_capacity(small.pixels().len() * 4);
+                for p in small.pixels() {
+                    raw.extend_from_slice(p);
+                }
+                (
+                    size,
+                    cosmic::iced::widget::image::Handle::from_rgba(size, size, raw),
+                )
+            })
+            .collect();
+    }
+
+    /// Start AI generation on a worker thread. Refuses plainly
+    /// when unconfigured — the Generate area already says what
+    /// is missing; this is the same refusal if reached anyway.
+    fn icon_generate(&mut self) {
+        if self.icon_ed.generating {
+            return;
+        }
+        if let Err(msg) = icon::generation_request(&self.settings, &self.icon_ed.prompt) {
+            self.icon_fail(msg);
+            return;
+        }
+        let settings = self.settings.clone();
+        let prompt = self.icon_ed.prompt.clone();
+        let master = self.icon_ed.image.size();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<IconImage, String>>();
+        self.icon_ed.rx = Some(rx);
+        self.icon_ed.generating = true;
+        self.icon_ed.error = None;
+        self.icon_ed.notice = Some(format!(
+            "Generating with {} ({})… this can take a minute.",
+            settings.model.trim(),
+            settings.base_url.trim()
+        ));
+        self.log("Icon editor: AI generation started.");
+        std::thread::spawn(move || {
+            let _ = tx.send(icon::generate_icon(&settings, &prompt, master));
+        });
+    }
+
+    /// Drain the AI generation worker (Poll tick).
+    fn drain_icon(&mut self) {
+        self.icon_refresh_previews();
+        let Some(rx) = &self.icon_ed.rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(image)) => {
+                self.icon_ed.rx = None;
+                self.icon_ed.generating = false;
+                self.icon_ed.snapshot();
+                self.icon_ed.image = image;
+                self.icon_ed.previews_dirty = true;
+                self.icon_succeed("AI icon generated — touch it up, then Export set.".to_string());
+            }
+            Ok(Err(msg)) => {
+                self.icon_ed.rx = None;
+                self.icon_ed.generating = false;
+                self.icon_fail(msg);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.icon_ed.rx = None;
+                self.icon_ed.generating = false;
+                self.icon_fail("AI generation worker stopped unexpectedly.".to_string());
+            }
+        }
+    }
+
+    // --- AI coding assistant (MCP both ways) ---
+
+    /// Context pieces the next message will carry, per the
+    /// panel toggles. Single source for the preview line and
+    /// the actual send, so what is shown is what is sent.
+    fn ai_context_pieces(&self) -> Vec<ContextPiece> {
+        let mut pieces = Vec::new();
+        if self.ai_panel.include_file {
+            if let Some(path) = &self.editor_path {
+                let label = format!(
+                    "Open file: {}{}",
+                    self.relative_display(path)
+                        .unwrap_or_else(|| path.display().to_string()),
+                    if self.editor_dirty {
+                        " (modified, unsaved)"
+                    } else {
+                        ""
+                    }
+                );
+                let text = self.editor.text();
+                let body = if text.chars().count() > 60_000 {
+                    let cut: String = text.chars().take(60_000).collect();
+                    format!("{cut}\n… [file truncated at 60000 characters for context]")
+                } else {
+                    text
+                };
+                pieces.push(ContextPiece { label, body });
+            }
+        }
+        if self.ai_panel.include_selection {
+            if let Some(selection) = self.editor.selection() {
+                if !selection.trim().is_empty() {
+                    let body = if selection.chars().count() > 20_000 {
+                        let cut: String = selection.chars().take(20_000).collect();
+                        format!("{cut}\n… [selection truncated at 20000 characters]")
+                    } else {
+                        selection
+                    };
+                    pieces.push(ContextPiece {
+                        label: "Selected code".to_string(),
+                        body,
+                    });
+                }
+            }
+        }
+        if self.ai_panel.include_diagnostics && !self.lsp_diagnostics.is_empty() {
+            let lines: Vec<String> = self
+                .lsp_diagnostics
+                .iter()
+                .take(50)
+                .map(|d| {
+                    let level = match d.severity {
+                        1 => "error",
+                        2 => "warning",
+                        3 => "information",
+                        _ => "hint",
+                    };
+                    format!(
+                        "{level}: {}:{}:{}: {}",
+                        self.relative_display(&d.file)
+                            .unwrap_or_else(|| d.file.display().to_string()),
+                        d.line,
+                        d.col,
+                        d.message
+                    )
+                })
+                .collect();
+            pieces.push(ContextPiece {
+                label: format!(
+                    "Diagnostics ({}{})",
+                    self.lsp_diagnostics.len(),
+                    if self.lsp_diagnostics.len() > 50 {
+                        ", first 50 shown"
+                    } else {
+                        ""
+                    }
+                ),
+                body: lines.join("\n"),
+            });
+        }
+        pieces
+    }
+
+    /// Start one chat turn on a worker thread. Refuses plainly
+    /// when unconfigured (the panel already says what is
+    /// missing; this is the same refusal if reached anyway).
+    /// `display` is what the transcript shows as the user's
+    /// message; `user_text` is what the model is asked.
+    fn ai_send_turn(&mut self, kind: AiActionKind, display: String, user_text: String) {
+        if self.ai_panel.busy {
+            return;
+        }
+        let settings = self.settings.clone();
+        if let Some(missing) = settings.chat_missing() {
+            self.ai_panel.error = Some(format!(
+                "AI coding assistant is not set up: {missing}. Add it in Settings \
+                 (the gear button, bottom of the icon rail; stored in {}, never \
+                 in the project).",
+                self.settings_path.display()
+            ));
+            return;
+        }
+        self.ai_panel.error = None;
+        self.ai_panel.notice = None;
+        self.ai_panel.pending_action = kind;
+        self.ai_panel.entries.push(AiEntry::User(display));
+        self.ai_panel.history.push(ChatMessage::user(user_text));
+
+        // System + context prefix, assembled fresh per send;
+        // history is capped at the last 40 messages so a long
+        // session cannot grow the request without bound.
+        let mut prefix = vec![ChatMessage::system(ai::SYSTEM_PROMPT)];
+        if let Some(context) = ai::context_message(&self.ai_context_pieces()) {
+            prefix.push(context);
+        }
+        let prefix_len = prefix.len();
+        let history_tail: Vec<ChatMessage> = self
+            .ai_panel
+            .history
+            .iter()
+            .skip(self.ai_panel.history.len().saturating_sub(40))
+            .cloned()
+            .collect();
+        let mut messages = prefix;
+        messages.extend(history_tail);
+
+        let tools: Vec<ToolDef> = self
+            .ai_panel
+            .mcp_connected
+            .iter()
+            .flat_map(|(name, tools)| ai::tool_defs(name, tools))
+            .collect();
+        let clients = Arc::clone(&self.ai_panel.mcp_clients);
+        let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
+        self.ai_panel.rx = Some(rx);
+        self.ai_panel.busy = true;
+        std::thread::spawn(move || {
+            let tx_events = tx.clone();
+            let tx_disconnect = tx.clone();
+            let result = ai::run_chat_turn(
+                &mut messages,
+                &tools,
+                &mut |msgs, tool_defs| ai::send_chat(&settings, msgs, tool_defs),
+                &mut |def, call| {
+                    let arguments: serde_json::Value = match serde_json::from_str(&call.arguments) {
+                        Ok(value) => value,
+                        Err(e) => {
+                            return ToolOutcome {
+                                text: format!("error: tool arguments are not valid JSON ({e})"),
+                                is_error: true,
+                            };
+                        }
+                    };
+                    let mut guard = match clients.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            return ToolOutcome {
+                                text: "error: MCP client registry is unavailable".to_string(),
+                                is_error: true,
+                            };
+                        }
+                    };
+                    let Some(client) = guard.get_mut(&def.server) else {
+                        return ToolOutcome {
+                            text: format!("error: MCP server \"{}\" is not connected", def.server),
+                            is_error: true,
+                        };
+                    };
+                    match client.call_tool(&def.tool, arguments) {
+                        Ok(result) => ToolOutcome {
+                            text: result.text,
+                            is_error: result.is_error,
+                        },
+                        Err(message) => {
+                            // Transport failure: the connection
+                            // is dead. Drop it and tell the
+                            // panel; the model gets the error
+                            // as the tool result and chat goes on.
+                            guard.remove(&def.server);
+                            let _ = tx_disconnect.send(AiEvent::McpConnectFailed {
+                                name: def.server.clone(),
+                                message: format!("disconnected: {message}"),
+                            });
+                            ToolOutcome {
+                                text: format!("error: {message}"),
+                                is_error: true,
+                            }
+                        }
+                    }
+                },
+                &mut |event| {
+                    let _ = tx_events.send(AiEvent::Turn(event));
+                },
+            );
+            let _ = tx.send(match result {
+                Ok(text) => AiEvent::Done {
+                    history: messages.split_off(prefix_len),
+                    text,
+                },
+                Err(message) => AiEvent::Failed(message),
+            });
+        });
+    }
+
+    /// Drain the AI worker (Poll tick): tool-call entries as
+    /// they happen, then the final reply / failure / MCP
+    /// connect results.
+    fn drain_ai(&mut self) {
+        let mut events: Vec<AiEvent> = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.ai_panel.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // MCP connect results ride their own receivers.
+        let mut still_open: Vec<Receiver<AiEvent>> = Vec::new();
+        for rx in self.ai_panel.mcp_rxs.drain(..) {
+            let mut open = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        open = false;
+                        break;
+                    }
+                }
+            }
+            if open {
+                still_open.push(rx);
+            }
+        }
+        self.ai_panel.mcp_rxs = still_open;
+        for event in events {
+            match event {
+                AiEvent::Turn(TurnEvent::ToolStarted {
+                    server,
+                    tool,
+                    args_summary,
+                }) => {
+                    self.ai_panel.entries.push(AiEntry::Tool {
+                        server,
+                        tool,
+                        args_summary,
+                        result: None,
+                    });
+                }
+                AiEvent::Turn(TurnEvent::ToolFinished {
+                    server,
+                    tool,
+                    result_summary,
+                    is_error,
+                }) => {
+                    if let Some(AiEntry::Tool { result, .. }) =
+                        self.ai_panel.entries.iter_mut().rev().find(|entry| {
+                            matches!(entry, AiEntry::Tool { server: s, tool: t, result: None, .. }
+                                if *s == server && *t == tool)
+                        })
+                    {
+                        *result = Some((result_summary, is_error));
+                    }
+                }
+                AiEvent::Done { history, text } => {
+                    self.ai_panel.busy = false;
+                    self.ai_panel.rx = None;
+                    self.ai_panel.history = history;
+                    if !text.trim().is_empty() {
+                        self.ai_panel.entries.push(AiEntry::Assistant(text.clone()));
+                    }
+                    let kind = self.ai_panel.pending_action;
+                    self.ai_panel.pending_action = AiActionKind::Chat;
+                    if matches!(kind, AiActionKind::Fix | AiActionKind::Generate) {
+                        match (
+                            self.ai_panel.pending_target.take(),
+                            ai::proposed_replacement(&text),
+                        ) {
+                            (Some((path, old_text)), Some(new_text)) => {
+                                if new_text == old_text.trim_end_matches('\n')
+                                    || new_text == old_text
+                                {
+                                    self.ai_panel.notice = Some(
+                                        "The model proposed no change to the file.".to_string(),
+                                    );
+                                } else {
+                                    self.ai_panel.proposed = Some(AiProposedEdit {
+                                        path,
+                                        old_text,
+                                        new_text,
+                                    });
+                                    self.ai_panel.notice = Some(
+                                        "Proposed edit below — Apply writes it through \
+                                         the editor (undoable), Reject discards it."
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            (Some(_), None) => {
+                                self.ai_panel.error = Some(
+                                    "The model returned no code block, so there is \
+                                     no proposed edit to apply."
+                                        .to_string(),
+                                );
+                            }
+                            (None, _) => {}
+                        }
+                    } else {
+                        self.ai_panel.pending_target = None;
+                    }
+                }
+                AiEvent::Failed(message) => {
+                    self.ai_panel.busy = false;
+                    self.ai_panel.rx = None;
+                    self.ai_panel.pending_action = AiActionKind::Chat;
+                    self.ai_panel.pending_target = None;
+                    self.ai_panel.entries.push(AiEntry::Error(message));
+                }
+                AiEvent::McpConnected {
+                    name,
+                    server_name,
+                    tools,
+                } => {
+                    self.ai_panel.mcp_connecting.remove(&name);
+                    let count = tools.len();
+                    self.ai_panel.mcp_connected.insert(name.clone(), tools);
+                    self.ai_panel.notice = Some(format!(
+                        "MCP server \"{name}\" connected ({server_name}, {}). \
+                         Its tools are offered to the model; every call shows here.",
+                        plural(count, "tool", "tools")
+                    ));
+                }
+                AiEvent::McpConnectFailed { name, message } => {
+                    self.ai_panel.mcp_connecting.remove(&name);
+                    self.ai_panel.mcp_connected.remove(&name);
+                    self.ai_panel.error = Some(format!("MCP server \"{name}\": {message}"));
+                }
+            }
+        }
+        if disconnected && self.ai_panel.busy {
+            self.ai_panel.busy = false;
+            self.ai_panel.rx = None;
+            self.ai_panel.pending_action = AiActionKind::Chat;
+            self.ai_panel.pending_target = None;
+            self.ai_panel.entries.push(AiEntry::Error(
+                "AI worker stopped unexpectedly.".to_string(),
+            ));
+        }
+    }
+
+    /// Apply the proposed edit through the editor, so editor
+    /// undo covers it. Refuses plainly when the file changed
+    /// since the proposal was made.
+    fn ai_apply_edit(&mut self) {
+        let Some(proposed) = self.ai_panel.proposed.clone() else {
+            return;
+        };
+        if self.editor_path.as_ref() != Some(&proposed.path) {
+            self.ai_panel.error = Some(format!(
+                "The proposed edit is for {}, which is not the open file — \
+                 open it first, then Apply.",
+                proposed.path.display()
+            ));
+            return;
+        }
+        if self.editor.text() != proposed.old_text {
+            self.ai_panel.error = Some(
+                "The file changed since this edit was proposed — refusing to \
+                 overwrite newer edits. Reject it and ask again."
+                    .to_string(),
+            );
+            return;
+        }
+        self.editor.perform(EditorAction::SelectAll);
+        self.editor
+            .perform(EditorAction::Edit(EditorEdit::Paste(Arc::new(
+                proposed.new_text.clone(),
+            ))));
+        self.editor_dirty = true;
+        self.outline_dirty = true;
+        self.ai_panel.proposed = None;
+        self.ai_panel.error = None;
+        self.sidebar = Sidebar::Explorer;
+        self.explorer_collapsed = false;
+        self.log(format!(
+            "AI proposed edit applied to {} (unsaved — Save writes it).",
+            proposed.path.display()
+        ));
+    }
+
+    /// Insert a code block from an assistant entry at the
+    /// editor cursor (explicit click only).
+    fn ai_insert_block(&mut self, entry_index: usize, block_index: usize) {
+        let block = match self.ai_panel.entries.get(entry_index) {
+            Some(AiEntry::Assistant(text)) => {
+                ai::extract_code_blocks(text).into_iter().nth(block_index)
+            }
+            _ => None,
+        };
+        let Some(block) = block else {
+            return;
+        };
+        if self.editor_path.is_none() {
+            self.ai_panel.error =
+                Some("Open a code file first — Insert puts the block at its cursor.".to_string());
+            return;
+        }
+        self.editor
+            .perform(EditorAction::Edit(EditorEdit::Paste(Arc::new(block))));
+        self.editor_dirty = true;
+        self.outline_dirty = true;
+        self.sidebar = Sidebar::Explorer;
+        self.explorer_collapsed = false;
+        self.log("AI code block inserted at the cursor (unsaved).");
+    }
+
+    // --- Settings (gear dialog) ---
+
+    /// Active theme palette for app-painted surfaces.
+    fn palette(&self) -> ThemePalette {
+        self.settings.theme.palette()
+    }
+
+    /// Write settings to disk, honouring the malformed-file
+    /// guard: while `settings_error` is set this refuses, so
+    /// no code path silently overwrites a malformed file.
+    /// The explicit Save/Close path is the only way past it
+    /// (second informed click, `settings_save`).
+    fn save_settings_now(&mut self) -> Result<(), String> {
+        if self.settings_error.is_some() {
+            return Err(
+                "the settings file on disk is malformed — open Settings (gear \
+                 button) and click Save settings twice to overwrite it"
+                    .to_string(),
+            );
+        }
+        settings::save_settings_to(&self.settings_path.clone(), &self.settings)
+    }
+
+    /// Persist an immediate change (theme, font size, tab
+    /// width, toggles). The change is already applied live;
+    /// a malformed/unwritable file is reported in the dialog
+    /// and the console, never silently dropped.
+    fn persist_settings_change(&mut self) {
+        match self.save_settings_now() {
+            Ok(()) => {}
+            Err(msg) => {
+                let note = format!("Applied now, but not saved: {msg}");
+                self.settings_notice = Some(note.clone());
+                self.log(format!("Settings: {note}"));
+            }
+        }
+    }
+
+    /// Explicit Save (dialog button / Close): applies a
+    /// typed replacement key, then writes the file. With a
+    /// malformed file on disk the first click only arms the
+    /// overwrite and explains; the second informed click
+    /// writes. Returns true when written.
+    fn settings_save(&mut self) -> bool {
+        if self.settings_error.is_some() && !self.settings_overwrite_armed {
+            self.settings_overwrite_armed = true;
+            self.settings_notice = Some(
+                "The settings file on disk is malformed (see above). Click \
+                 Save settings again to overwrite it with these values, or \
+                 Close without saving to leave it alone."
+                    .to_string(),
+            );
+            return false;
+        }
+        if !self.settings_key_input.trim().is_empty() {
+            self.settings.api_key = self.settings_key_input.trim().to_string();
+        }
+        let path = self.settings_path.clone();
+        match settings::save_settings_to(&path, &self.settings) {
+            Ok(()) => {
+                self.settings_key_input.clear();
+                self.settings_error = None;
+                self.settings_overwrite_armed = false;
+                self.settings_notice = Some(format!(
+                    "Settings saved to {} (key {}).",
+                    path.display(),
+                    self.settings.masked_key()
+                ));
+                true
+            }
+            Err(msg) => {
+                self.settings_notice = Some(msg);
+                false
+            }
+        }
+    }
+
+    /// Add the MCP server in the Settings form (saved at
+    /// once; rolled back when the file cannot be written).
+    fn settings_mcp_add(&mut self) {
+        let config = McpServerConfig {
+            name: self.settings_mcp_name.trim().to_string(),
+            command: self.settings_mcp_command.trim().to_string(),
+            args: mcp::split_command_args(&self.settings_mcp_args),
+        };
+        if let Err(msg) = config.validate() {
+            self.settings_notice = Some(msg);
+            return;
+        }
+        if self
+            .settings
+            .mcp_servers
+            .iter()
+            .any(|s| s.name == config.name)
+        {
+            self.settings_notice = Some(format!(
+                "An MCP server named \"{}\" already exists.",
+                config.name
+            ));
+            return;
+        }
+        self.settings.mcp_servers.push(config.clone());
+        match self.save_settings_now() {
+            Ok(()) => {
+                self.settings_mcp_name.clear();
+                self.settings_mcp_command.clear();
+                self.settings_mcp_args.clear();
+                self.settings_notice = Some(format!(
+                    "MCP server \"{}\" added — Connect it from the AI panel.",
+                    config.name
+                ));
+            }
+            Err(msg) => {
+                self.settings.mcp_servers.retain(|s| s.name != config.name);
+                self.settings_notice = Some(msg);
+            }
+        }
+    }
+
+    /// Remove a configured MCP server from Settings
+    /// (disconnects first; rolled back when the file cannot
+    /// be written, so the list never lies about disk).
+    fn settings_mcp_remove(&mut self, name: &str) {
+        self.ai_mcp_disconnect(name);
+        let before = self.settings.mcp_servers.clone();
+        self.settings.mcp_servers.retain(|s| s.name != name);
+        match self.save_settings_now() {
+            Ok(()) => {
+                self.settings_notice = Some(format!("MCP server \"{name}\" removed."));
+            }
+            Err(msg) => {
+                self.settings.mcp_servers = before;
+                self.settings_notice = Some(msg);
+            }
+        }
+    }
+
+    /// Tab in the code editor (Settings tab width): accept
+    /// the completion when the panel is open, else insert
+    /// spaces up to the next tab stop. With a selection,
+    /// indent every touched line by one tab width. This
+    /// controls what Tab *inserts*; it cannot change how
+    /// pre-existing literal tab characters render — the
+    /// pinned editor does not expose cosmic-text's
+    /// `set_tab_width` — and it never rewrites existing
+    /// indentation.
+    fn editor_tab(&mut self) -> Task<Message> {
+        if self.completion_open {
+            let selected = self.completion_selected;
+            return self.completion_accept(selected);
+        }
+        let width = self.settings.tab_width as usize;
+        let cursor = self.editor.cursor();
+        let text = self.editor.text();
+        let lines: Vec<&str> = text.split('\n').collect();
+        match cursor.selection {
+            Some(anchor) if anchor.line != cursor.position.line => {
+                let first = anchor.line.min(cursor.position.line);
+                let last = anchor.line.max(cursor.position.line);
+                let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+                for line in out.iter_mut().take(last + 1).skip(first) {
+                    *line = format!("{}{line}", " ".repeat(width));
+                }
+                self.replace_editor_text(
+                    out.join("\n"),
+                    cursor.position.line,
+                    cursor.position.column + width,
+                );
+            }
+            _ => {
+                let column = cursor.position.column;
+                let spaces = width - (column % width);
+                self.editor
+                    .perform(EditorAction::Edit(EditorEdit::Paste(Arc::new(
+                        " ".repeat(spaces),
+                    ))));
+                self.editor_dirty = true;
+                self.outline_dirty = true;
+            }
+        }
+        Task::none()
+    }
+
+    /// Shift+Tab: remove up to one tab width of leading
+    /// spaces from the cursor line (or every selected line).
+    /// A leading literal tab counts as one tab width.
+    fn editor_unindent(&mut self) {
+        let width = self.settings.tab_width as usize;
+        let cursor = self.editor.cursor();
+        let text = self.editor.text();
+        let mut lines: Vec<String> = text.split('\n').map(|l| l.to_string()).collect();
+        let (first, last) = match cursor.selection {
+            Some(anchor) => (
+                anchor.line.min(cursor.position.line),
+                anchor.line.max(cursor.position.line),
+            ),
+            None => (cursor.position.line, cursor.position.line),
+        };
+        let mut removed_on_cursor_line = 0usize;
+        for (i, line) in lines.iter_mut().enumerate().take(last + 1).skip(first) {
+            let removed = if line.starts_with('\t') {
+                line.remove(0);
+                width
+            } else {
+                let n = line.chars().take_while(|c| *c == ' ').take(width).count();
+                line.drain(..n);
+                n
+            };
+            if i == cursor.position.line {
+                removed_on_cursor_line = removed;
+            }
+        }
+        let column = cursor
+            .position
+            .column
+            .saturating_sub(removed_on_cursor_line);
+        self.replace_editor_text(lines.join("\n"), cursor.position.line, column);
+    }
+
+    /// Replace the whole editor buffer (indent/unindent of
+    /// selected lines) and put the cursor back. One Paste
+    /// edit, so the editor's own undo treats it as one step
+    /// as far as the pinned editor allows.
+    fn replace_editor_text(&mut self, text: String, line: usize, column: usize) {
+        self.editor.perform(EditorAction::SelectAll);
+        self.editor
+            .perform(EditorAction::Edit(EditorEdit::Paste(Arc::new(text))));
+        self.editor.move_to(cosmic::widget::text_editor::Cursor {
+            position: cosmic::widget::text_editor::Position { line, column },
+            selection: None,
+        });
+        self.editor_dirty = true;
+        self.outline_dirty = true;
+    }
+
+    fn ai_mcp_disconnect(&mut self, name: &str) {
+        if let Ok(mut guard) = self.ai_panel.mcp_clients.lock() {
+            if let Some(mut client) = guard.remove(name) {
+                client.shutdown();
+            }
+        }
+        self.ai_panel.mcp_connected.remove(name);
+        self.ai_panel.mcp_connecting.remove(name);
+    }
+
+    fn ai_mcp_connect(&mut self, name: &str) {
+        if self.ai_panel.mcp_connected.contains_key(name)
+            || self.ai_panel.mcp_connecting.contains(name)
+        {
+            return;
+        }
+        let Some(config) = self
+            .settings
+            .mcp_servers
+            .iter()
+            .find(|s| s.name == name)
+            .cloned()
+        else {
+            self.ai_panel.error = Some(format!("No MCP server named \"{name}\" is configured."));
+            return;
+        };
+        self.ai_panel.mcp_connecting.insert(name.to_string());
+        self.ai_panel.error = None;
+        let clients = Arc::clone(&self.ai_panel.mcp_clients);
+        let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
+        self.ai_panel.mcp_rxs.push(rx);
+        std::thread::spawn(move || {
+            let event = match McpClient::connect(&config) {
+                Ok(client) => {
+                    let server_name = client.server_name.clone();
+                    let tools = client.tools.clone();
+                    match clients.lock() {
+                        Ok(mut guard) => {
+                            guard.insert(config.name.clone(), client);
+                            AiEvent::McpConnected {
+                                name: config.name.clone(),
+                                server_name,
+                                tools,
+                            }
+                        }
+                        Err(_) => AiEvent::McpConnectFailed {
+                            name: config.name.clone(),
+                            message: "client registry unavailable".to_string(),
+                        },
+                    }
+                }
+                Err(message) => AiEvent::McpConnectFailed {
+                    name: config.name.clone(),
+                    message,
+                },
+            };
+            let _ = tx.send(event);
+        });
     }
 
     // --- Git panel (backlog round 3) ---
@@ -2310,8 +4348,9 @@ impl App {
     /// into the open project's user logic file, and jump the
     /// code editor to the new arm's `todo!()` line.
     ///
-    /// Only Button / TextInput / Toggler have events; other
-    /// widgets get a console note and nothing else. When no
+    /// Widgets with events: Button, TextInput, SearchInput,
+    /// Toggler, CheckBox, Dropdown, RadioGroup, ListBox, Tabs,
+    /// Slider, SpinBox. Others get a console note only. When no
     /// project is open there is no user logic file to write, so
     /// the binding is still set in the in-memory schema and the
     /// console says so — nothing destructive happens.
@@ -2338,9 +4377,36 @@ impl App {
                     .unwrap_or_else(|| format!("{}Toggled", pascal_case(id)));
                 (v.clone(), true, PropertyValue::OnToggleEvent(Some(v)))
             }
+            WidgetKind::CheckBox { on_toggle, .. } => {
+                let v = on_toggle
+                    .clone()
+                    .unwrap_or_else(|| format!("{}Toggled", pascal_case(id)));
+                (v.clone(), true, PropertyValue::OnToggleEvent(Some(v)))
+            }
+            WidgetKind::SearchInput { on_input, .. } => {
+                let v = on_input
+                    .clone()
+                    .unwrap_or_else(|| format!("{}Changed", pascal_case(id)));
+                (v.clone(), true, PropertyValue::OnInputEvent(Some(v)))
+            }
+            WidgetKind::Dropdown { on_select, .. }
+            | WidgetKind::RadioGroup { on_select, .. }
+            | WidgetKind::ListBox { on_select, .. }
+            | WidgetKind::Tabs { on_select, .. } => {
+                let v = on_select
+                    .clone()
+                    .unwrap_or_else(|| format!("{}Selected", pascal_case(id)));
+                (v.clone(), true, PropertyValue::OnSelectEvent(Some(v)))
+            }
+            WidgetKind::Slider { on_change, .. } | WidgetKind::SpinBox { on_change, .. } => {
+                let v = on_change
+                    .clone()
+                    .unwrap_or_else(|| format!("{}Changed", pascal_case(id)));
+                (v.clone(), true, PropertyValue::OnChangeEvent(Some(v)))
+            }
             _ => {
                 self.log(format!(
-                    "{id} has no event — double-click works on Button, TextInput and Toggler."
+                    "{id} has no event — double-click works on Button, TextInput,                      SearchInput, Toggler, CheckBox, Dropdown, RadioGroup, ListBox,                      Tabs, Slider and SpinBox."
                 ));
                 return;
             }
@@ -3874,6 +5940,19 @@ impl Application for App {
             i18n_notice: None,
             i18n_new_language: String::new(),
             db_mgr: DbManagerState::default(),
+            icon_ed: IconEditorState::default(),
+            ai_panel: AiPanelState::default(),
+            settings: Settings::default(),
+            settings_path: settings::settings_path(),
+            settings_error: None,
+            settings_overwrite_armed: false,
+            settings_notice: None,
+            show_settings_dialog: false,
+            settings_key_input: String::new(),
+            settings_key_visible: false,
+            settings_mcp_name: String::new(),
+            settings_mcp_command: String::new(),
+            settings_mcp_args: String::new(),
             dap_stop_deadline: None,
             running: None,
             run_rx: None,
@@ -3884,6 +5963,15 @@ impl Application for App {
             np_location: String::new(),
             open_path: String::new(),
         };
+        // IDE settings (Settings round; the file and its
+        // rules date from the icon round): loaded once. A
+        // malformed file is shown in the Settings dialog and
+        // is not overwritten without a second, informed Save
+        // click; defaults apply in memory meanwhile.
+        match settings::load_settings_from(&app.settings_path.clone()) {
+            Ok(loaded) => app.settings = loaded,
+            Err(msg) => app.settings_error = Some(msg),
+        }
         // Startup demo: never an empty grey window. Scaffold the
         // HelloWorld example under the workspace examples dir on
         // first run, then open it.
@@ -3916,16 +6004,21 @@ impl Application for App {
         // window actually opens, and the title is set then (see
         // `DesignerWindowOpened`). Closing it never quits the
         // IDE — see `DesignerWindowClosed`.
-        let (designer_id, spawn_designer) = window::open(Self::designer_window_settings());
-        app.designer_window = Some(designer_id);
-        (
-            app,
-            Task::batch(vec![
-                cosmic::command::set_theme(cosmic::Theme::dark()),
-                lsp_task,
+        // Designer window at startup unless Settings says
+        // otherwise; the Designer header button / rail icon
+        // still opens it any time.
+        let mut tasks = vec![
+            cosmic::command::set_theme(cosmic_theme_for(app.settings.theme)),
+            lsp_task,
+        ];
+        if app.settings.open_designer_on_startup {
+            let (designer_id, spawn_designer) = window::open(Self::designer_window_settings());
+            app.designer_window = Some(designer_id);
+            tasks.push(
                 spawn_designer.map(|id| cosmic::Action::App(Message::DesignerWindowOpened(id))),
-            ]),
-        )
+            );
+        }
+        (app, Task::batch(tasks))
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
@@ -4028,6 +6121,9 @@ impl Application for App {
     /// no space out of the layout at all, and closing it returns
     /// the IDE to its full layout at the current window size.
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        if self.show_settings_dialog {
+            return Some(self.settings_dialog());
+        }
         if !self.show_new_dialog {
             return None;
         }
@@ -4111,6 +6207,12 @@ impl Application for App {
                 self.drain_package();
                 // Drain the profiler worker (backlog round 5).
                 self.drain_profile();
+                // Drain the AI icon generation worker (backlog
+                // round 9) and refresh size previews.
+                self.drain_icon();
+                // Drain the AI coding assistant worker + MCP
+                // connect results.
+                self.drain_ai();
                 let grew = self.drain_run();
                 // A debug build just finished: start gdb when
                 // the build is green, or report the failure.
@@ -4711,6 +6813,287 @@ impl Application for App {
                 }
                 Task::none()
             }
+            Message::RailIcon => {
+                if self.sidebar == Sidebar::Icon && !self.explorer_collapsed {
+                    self.explorer_collapsed = true;
+                } else {
+                    self.sidebar = Sidebar::Icon;
+                    self.explorer_collapsed = false;
+                    // Prefill the save path in the open project
+                    // so Save lands where the package builder
+                    // looks, without a typing test.
+                    if self.icon_ed.path_input.is_empty() {
+                        if let Some(project) = &self.project {
+                            self.icon_ed.path_input = project
+                                .path
+                                .join("assets")
+                                .join("icon.png")
+                                .display()
+                                .to_string();
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::RailAi => {
+                if self.sidebar == Sidebar::Ai && !self.explorer_collapsed {
+                    self.explorer_collapsed = true;
+                } else {
+                    self.sidebar = Sidebar::Ai;
+                    self.explorer_collapsed = false;
+                }
+                Task::none()
+            }
+            Message::AiInputChanged(v) => {
+                self.ai_panel.input = v;
+                Task::none()
+            }
+            Message::AiSend => {
+                let text = self.ai_panel.input.trim().to_string();
+                if text.is_empty() {
+                    self.ai_panel.error = Some("Type a message first.".to_string());
+                } else {
+                    self.ai_panel.input.clear();
+                    self.ai_send_turn(AiActionKind::Chat, text.clone(), text);
+                }
+                Task::none()
+            }
+            Message::AiExplain => {
+                let has_selection = self
+                    .editor
+                    .selection()
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_selection && self.editor_path.is_none() {
+                    self.ai_panel.error =
+                        Some("Open a code file (and select code) first.".to_string());
+                } else {
+                    // Visible context change: the checkbox
+                    // checks itself, the preview line updates.
+                    if has_selection {
+                        self.ai_panel.include_selection = true;
+                    } else {
+                        self.ai_panel.include_file = true;
+                    }
+                    let prompt = ai::explain_request(has_selection);
+                    self.ai_send_turn(AiActionKind::Explain, prompt.clone(), prompt);
+                }
+                Task::none()
+            }
+            Message::AiFix => {
+                if self.editor_path.is_none() {
+                    self.ai_panel.error =
+                        Some("Open the file with the diagnostics first.".to_string());
+                } else if self.lsp_diagnostics.is_empty() {
+                    self.ai_panel.error = Some(
+                        "No diagnostics to fix — rust-analyzer reports the open \
+                         files clean (or is not running; see Problems)."
+                            .to_string(),
+                    );
+                } else {
+                    self.ai_panel.include_file = true;
+                    self.ai_panel.include_diagnostics = true;
+                    self.ai_panel.pending_target = self
+                        .editor_path
+                        .clone()
+                        .map(|path| (path, self.editor.text()));
+                    let prompt = ai::fix_request();
+                    self.ai_send_turn(
+                        AiActionKind::Fix,
+                        "Fix the diagnostics in the open file".to_string(),
+                        prompt,
+                    );
+                }
+                Task::none()
+            }
+            Message::AiGenerate => {
+                let prompt = self.ai_panel.input.trim().to_string();
+                if prompt.is_empty() {
+                    self.ai_panel.error =
+                        Some("Type what to generate in the message box first.".to_string());
+                } else if self.editor_path.is_none() {
+                    self.ai_panel.error = Some(
+                        "Open the file to generate into first — the proposal is \
+                         a diff against it."
+                            .to_string(),
+                    );
+                } else {
+                    self.ai_panel.input.clear();
+                    self.ai_panel.include_file = true;
+                    self.ai_panel.pending_target = self
+                        .editor_path
+                        .clone()
+                        .map(|path| (path, self.editor.text()));
+                    self.ai_send_turn(
+                        AiActionKind::Generate,
+                        format!("Generate: {prompt}"),
+                        ai::generate_request(&prompt),
+                    );
+                }
+                Task::none()
+            }
+            Message::AiApplyEdit => {
+                self.ai_apply_edit();
+                Task::none()
+            }
+            Message::AiRejectEdit => {
+                self.ai_panel.proposed = None;
+                self.ai_panel.notice = Some("Proposed edit rejected — file untouched.".to_string());
+                Task::none()
+            }
+            Message::AiInsertBlock(entry, block) => {
+                self.ai_insert_block(entry, block);
+                Task::none()
+            }
+            Message::AiIncludeFileToggled(v) => {
+                self.ai_panel.include_file = v;
+                Task::none()
+            }
+            Message::AiIncludeSelectionToggled(v) => {
+                self.ai_panel.include_selection = v;
+                Task::none()
+            }
+            Message::AiIncludeDiagnosticsToggled(v) => {
+                self.ai_panel.include_diagnostics = v;
+                Task::none()
+            }
+            Message::SettingsOpen => {
+                self.show_settings_dialog = true;
+                self.show_new_dialog = false;
+                Task::none()
+            }
+            Message::SettingsClose => {
+                // Close saves the AI fields (and everything
+                // else). A malformed file keeps the dialog
+                // open on the first click with the warning
+                // showing; the second informed click
+                // overwrites and closes.
+                if self.settings_save() {
+                    self.show_settings_dialog = false;
+                }
+                Task::none()
+            }
+            Message::SettingsCloseWithoutSaving => {
+                self.show_settings_dialog = false;
+                self.settings_overwrite_armed = false;
+                Task::none()
+            }
+            Message::SettingsThemeSelected(theme) => {
+                self.settings.theme = theme;
+                self.persist_settings_change();
+                // Live across both windows: libcosmic theme
+                // for every widget, palette roles for the
+                // surfaces the app paints itself.
+                cosmic::command::set_theme(cosmic_theme_for(theme))
+            }
+            Message::SettingsFontSizeChanged(size) => {
+                self.settings.editor_font_size = size.clamp(
+                    settings::EDITOR_FONT_SIZE_MIN,
+                    settings::EDITOR_FONT_SIZE_MAX,
+                );
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::SettingsTabWidthSelected(width) => {
+                self.settings.tab_width = if settings::TAB_WIDTHS.contains(&width) {
+                    width
+                } else {
+                    settings::TAB_WIDTH_DEFAULT
+                };
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::SettingsWordWrapToggled(v) => {
+                self.settings.editor_word_wrap = v;
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::SettingsShowStatusBarToggled(v) => {
+                self.settings.show_status_bar = v;
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::SettingsShowBottomPanelToggled(v) => {
+                self.settings.show_bottom_panel = v;
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::SettingsShowOutlineToggled(v) => {
+                self.settings.show_outline = v;
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::SettingsShowBreadcrumbsToggled(v) => {
+                self.settings.show_breadcrumbs = v;
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::SettingsOpenDesignerOnStartupToggled(v) => {
+                self.settings.open_designer_on_startup = v;
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::SettingsGridSnapToggled(v) => {
+                self.settings.designer_grid_snap = v;
+                self.persist_settings_change();
+                Task::none()
+            }
+            Message::SettingsBaseUrlChanged(v) => {
+                self.settings.base_url = v;
+                Task::none()
+            }
+            Message::SettingsImageModelChanged(v) => {
+                self.settings.model = v;
+                Task::none()
+            }
+            Message::SettingsChatBaseUrlChanged(v) => {
+                self.settings.chat_base_url = v;
+                Task::none()
+            }
+            Message::SettingsChatModelChanged(v) => {
+                self.settings.chat_model = v;
+                Task::none()
+            }
+            Message::SettingsKeyChanged(v) => {
+                self.settings_key_input = v;
+                Task::none()
+            }
+            Message::SettingsKeyVisibility => {
+                self.settings_key_visible = !self.settings_key_visible;
+                Task::none()
+            }
+            Message::SettingsSave => {
+                self.settings_save();
+                Task::none()
+            }
+            Message::SettingsMcpNameChanged(v) => {
+                self.settings_mcp_name = v;
+                Task::none()
+            }
+            Message::SettingsMcpCommandChanged(v) => {
+                self.settings_mcp_command = v;
+                Task::none()
+            }
+            Message::SettingsMcpArgsChanged(v) => {
+                self.settings_mcp_args = v;
+                Task::none()
+            }
+            Message::SettingsMcpAdd => {
+                self.settings_mcp_add();
+                Task::none()
+            }
+            Message::SettingsMcpRemove(name) => {
+                self.settings_mcp_remove(&name);
+                Task::none()
+            }
+            Message::AiMcpConnect(name) => {
+                self.ai_mcp_connect(&name);
+                Task::none()
+            }
+            Message::AiMcpDisconnect(name) => {
+                self.ai_mcp_disconnect(&name);
+                self.ai_panel.notice = Some(format!("MCP server \"{name}\" disconnected."));
+                Task::none()
+            }
             Message::DbPathChanged(v) => {
                 self.db_mgr.path_input = v;
                 Task::none()
@@ -5092,6 +7475,229 @@ impl Application for App {
                 }
                 Task::none()
             }
+            Message::IconToolSelected(tool) => {
+                self.icon_ed.tool = tool;
+                self.icon_ed.shape_drag = None;
+                Task::none()
+            }
+            Message::IconColourSelected(colour) => {
+                self.icon_ed.colour = colour;
+                self.icon_ed.hex_input =
+                    format!("#{:02X}{:02X}{:02X}", colour[0], colour[1], colour[2]);
+                if self.icon_ed.tool == IconTool::Eraser {
+                    self.icon_ed.tool = IconTool::Pencil;
+                }
+                Task::none()
+            }
+            Message::IconHexChanged(v) => {
+                self.icon_ed.hex_input = v;
+                Task::none()
+            }
+            Message::IconHexApply => {
+                let hex = self.icon_ed.hex_input.trim().trim_start_matches('#');
+                let parsed = if hex.len() == 6 {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    None
+                };
+                match parsed {
+                    Some(v) => {
+                        self.icon_ed.colour = [(v >> 16) as u8, (v >> 8) as u8, v as u8, 255];
+                        self.icon_ed.error = None;
+                        if self.icon_ed.tool == IconTool::Eraser {
+                            self.icon_ed.tool = IconTool::Pencil;
+                        }
+                    }
+                    None => self.icon_fail(format!(
+                        "\"{}\" is not a #RRGGBB colour.",
+                        self.icon_ed.hex_input.trim()
+                    )),
+                }
+                Task::none()
+            }
+            Message::IconFilledToggled(filled) => {
+                self.icon_ed.filled = filled;
+                Task::none()
+            }
+            Message::IconCanvasPress(x, y) => {
+                self.icon_press(x, y);
+                Task::none()
+            }
+            Message::IconCanvasDrag(x, y) => {
+                self.icon_drag(x, y);
+                Task::none()
+            }
+            Message::IconCanvasRelease => {
+                self.icon_release();
+                Task::none()
+            }
+            Message::IconUndo => {
+                if let Some(prev) = self.icon_ed.undo.pop() {
+                    let current = std::mem::replace(&mut self.icon_ed.image, prev);
+                    self.icon_ed.redo.push(current);
+                    self.icon_ed.previews_dirty = true;
+                }
+                Task::none()
+            }
+            Message::IconRedo => {
+                if let Some(next) = self.icon_ed.redo.pop() {
+                    let current = std::mem::replace(&mut self.icon_ed.image, next);
+                    self.icon_ed.undo.push(current);
+                    self.icon_ed.previews_dirty = true;
+                }
+                Task::none()
+            }
+            Message::IconClear => {
+                self.icon_ed.snapshot();
+                let size = self.icon_ed.image.size();
+                self.icon_ed.image = IconImage::new(size);
+                self.icon_ed.previews_dirty = true;
+                self.icon_ed.notice = Some("Canvas cleared (Undo brings it back).".to_string());
+                Task::none()
+            }
+            Message::IconMasterSize(size) => {
+                if size != self.icon_ed.image.size() {
+                    self.icon_ed.snapshot();
+                    self.icon_ed.image = self.icon_ed.image.resized(size);
+                    self.icon_ed.cell_px = (512.0 / size as f32).clamp(1.0, 32.0);
+                    self.icon_ed.previews_dirty = true;
+                    self.icon_ed.notice = Some(format!("Master size {size}x{size}."));
+                }
+                Task::none()
+            }
+            Message::IconZoom(step) => {
+                let ed = &mut self.icon_ed;
+                ed.cell_px = if step > 0 {
+                    (ed.cell_px * 1.5).min(32.0)
+                } else {
+                    (ed.cell_px / 1.5).max(1.0)
+                };
+                Task::none()
+            }
+            Message::IconPathChanged(v) => {
+                self.icon_ed.path_input = v;
+                Task::none()
+            }
+            Message::IconOpenPath => {
+                let path = PathBuf::from(self.icon_ed.path_input.trim());
+                if path.as_os_str().is_empty() {
+                    self.icon_fail("Type a PNG path first, or use Browse.".to_string());
+                } else {
+                    self.icon_open(path);
+                }
+                Task::none()
+            }
+            Message::IconOpenPicker => cosmic::task::future(async move {
+                use cosmic::dialog::file_chooser;
+                let dialog = file_chooser::open::Dialog::new().title("Open PNG icon");
+                match dialog.open_file().await {
+                    Ok(response) => match response.url().to_file_path() {
+                        Ok(path) => Message::IconPicked(Some(path.to_string_lossy().into_owned())),
+                        Err(()) => Message::IconPickFailed(format!(
+                            "{} is not a local file",
+                            response.url()
+                        )),
+                    },
+                    Err(file_chooser::Error::Cancelled) => Message::IconPicked(None),
+                    Err(why) => Message::IconPickFailed(format!("{why}")),
+                }
+            }),
+            Message::IconPicked(picked) => {
+                if let Some(path) = picked {
+                    self.icon_open(PathBuf::from(path));
+                }
+                Task::none()
+            }
+            Message::IconPickFailed(why) => {
+                self.icon_fail(format!("Browse failed: {why} — type a path instead."));
+                Task::none()
+            }
+            Message::IconOpenProjectIcon => {
+                match &self.project {
+                    None => self.icon_fail(
+                        "No project open — open a project first, or Browse for a PNG.".to_string(),
+                    ),
+                    Some(project) => {
+                        // The same lookup the package builder
+                        // uses, so what opens here is what
+                        // Package would install.
+                        let meta = package::plan_package(&project.path, "", false);
+                        let (pkg, bin) = match &meta {
+                            Ok(plan) => {
+                                (plan.package_name.clone(), plan.metadata.binary_name.clone())
+                            }
+                            Err(_) => (project.name.clone(), project.name.clone()),
+                        };
+                        match package::find_icon(&project.path, &pkg, &bin) {
+                            Some(path) => self.icon_open(path),
+                            None => self.icon_fail(format!(
+                                "No icon asset in {} yet — draw one and Export set, \
+                                 or Generate one with AI.",
+                                project.path.display()
+                            )),
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::IconSave => {
+                let typed = self.icon_ed.path_input.trim().to_string();
+                let path = if !typed.is_empty() {
+                    PathBuf::from(typed)
+                } else if let Some(project) = &self.project {
+                    project.path.join("assets").join("icon.png")
+                } else {
+                    self.icon_fail(
+                        "No save path and no project open — type a path first.".to_string(),
+                    );
+                    return Task::none();
+                };
+                match self.icon_ed.image.save_png(&path) {
+                    Ok(()) => {
+                        self.icon_ed.path_input = path.display().to_string();
+                        if let Some(project) = &self.project {
+                            self.tree = project.tree_files();
+                        }
+                        self.icon_succeed(format!("Saved {}", path.display()));
+                    }
+                    Err(msg) => self.icon_fail(msg),
+                }
+                Task::none()
+            }
+            Message::IconExportSet => {
+                match &self.project {
+                    None => self.icon_fail(
+                        "No project open — Export set writes into the project's assets/."
+                            .to_string(),
+                    ),
+                    Some(project) => {
+                        let project_path = project.path.clone();
+                        match icon::export_icon_set(&self.icon_ed.image, &project_path) {
+                            Ok(written) => {
+                                if let Some(project) = &self.project {
+                                    self.tree = project.tree_files();
+                                }
+                                self.icon_succeed(format!(
+                                    "Exported {} files: {} (256, the one Package installs) \
+                                     + assets/icons/icon-16/32/48/64/128/256.png",
+                                    written.len(),
+                                    written[0].display()
+                                ));
+                            }
+                            Err(msg) => self.icon_fail(msg),
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::IconPromptChanged(v) => {
+                self.icon_ed.prompt = v;
+                Task::none()
+            }
+            Message::IconGenerate => {
+                self.icon_generate();
+                Task::none()
+            }
             Message::GitRefresh => {
                 self.git_refresh();
                 Task::none()
@@ -5432,6 +8038,14 @@ impl Application for App {
                 Task::none()
             }
             Message::CanvasPlace(kind, fx, fy) => {
+                // Grid snap (Settings): applied to the
+                // form-space point after the existing
+                // canvas->form conversion; layout.rs drag
+                // math untouched. Edge clamping in
+                // add_control still wins at the form edge.
+                let snap = self.settings.designer_grid_snap;
+                let fx = snap_to_grid(fx, snap);
+                let fy = snap_to_grid(fy, snap);
                 if let Some(form) = &mut self.form {
                     let control = form.add_control(kind, fx as i32, fy as i32);
                     let id = control.id.clone();
@@ -5450,6 +8064,9 @@ impl Application for App {
                 Task::none()
             }
             Message::CanvasDragTo(fx, fy) => {
+                let snap = self.settings.designer_grid_snap;
+                let fx = snap_to_grid(fx, snap);
+                let fy = snap_to_grid(fy, snap);
                 if let Some(id) = self.selected_control.clone() {
                     if let Some(form) = &mut self.form {
                         form.move_control(&id, fx as i32, fy as i32);
@@ -5516,6 +8133,26 @@ impl Application for App {
             Message::FlexLabelChanged(v) => {
                 if let Some(id) = self.flex_selected.clone() {
                     self.flex_edit_property(&id, PropertyValue::Label(v));
+                }
+                Task::none()
+            }
+            Message::FlexPlaceholderChanged(v) => {
+                if let Some(id) = self.flex_selected.clone() {
+                    self.flex_edit_property(&id, PropertyValue::Placeholder(v));
+                }
+                Task::none()
+            }
+            Message::FlexItemsChanged(v) => {
+                if let Some(id) = self.flex_selected.clone() {
+                    self.flex_edit_property(&id, PropertyValue::Items(parse_items(&v)));
+                }
+                Task::none()
+            }
+            Message::FlexNumberChanged(v) => {
+                if let Ok(value) = v.trim().parse::<f64>() {
+                    if let Some(id) = self.flex_selected.clone() {
+                        self.flex_edit_property(&id, PropertyValue::Number(value));
+                    }
                 }
                 Task::none()
             }
@@ -5620,6 +8257,90 @@ impl Application for App {
                 }
                 Task::none()
             }
+            Message::PropItemsChanged(v) => {
+                if let Some(c) = self.selected_control_mut() {
+                    c.items = parse_items(&v);
+                    // Keep the selection inside the new list.
+                    if c.selected >= c.items.len() as i32 {
+                        c.selected = c.items.len() as i32 - 1;
+                    }
+                    // Tab bodies stay parallel to titles.
+                    if c.kind == ControlKind::Tabs {
+                        c.page_texts.resize(c.items.len(), String::new());
+                    }
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropPageTextsChanged(v) => {
+                if let Some(c) = self.selected_control_mut() {
+                    c.page_texts = parse_items(&v);
+                    c.page_texts.resize(c.items.len(), String::new());
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropValueChanged(v) => {
+                if let Ok(value) = v.trim().parse::<f64>() {
+                    if let Some(c) = self.selected_control_mut() {
+                        c.value = value;
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::PropMinChanged(v) => {
+                if let Ok(min) = v.trim().parse::<f64>() {
+                    if let Some(c) = self.selected_control_mut() {
+                        c.min = min;
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::PropMaxChanged(v) => {
+                if let Ok(max) = v.trim().parse::<f64>() {
+                    if let Some(c) = self.selected_control_mut() {
+                        c.max = max;
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::PropStepChanged(v) => {
+                if let Ok(step) = v.trim().parse::<f64>() {
+                    if let Some(c) = self.selected_control_mut() {
+                        c.step = step;
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::PropSelectedChanged(v) => {
+                if let Ok(selected) = v.trim().parse::<i32>() {
+                    if let Some(c) = self.selected_control_mut() {
+                        // -1 means no selection; anything past the
+                        // end clamps to the last item.
+                        c.selected = selected.min(c.items.len() as i32 - 1).max(-1);
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::PropCheckedToggled(v) => {
+                if let Some(c) = self.selected_control_mut() {
+                    c.checked = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropPathChanged(v) => {
+                if let Some(c) = self.selected_control_mut() {
+                    c.path = v.trim().to_string();
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
             Message::EditorAction(action) => {
                 // Autocomplete (backlog round 1): while the
                 // completion panel is open, Up/Down move the
@@ -5677,6 +8398,11 @@ impl Application for App {
                 if trigger_char {
                     self.completion_maybe_trigger();
                 }
+                Task::none()
+            }
+            Message::EditorTab => self.editor_tab(),
+            Message::EditorUnindent => {
+                self.editor_unindent();
                 Task::none()
             }
             Message::CompletionAccept(index) => self.completion_accept(index),
@@ -5796,12 +8522,13 @@ impl Application for App {
         // overlay — never in-flow here.
         let mut row_items: Vec<Element<'_, Message>> = Vec::new();
 
-        // --- Icon rail: Files / Source Control / Design / Run,
-        // real buttons only. Search and extensions are not
-        // built yet, so the rail shows no dead icons for them;
-        // source control exists now (backlog round 3) because
-        // the Git panel behind it is real. Icons are bundled
-        // SVGs (Pluto's pattern), not system-theme lookups.
+        // --- Icon rail: Files / Source Control / Database /
+        // Icon / AI / Design / Run, with the Settings gear
+        // pinned at the bottom (VS Code placement, Joel's
+        // ask). Real buttons only: search and extensions are
+        // not built, so the rail shows no dead icons for
+        // them. Icons are bundled SVGs (Pluto's pattern),
+        // not system-theme lookups.
         let rail = widget::column(vec![
             widget::button::icon(Self::rail_icon("folder"))
                 .on_press(Message::RailFiles)
@@ -5812,15 +8539,26 @@ impl Application for App {
             widget::button::icon(Self::rail_icon("database"))
                 .on_press(Message::RailDatabase)
                 .into(),
+            widget::button::icon(Self::rail_icon("icon"))
+                .on_press(Message::RailIcon)
+                .into(),
+            widget::button::icon(Self::rail_icon("ai"))
+                .on_press(Message::RailAi)
+                .into(),
             widget::button::icon(Self::rail_icon("design"))
                 .on_press(Message::ToggleDesignerWindow)
                 .into(),
             widget::button::icon(Self::rail_icon("run"))
                 .on_press(Message::Run)
                 .into(),
+            widget::Space::new().height(Length::Fill).into(),
+            widget::button::icon(Self::rail_icon("settings"))
+                .on_press(Message::SettingsOpen)
+                .into(),
         ])
         .spacing(8)
-        .padding(8);
+        .padding(8)
+        .height(Length::Fill);
         row_items.push(
             widget::container(rail)
                 .width(Length::Fixed(ICON_RAIL_WIDTH))
@@ -5835,7 +8573,11 @@ impl Application for App {
         if self.sidebar == Sidebar::Git && !self.explorer_collapsed {
             row_items.push(self.git_manager_view());
             let middle = widget::row(row_items).spacing(8).height(Length::Fill);
-            return widget::column(vec![middle.into(), self.status_bar_view()])
+            let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
+            if self.settings.show_status_bar {
+                column_items.push(self.status_bar_view());
+            }
+            return widget::column(column_items)
                 .spacing(8)
                 .padding(8)
                 .width(Length::Fill)
@@ -5848,7 +8590,45 @@ impl Application for App {
         if self.sidebar == Sidebar::Database && !self.explorer_collapsed {
             row_items.push(self.db_manager_view());
             let middle = widget::row(row_items).spacing(8).height(Length::Fill);
-            return widget::column(vec![middle.into(), self.status_bar_view()])
+            let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
+            if self.settings.show_status_bar {
+                column_items.push(self.status_bar_view());
+            }
+            return widget::column(column_items)
+                .spacing(8)
+                .padding(8)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        // Icon editor active: same whole-centre treatment —
+        // tools / canvas / previews+AI need the width.
+        if self.sidebar == Sidebar::Icon && !self.explorer_collapsed {
+            row_items.push(self.icon_editor_view());
+            let middle = widget::row(row_items).spacing(8).height(Length::Fill);
+            let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
+            if self.settings.show_status_bar {
+                column_items.push(self.status_bar_view());
+            }
+            return widget::column(column_items)
+                .spacing(8)
+                .padding(8)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        // AI assistant active: same whole-centre treatment —
+        // transcript / diff / settings+MCP need the width.
+        if self.sidebar == Sidebar::Ai && !self.explorer_collapsed {
+            row_items.push(self.ai_panel_view());
+            let middle = widget::row(row_items).spacing(8).height(Length::Fill);
+            let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
+            if self.settings.show_status_bar {
+                column_items.push(self.status_bar_view());
+            }
+            return widget::column(column_items)
                 .spacing(8)
                 .padding(8)
                 .width(Length::Fill)
@@ -5861,8 +8641,13 @@ impl Application for App {
             row_items.push(self.explorer_view());
         }
 
-        // --- Centre: breadcrumbs + code editor.
-        let centre = widget::column(vec![self.breadcrumbs_view(), self.code_view()])
+        // --- Centre: breadcrumbs (Settings toggle) + editor.
+        let mut centre_items: Vec<Element<'_, Message>> = Vec::new();
+        if self.settings.show_breadcrumbs {
+            centre_items.push(self.breadcrumbs_view());
+        }
+        centre_items.push(self.code_view());
+        let centre = widget::column(centre_items)
             .spacing(8)
             .padding(8)
             .width(Length::Fill)
@@ -5875,14 +8660,26 @@ impl Application for App {
         // + Fill centre: the parts always sum to the row width,
         // so the row can never overflow the window after
         // maximise -> un-maximise (v4 rule, kept).
+        // Bottom panel hidden (Settings): the middle row
+        // takes the whole height. Build/Run output still
+        // collects in the Terminal — re-enable the panel in
+        // Settings (gear) to see it; nothing is discarded.
         let middle = widget::row(row_items)
             .spacing(8)
-            .height(Length::FillPortion(3));
+            .height(if self.settings.show_bottom_panel {
+                Length::FillPortion(3)
+            } else {
+                Length::Fill
+            });
 
-        // --- Bottom: Terminal | Tasks | Breakpoints | Problems | Debug ---
-        let bottom = self.bottom_view();
-
-        widget::column(vec![middle.into(), bottom, self.status_bar_view()])
+        let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
+        if self.settings.show_bottom_panel {
+            column_items.push(self.bottom_view());
+        }
+        if self.settings.show_status_bar {
+            column_items.push(self.status_bar_view());
+        }
+        widget::column(column_items)
             .spacing(8)
             .padding(8)
             .width(Length::Fill)
@@ -5919,9 +8716,320 @@ impl App {
             "run" => include_bytes!("../assets/icons/play.svg"),
             "git" => include_bytes!("../assets/icons/git-branch.svg"),
             "database" => include_bytes!("../assets/icons/database.svg"),
+            "icon" => include_bytes!("../assets/icons/image.svg"),
+            "ai" => include_bytes!("../assets/icons/sparkles.svg"),
+            "settings" => include_bytes!("../assets/icons/settings.svg"),
             _ => include_bytes!("../assets/icons/folder.svg"),
         };
         widget::icon::from_svg_bytes(bytes).symbolic(true)
+    }
+
+    /// Settings dialog (Settings round): one modal home for
+    /// appearance, editor/UI toggles and the AI options that
+    /// used to live in the icon editor + AI panel. Opened by
+    /// the gear at the bottom of the icon rail. Appearance /
+    /// editor / UI changes apply live and save at once; AI
+    /// text fields save on Save settings / Close (the key
+    /// entry is separate from the stored key, shown masked).
+    fn settings_dialog(&self) -> Element<'_, Message> {
+        let settings = &self.settings;
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        let toggle_row = |label: &str, value: bool, message: fn(bool) -> Message| {
+            widget::row(vec![
+                widget::text(label.to_string()).width(Length::Fill).into(),
+                widget::toggler(value).on_toggle(message).into(),
+            ])
+            .spacing(8)
+            .into()
+        };
+
+        // --- Appearance ---
+        items.push(widget::text::heading("Appearance").into());
+        for theme in ThemeId::ALL {
+            let selected = settings.theme == theme;
+            let label = format!(
+                "{} {} — {}",
+                if selected { "✓" } else { " " },
+                theme.label(),
+                theme.description()
+            );
+            let button = if selected {
+                widget::button::standard(label)
+            } else {
+                widget::button::text(label)
+            };
+            items.push(
+                button
+                    .on_press(Message::SettingsThemeSelected(theme))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        items.push(
+            widget::text(format!(
+                "Editor font size: {} pt (code editor, SQL editor, Terminal rows)",
+                settings.editor_font_size
+            ))
+            .into(),
+        );
+        items.push(
+            widget::slider(
+                settings::EDITOR_FONT_SIZE_MIN..=settings::EDITOR_FONT_SIZE_MAX,
+                settings.editor_font_size,
+                Message::SettingsFontSizeChanged,
+            )
+            .width(Length::Fill)
+            .into(),
+        );
+        items.push(widget::text("Tab width (spaces per Tab press)").into());
+        let mut tab_row: Vec<Element<'_, Message>> = Vec::new();
+        for width in settings::TAB_WIDTHS {
+            let selected = settings.tab_width == width;
+            let label = if selected {
+                format!("✓ {width}")
+            } else {
+                width.to_string()
+            };
+            let button = if selected {
+                widget::button::standard(label)
+            } else {
+                widget::button::text(label)
+            };
+            tab_row.push(
+                button
+                    .on_press(Message::SettingsTabWidthSelected(width))
+                    .into(),
+            );
+        }
+        items.push(widget::row(tab_row).spacing(8).into());
+        items.push(
+            widget::text(
+                "Tab inserts spaces to the next tab stop (Shift+Tab unindents); \
+                 the status bar reports it as Spaces: N. Existing literal tab \
+                 characters keep the editor's built-in rendering width — the \
+                 pinned editor does not expose that setting.",
+            )
+            .into(),
+        );
+        items.push(toggle_row(
+            "Wrap long editor lines",
+            settings.editor_word_wrap,
+            Message::SettingsWordWrapToggled,
+        ));
+
+        // --- Editor / UI ---
+        items.push(widget::divider::horizontal::default().into());
+        items.push(widget::text::heading("Editor / UI").into());
+        items.push(toggle_row(
+            "Status bars (code + designer windows)",
+            settings.show_status_bar,
+            Message::SettingsShowStatusBarToggled,
+        ));
+        items.push(toggle_row(
+            "Bottom panel (Terminal | Tasks | …)",
+            settings.show_bottom_panel,
+            Message::SettingsShowBottomPanelToggled,
+        ));
+        items.push(
+            widget::text(
+                "Hidden, the panel still collects Build/Run output — turn it \
+                 back on here to see it; nothing is discarded.",
+            )
+            .into(),
+        );
+        items.push(toggle_row(
+            "Outline under the Explorer tree",
+            settings.show_outline,
+            Message::SettingsShowOutlineToggled,
+        ));
+        items.push(toggle_row(
+            "Breadcrumbs above the editor",
+            settings.show_breadcrumbs,
+            Message::SettingsShowBreadcrumbsToggled,
+        ));
+        items.push(toggle_row(
+            "Open the designer window at startup",
+            settings.open_designer_on_startup,
+            Message::SettingsOpenDesignerOnStartupToggled,
+        ));
+        items.push(toggle_row(
+            "Designer grid snap (20-unit dotted grid)",
+            settings.designer_grid_snap,
+            Message::SettingsGridSnapToggled,
+        ));
+
+        // --- AI ---
+        items.push(widget::divider::horizontal::default().into());
+        items.push(widget::text::heading("AI").into());
+        items.push(
+            widget::text(
+                "One home for the AI options: icon generation and the coding \
+                 assistant share this provider and key. The key is stored \
+                 only in the settings file below, never in a project, and \
+                 is only ever shown masked.",
+            )
+            .into(),
+        );
+        if let Some(error) = &self.settings_error {
+            items.push(
+                widget::text(error.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().highlight,
+                    )))
+                    .into(),
+            );
+        }
+        items.push(widget::text("Provider base URL").into());
+        items.push(
+            widget::text_input("https://api.openai.com/v1", settings.base_url.as_str())
+                .on_input(Message::SettingsBaseUrlChanged)
+                .width(Length::Fill)
+                .into(),
+        );
+        items.push(widget::text("Image model (icon generation)").into());
+        items.push(
+            widget::text_input("gpt-image-1", settings.model.as_str())
+                .on_input(Message::SettingsImageModelChanged)
+                .width(Length::Fill)
+                .into(),
+        );
+        items.push(widget::text("Chat base URL (empty = provider URL)").into());
+        items.push(
+            widget::text_input("https://api.openai.com/v1", settings.chat_base_url.as_str())
+                .on_input(Message::SettingsChatBaseUrlChanged)
+                .width(Length::Fill)
+                .into(),
+        );
+        items.push(widget::text("Chat model (coding assistant)").into());
+        items.push(
+            widget::text_input("gpt-4o-mini", settings.chat_model.as_str())
+                .on_input(Message::SettingsChatModelChanged)
+                .width(Length::Fill)
+                .into(),
+        );
+        items.push(
+            widget::text(format!(
+                "API key (stored: {}) — type a new one to replace it",
+                settings.masked_key()
+            ))
+            .into(),
+        );
+        items.push(
+            widget::text_input::secure_input(
+                "sk-…",
+                self.settings_key_input.as_str(),
+                Some(Message::SettingsKeyVisibility),
+                !self.settings_key_visible,
+            )
+            .on_input(Message::SettingsKeyChanged)
+            .width(Length::Fill)
+            .into(),
+        );
+        items.push(
+            widget::button::standard("Save settings")
+                .on_press(Message::SettingsSave)
+                .width(Length::Fill)
+                .into(),
+        );
+
+        // MCP server list management (moved from the AI
+        // panel; the panel keeps Connect/Disconnect + tools).
+        items.push(widget::text::heading("MCP servers (connectors)").into());
+        items.push(
+            widget::text(
+                "Servers the AI panel can connect; their tools are offered \
+                 to the model and every call shows in the transcript. \
+                 RustyIDE itself is also an MCP server: `rustide --mcp \
+                 [project]`.",
+            )
+            .into(),
+        );
+        if settings.mcp_servers.is_empty() {
+            items.push(widget::text("No MCP servers configured yet.").into());
+        }
+        for server in &settings.mcp_servers {
+            let name = server.name.clone();
+            items.push(
+                widget::row(vec![
+                    widget::text(format!(
+                        "{} — {} {}",
+                        server.name,
+                        server.command,
+                        server.args.join(" ")
+                    ))
+                    .width(Length::Fill)
+                    .into(),
+                    widget::button::text("Remove")
+                        .on_press(Message::SettingsMcpRemove(name))
+                        .into(),
+                ])
+                .spacing(8)
+                .into(),
+            );
+        }
+        items.push(widget::text("Add MCP server — name").into());
+        items.push(
+            widget::text_input("filesystem", self.settings_mcp_name.as_str())
+                .on_input(Message::SettingsMcpNameChanged)
+                .width(Length::Fill)
+                .into(),
+        );
+        items.push(widget::text("Command").into());
+        items.push(
+            widget::text_input("npx", self.settings_mcp_command.as_str())
+                .on_input(Message::SettingsMcpCommandChanged)
+                .width(Length::Fill)
+                .into(),
+        );
+        items.push(widget::text("Arguments").into());
+        items.push(
+            widget::text_input(
+                "-y @modelcontextprotocol/server-filesystem /home/joel",
+                self.settings_mcp_args.as_str(),
+            )
+            .on_input(Message::SettingsMcpArgsChanged)
+            .width(Length::Fill)
+            .into(),
+        );
+        items.push(
+            widget::button::standard("Add MCP server")
+                .on_press(Message::SettingsMcpAdd)
+                .width(Length::Fill)
+                .into(),
+        );
+
+        if let Some(notice) = &self.settings_notice {
+            items.push(widget::text(notice.clone()).into());
+        }
+        items.push(
+            widget::text(format!(
+                "Settings file: {} — appearance/editor/UI changes save at \
+                 once; a typed replacement key applies on Save settings \
+                 or Close.",
+                self.settings_path.display()
+            ))
+            .into(),
+        );
+
+        widget::dialog::dialog()
+            .title("Settings")
+            .control(
+                widget::scrollable(
+                    widget::column(items)
+                        .spacing(6)
+                        .padding(4)
+                        .width(Length::Fill),
+                )
+                .height(Length::Fixed(560.0))
+                .width(Length::Fill),
+            )
+            .primary_action(widget::button::standard("Close").on_press(Message::SettingsClose))
+            .secondary_action(
+                widget::button::text("Close without saving")
+                    .on_press(Message::SettingsCloseWithoutSaving),
+            )
+            .max_width(620.0)
+            .into()
     }
 
     /// Explorer column (UI restyle round): the project name,
@@ -5987,8 +9095,10 @@ impl App {
         // Only shown when the file parses; a file that does not
         // parse yet (mid-typing) gets one honest line, not a
         // stale list.
-        items.push(widget::text::heading("Outline").into());
-        if self.outline.is_empty() {
+        if self.settings.show_outline {
+            items.push(widget::text::heading("Outline").into());
+        }
+        if self.settings.show_outline && self.outline.is_empty() {
             let is_rs = self
                 .editor_path
                 .as_ref()
@@ -5996,7 +9106,7 @@ impl App {
             if is_rs && !self.editor.text().is_empty() {
                 items.push(widget::text("(no outline — file does not parse yet)").into());
             }
-        } else {
+        } else if self.settings.show_outline {
             for item in &self.outline {
                 let line = item.line;
                 items.push(
@@ -6115,7 +9225,9 @@ impl App {
                 }
                 items.push(
                     widget::text(strip)
-                        .class(cosmic::theme::Text::Color(hex_color(ACCENT_BLUE)))
+                        .class(cosmic::theme::Text::Color(hex_color(
+                            self.palette().accent_text,
+                        )))
                         .into(),
                 );
             }
@@ -6132,7 +9244,9 @@ impl App {
                             .collect::<Vec<_>>()
                             .join(", ")
                     ))
-                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().highlight,
+                    )))
                     .into(),
                 );
             }
@@ -6158,7 +9272,9 @@ impl App {
             if let Some(notice) = &self.git_notice {
                 items.push(
                     widget::text(notice.clone())
-                        .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                        .class(cosmic::theme::Text::Color(hex_color(
+                            self.palette().highlight,
+                        )))
                         .into(),
                 );
             }
@@ -6267,6 +9383,709 @@ impl App {
     /// grid + edit strip + SQL box centre. SQLite only; the
     /// grid is paged with an honest "showing X–Y of Z" line,
     /// NULLs are Pluto purple, BLOBs are size placeholders.
+    /// Icon editor (backlog round 9): tools + colour left,
+    /// pixel canvas centre, previews + open/save/export + AI
+    /// generation right. Raster only — SVG editing is not this
+    /// round, and the view says so. AI generation is an API
+    /// call with Joel's own key (a local image model cannot
+    /// run on his Haswell box); with no key the Generate area
+    /// says exactly what is missing.
+    fn icon_editor_view(&self) -> Element<'_, Message> {
+        let ed = &self.icon_ed;
+        let size = ed.image.size();
+
+        // --- Left: tools, colour, master size, zoom, undo ---
+        let mut left: Vec<Element<'_, Message>> = vec![widget::text::heading("Icon editor").into()];
+        for tool in [
+            IconTool::Pencil,
+            IconTool::Eraser,
+            IconTool::Fill,
+            IconTool::Line,
+            IconTool::Rect,
+            IconTool::Ellipse,
+            IconTool::Eyedropper,
+        ] {
+            let label = if ed.tool == tool {
+                format!("✓ {}", tool.label())
+            } else {
+                tool.label().to_string()
+            };
+            let button = if ed.tool == tool {
+                widget::button::standard(label)
+            } else {
+                widget::button::text(label)
+            };
+            left.push(
+                button
+                    .on_press(Message::IconToolSelected(tool))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        left.push(
+            widget::row(vec![
+                widget::text("Filled shapes").into(),
+                widget::toggler(ed.filled)
+                    .on_toggle(Message::IconFilledToggled)
+                    .into(),
+            ])
+            .spacing(6)
+            .into(),
+        );
+        left.push(widget::text::heading("Colour").into());
+        // Pluto palette first, then the basics. The swatch is a
+        // coloured ■; the current colour is marked.
+        let palette: [(&str, Rgba); 12] = [
+            ("Pluto blue", [0x3E, 0x88, 0xFF, 255]),
+            ("Glow trail", [0xA1, 0xC0, 0xEB, 255]),
+            ("Purple", [0xCF, 0x7D, 0xFF, 255]),
+            ("Base grey", [0x2E, 0x2E, 0x2E, 255]),
+            ("White", [255, 255, 255, 255]),
+            ("Black", [0, 0, 0, 255]),
+            ("Red", [255, 59, 48, 255]),
+            ("Orange", [255, 149, 0, 255]),
+            ("Yellow", [255, 204, 0, 255]),
+            ("Green", [52, 199, 89, 255]),
+            ("Teal", [0, 199, 190, 255]),
+            ("Pink", [255, 45, 85, 255]),
+        ];
+        for (name, colour) in palette {
+            let mark = if ed.colour == colour { "✓ " } else { "" };
+            left.push(
+                widget::button::text(format!("{mark}■ {name}"))
+                    .class(cosmic::theme::Button::Text)
+                    .on_press(Message::IconColourSelected(colour))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        left.push(
+            widget::row(vec![
+                widget::text_input("#RRGGBB", ed.hex_input.as_str())
+                    .on_input(Message::IconHexChanged)
+                    .on_submit(|_| Message::IconHexApply)
+                    .width(Length::Fill)
+                    .into(),
+                widget::button::text("Use")
+                    .on_press(Message::IconHexApply)
+                    .into(),
+            ])
+            .spacing(6)
+            .into(),
+        );
+        left.push(widget::text::heading("Master size").into());
+        let mut size_row: Vec<Element<'_, Message>> = Vec::new();
+        for s in ICON_SIZES {
+            let label = if s == size {
+                format!("✓{s}")
+            } else {
+                s.to_string()
+            };
+            size_row.push(
+                widget::button::text(label)
+                    .on_press(Message::IconMasterSize(s))
+                    .into(),
+            );
+        }
+        left.push(widget::row(size_row).spacing(4).into());
+        left.push(
+            widget::row(vec![
+                widget::button::text("Zoom −")
+                    .on_press(Message::IconZoom(-1))
+                    .into(),
+                widget::button::text("Zoom +")
+                    .on_press(Message::IconZoom(1))
+                    .into(),
+                widget::button::text("Undo")
+                    .on_press_maybe((!ed.undo.is_empty()).then_some(Message::IconUndo))
+                    .into(),
+                widget::button::text("Redo")
+                    .on_press_maybe((!ed.redo.is_empty()).then_some(Message::IconRedo))
+                    .into(),
+            ])
+            .spacing(4)
+            .into(),
+        );
+        left.push(
+            widget::button::text("Clear canvas")
+                .on_press(Message::IconClear)
+                .width(Length::Fill)
+                .into(),
+        );
+        left.push(
+            widget::text(format!(
+                "{size}x{size} master, PNG only — SVG editing is not built."
+            ))
+            .into(),
+        );
+
+        // --- Centre: the canvas ---
+        let canvas_px = size as f32 * ed.cell_px;
+        let canvas: Element<'_, Message> = widget::Canvas::new(IconCanvasData {
+            image: ed.image.clone(),
+            cell_px: ed.cell_px,
+            tool: ed.tool,
+            colour: ed.paint_colour(),
+            filled: ed.filled,
+            shape_drag: ed.shape_drag,
+            palette: self.palette(),
+        })
+        .width(Length::Fixed(canvas_px))
+        .height(Length::Fixed(canvas_px))
+        .into();
+        let centre = widget::container(widget::scrollable(widget::column(vec![canvas]).padding(8)))
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        // --- Right: previews, files, AI ---
+        let mut right: Vec<Element<'_, Message>> = vec![widget::text::heading("Previews").into()];
+        if ed.previews.is_empty() {
+            right.push(widget::text("…").into());
+        } else {
+            let mut preview_row: Vec<Element<'_, Message>> = Vec::new();
+            for (s, handle) in &ed.previews {
+                preview_row.push(
+                    widget::column(vec![
+                        widget::image(handle.clone())
+                            .width(Length::Fixed(*s as f32))
+                            .height(Length::Fixed(*s as f32))
+                            .into(),
+                        widget::text(s.to_string()).into(),
+                    ])
+                    .spacing(2)
+                    .into(),
+                );
+            }
+            right.push(widget::row(preview_row).spacing(8).into());
+        }
+        right.push(widget::text::heading("File").into());
+        right.push(
+            widget::text_input("/path/to/icon.png", ed.path_input.as_str())
+                .on_input(Message::IconPathChanged)
+                .width(Length::Fill)
+                .into(),
+        );
+        right.push(
+            widget::row(vec![
+                widget::button::text("Open")
+                    .on_press(Message::IconOpenPath)
+                    .into(),
+                widget::button::text("Browse…")
+                    .on_press(Message::IconOpenPicker)
+                    .into(),
+                widget::button::text("Project icon")
+                    .on_press(Message::IconOpenProjectIcon)
+                    .into(),
+                widget::button::suggested("Save")
+                    .on_press(Message::IconSave)
+                    .into(),
+            ])
+            .spacing(4)
+            .into(),
+        );
+        right.push(
+            widget::button::suggested("Export set → assets/")
+                .on_press(Message::IconExportSet)
+                .width(Length::Fill)
+                .into(),
+        );
+        right.push(
+            widget::text(
+                "Export writes assets/icon.png (256 — the one Package installs) \
+                 plus assets/icons/icon-16/32/48/64/128/256.png.",
+            )
+            .into(),
+        );
+
+        // AI generation: prompt + Generate, then the provider
+        // settings. No key = the missing piece named plainly
+        // and Generate disabled — never a fake button.
+        right.push(widget::text::heading("Generate with AI").into());
+        right.push(
+            widget::text(
+                "Sends the prompt to an image API with your own key — a local \
+                 image model cannot run on this machine, so generation needs \
+                 the network and an account with the provider.",
+            )
+            .into(),
+        );
+        right.push(
+            widget::text_input(
+                "a blue planet with a heart, flat app icon",
+                ed.prompt.as_str(),
+            )
+            .on_input(Message::IconPromptChanged)
+            .on_submit(|_| Message::IconGenerate)
+            .width(Length::Fill)
+            .into(),
+        );
+        if ed.generating {
+            right.push(widget::text("Generating…").into());
+        } else if let Some(missing) = self.settings.missing() {
+            right.push(
+                widget::text(format!(
+                    "Not set up yet: {missing}. Add it in Settings (the gear \
+                     button, bottom of the icon rail) — the key is stored in \
+                     {} (never in the project).",
+                    self.settings_path.display()
+                ))
+                .class(cosmic::theme::Text::Color(hex_color(
+                    self.palette().highlight,
+                )))
+                .into(),
+            );
+        }
+        right.push(
+            widget::button::suggested("Generate icon")
+                .on_press_maybe(
+                    (!ed.generating && self.settings.is_configured())
+                        .then_some(Message::IconGenerate),
+                )
+                .width(Length::Fill)
+                .into(),
+        );
+        // AI options live in Settings now (gear button) —
+        // one home, as Joel asked. This is a pointer, not a
+        // second copy of the form.
+        right.push(
+            widget::button::standard("AI options are in Settings (gear)…")
+                .on_press(Message::SettingsOpen)
+                .width(Length::Fill)
+                .into(),
+        );
+        if let Some(error) = &ed.error {
+            right.push(
+                widget::text(error.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().highlight,
+                    )))
+                    .into(),
+            );
+        }
+        if let Some(notice) = &ed.notice {
+            right.push(widget::text(notice.clone()).into());
+        }
+
+        widget::row(vec![
+            widget::container(
+                widget::scrollable(
+                    widget::column(left)
+                        .spacing(4)
+                        .padding(8)
+                        .width(Length::Fill),
+                )
+                .height(Length::Fill)
+                .width(Length::Fill),
+            )
+            .width(Length::Fixed(SIDE_LEFT_WIDTH))
+            .height(Length::Fill)
+            .into(),
+            centre.into(),
+            widget::container(
+                widget::scrollable(
+                    widget::column(right)
+                        .spacing(6)
+                        .padding(8)
+                        .width(Length::Fill),
+                )
+                .height(Length::Fill)
+                .width(Length::Fill),
+            )
+            .width(Length::Fixed(320.0))
+            .height(Length::Fill)
+            .into(),
+        ])
+        .spacing(8)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// AI coding assistant view: transcript, context toggles
+    /// and the proposed-edit diff on the left; provider
+    /// settings and MCP connectors on the right (fixed
+    /// 320px, like the icon editor). Whole-centre rail view.
+    fn ai_panel_view(&self) -> Element<'_, Message> {
+        let panel = &self.ai_panel;
+        let settings = &self.settings;
+        let configured = settings.chat_is_configured();
+        let can_send = configured && !panel.busy;
+
+        // --- Left: chat ---
+        let mut left: Vec<Element<'_, Message>> =
+            vec![widget::text::heading("AI coding assistant").into()];
+        left.push(
+            widget::row(vec![
+                widget::checkbox(panel.include_file)
+                    .on_toggle(Message::AiIncludeFileToggled)
+                    .into(),
+                widget::text("Open file").into(),
+                widget::checkbox(panel.include_selection)
+                    .on_toggle(Message::AiIncludeSelectionToggled)
+                    .into(),
+                widget::text("Selection").into(),
+                widget::checkbox(panel.include_diagnostics)
+                    .on_toggle(Message::AiIncludeDiagnosticsToggled)
+                    .into(),
+                widget::text("Diagnostics").into(),
+            ])
+            .spacing(6)
+            .into(),
+        );
+        let pieces = self.ai_context_pieces();
+        let preview = if pieces.is_empty() {
+            "Will send: your message only (no context attached).".to_string()
+        } else {
+            format!(
+                "Will send: {}",
+                pieces
+                    .iter()
+                    .map(|p| format!("{} ({} chars)", p.label, p.body.chars().count()))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            )
+        };
+        left.push(
+            widget::text(preview)
+                .class(cosmic::theme::Text::Color(hex_color(
+                    self.palette().secondary_text,
+                )))
+                .width(Length::Fill)
+                .into(),
+        );
+        if let Some(missing) = settings.chat_missing() {
+            left.push(
+                widget::text(format!(
+                    "Not set up yet: {missing}. Add it in Settings (the gear \
+                     button, bottom of the icon rail) — the key is stored in \
+                     {} (never in the project).",
+                    self.settings_path.display()
+                ))
+                .class(cosmic::theme::Text::Color(hex_color(
+                    self.palette().highlight,
+                )))
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+
+        let mut transcript: Vec<Element<'_, Message>> = Vec::new();
+        if panel.entries.is_empty() {
+            transcript.push(
+                widget::text(
+                    "Ask about the open file, Explain the selection, Fix the \
+                     diagnostics, or Generate code. Proposed edits arrive as a \
+                     diff you approve — nothing is applied silently. Connected \
+                     MCP servers' tools are offered to the model; every tool \
+                     call shows here.",
+                )
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+        for (entry_index, entry) in panel.entries.iter().enumerate() {
+            match entry {
+                AiEntry::User(text) => {
+                    transcript.push(
+                        widget::text(format!("You: {text}"))
+                            .class(cosmic::theme::Text::Color(hex_color(
+                                self.palette().accent_text,
+                            )))
+                            .width(Length::Fill)
+                            .into(),
+                    );
+                }
+                AiEntry::Assistant(text) => {
+                    transcript.push(
+                        widget::text(format!("AI: {text}"))
+                            .width(Length::Fill)
+                            .into(),
+                    );
+                    for (block_index, _block) in ai::extract_code_blocks(text).iter().enumerate() {
+                        transcript.push(
+                            widget::button::text(format!(
+                                "Insert code block {} at cursor",
+                                block_index + 1
+                            ))
+                            .on_press(Message::AiInsertBlock(entry_index, block_index))
+                            .into(),
+                        );
+                    }
+                }
+                AiEntry::Tool {
+                    server,
+                    tool,
+                    args_summary,
+                    result,
+                } => {
+                    let status = match result {
+                        None => "running…".to_string(),
+                        Some((summary, is_error)) => {
+                            if *is_error {
+                                format!("error: {summary}")
+                            } else {
+                                summary.clone()
+                            }
+                        }
+                    };
+                    transcript.push(
+                        widget::text(format!("⚙ {server} · {tool}({args_summary}) → {status}"))
+                            .class(cosmic::theme::Text::Color(hex_color(
+                                self.palette().highlight,
+                            )))
+                            .width(Length::Fill)
+                            .into(),
+                    );
+                }
+                AiEntry::Error(text) => {
+                    transcript.push(
+                        widget::text(text.clone())
+                            .class(cosmic::theme::Text::Color(hex_color(
+                                self.palette().highlight,
+                            )))
+                            .width(Length::Fill)
+                            .into(),
+                    );
+                }
+            }
+        }
+        left.push(
+            widget::scrollable(
+                widget::column(transcript)
+                    .spacing(6)
+                    .padding(8)
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .into(),
+        );
+
+        // Proposed edit diff (Git manager colours).
+        if let Some(proposed) = &panel.proposed {
+            let diff = ai::diff_lines(&proposed.old_text, &proposed.new_text);
+            let total = diff.len();
+            let mut rows: Vec<Element<'_, Message>> = vec![widget::text::heading(format!(
+                "Proposed edit — {}",
+                self.relative_display(&proposed.path)
+                    .unwrap_or_else(|| proposed.path.display().to_string())
+            ))
+            .into()];
+            for line in diff.iter().take(200) {
+                let colour = match line.kind {
+                    DiffLineKind::Add => hex_color(self.palette().diff_add),
+                    DiffLineKind::Remove => hex_color(self.palette().diff_remove),
+                    DiffLineKind::Meta => hex_color(self.palette().diff_meta),
+                    DiffLineKind::Context => hex_color(self.palette().diff_context),
+                };
+                rows.push(
+                    widget::text(line.text.clone())
+                        .class(cosmic::theme::Text::Color(colour))
+                        .width(Length::Fill)
+                        .into(),
+                );
+            }
+            if total > 200 {
+                rows.push(
+                    widget::text(format!(
+                        "… and {} more diff lines (Apply writes the whole file)",
+                        total - 200
+                    ))
+                    .into(),
+                );
+            }
+            left.push(
+                widget::scrollable(
+                    widget::column(rows)
+                        .spacing(2)
+                        .padding(8)
+                        .width(Length::Fill),
+                )
+                .height(Length::Fixed(220.0))
+                .width(Length::Fill)
+                .into(),
+            );
+            left.push(
+                widget::row(vec![
+                    widget::button::suggested("Apply edit")
+                        .on_press(Message::AiApplyEdit)
+                        .into(),
+                    widget::button::text("Reject")
+                        .on_press(Message::AiRejectEdit)
+                        .into(),
+                ])
+                .spacing(8)
+                .into(),
+            );
+        }
+
+        if let Some(error) = &panel.error {
+            left.push(
+                widget::text(error.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().highlight,
+                    )))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        if let Some(notice) = &panel.notice {
+            left.push(widget::text(notice.clone()).width(Length::Fill).into());
+        }
+        if panel.busy {
+            left.push(widget::text("Thinking… (whole reply, no streaming)").into());
+        }
+        left.push(
+            widget::row(vec![
+                widget::text_input("Ask, or describe code to generate…", panel.input.as_str())
+                    .on_input(Message::AiInputChanged)
+                    .on_submit(|_| Message::AiSend)
+                    .width(Length::Fill)
+                    .into(),
+                widget::button::suggested("Send")
+                    .on_press_maybe(can_send.then_some(Message::AiSend))
+                    .into(),
+            ])
+            .spacing(8)
+            .into(),
+        );
+        left.push(
+            widget::row(vec![
+                widget::button::standard("Explain selection")
+                    .on_press_maybe(can_send.then_some(Message::AiExplain))
+                    .into(),
+                widget::button::standard("Fix diagnostics")
+                    .on_press_maybe(can_send.then_some(Message::AiFix))
+                    .into(),
+                widget::button::standard("Generate code")
+                    .on_press_maybe(can_send.then_some(Message::AiGenerate))
+                    .into(),
+            ])
+            .spacing(8)
+            .into(),
+        );
+
+        // --- Right: MCP connectors (AI options live in
+        // Settings — gear button; this is a pointer, not a
+        // second copy of the form) ---
+        let mut right: Vec<Element<'_, Message>> = vec![widget::text::heading("AI options").into()];
+        right.push(
+            widget::text(format!(
+                "Provider, models, API key and the MCP server list live in \
+                 Settings (gear button, bottom of the icon rail). Stored \
+                 key: {}.",
+                settings.masked_key()
+            ))
+            .width(Length::Fill)
+            .into(),
+        );
+        right.push(
+            widget::button::standard("Open Settings…")
+                .on_press(Message::SettingsOpen)
+                .width(Length::Fill)
+                .into(),
+        );
+
+        right.push(widget::divider::horizontal::default().into());
+        right.push(widget::text::heading("MCP servers (connectors)").into());
+        right.push(
+            widget::text(format!(
+                "Connect MCP servers and their tools are offered to the model \
+                 (max {} tool rounds per message; every call shows in the \
+                 transcript). RustyIDE itself is also an MCP server: run \
+                 `rustide --mcp [project]` and point an outside AI at it.",
+                ai::MAX_TOOL_ROUNDS
+            ))
+            .width(Length::Fill)
+            .into(),
+        );
+        if settings.mcp_servers.is_empty() {
+            right
+                .push(widget::text("No MCP servers configured yet — add them in Settings.").into());
+        }
+        for server in &settings.mcp_servers {
+            let connected = panel.mcp_connected.get(&server.name);
+            let connecting = panel.mcp_connecting.contains(&server.name);
+            let status = if connecting {
+                "connecting…".to_string()
+            } else if let Some(tools) = connected {
+                format!("connected · {}", plural(tools.len(), "tool", "tools"))
+            } else {
+                "not connected".to_string()
+            };
+            right.push(
+                widget::text(format!("{} — {status}", server.name))
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().accent_text,
+                    )))
+                    .width(Length::Fill)
+                    .into(),
+            );
+            right.push(
+                widget::text(format!("{} {}", server.command, server.args.join(" ")))
+                    .width(Length::Fill)
+                    .into(),
+            );
+            if let Some(tools) = connected {
+                for tool in tools {
+                    right.push(
+                        widget::text(format!("  · {}", tool.name))
+                            .width(Length::Fill)
+                            .into(),
+                    );
+                }
+            }
+            let name = server.name.clone();
+            let mut buttons: Vec<Element<'_, Message>> = Vec::new();
+            if connected.is_some() {
+                buttons.push(
+                    widget::button::text("Disconnect")
+                        .on_press(Message::AiMcpDisconnect(name.clone()))
+                        .into(),
+                );
+            } else {
+                buttons.push(
+                    widget::button::standard("Connect")
+                        .on_press_maybe(
+                            (!connecting).then_some(Message::AiMcpConnect(name.clone())),
+                        )
+                        .into(),
+                );
+            }
+            let _ = name;
+            right.push(widget::row(buttons).spacing(6).into());
+        }
+        widget::row(vec![
+            widget::container(
+                widget::column(left)
+                    .spacing(8)
+                    .padding(8)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+            widget::container(
+                widget::scrollable(
+                    widget::column(right)
+                        .spacing(6)
+                        .padding(8)
+                        .width(Length::Fill),
+                )
+                .height(Length::Fill)
+                .width(Length::Fill),
+            )
+            .width(Length::Fixed(320.0))
+            .height(Length::Fill)
+            .into(),
+        ])
+        .spacing(8)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
     fn db_manager_view(&self) -> Element<'_, Message> {
         let mgr = &self.db_mgr;
         let has_db = mgr.db.is_some();
@@ -6298,12 +10117,12 @@ impl App {
             .into(),
         );
 
-        // Recents (session-only, labelled) + databases found in
-        // the open project.
+        // Recents (persisted in settings since the Settings
+        // round) + databases found in the open project.
         let mut quick: Vec<Element<'_, Message>> = Vec::new();
-        if !mgr.recents.is_empty() {
-            quick.push(widget::text("Recent (this session):").into());
-            for path in &mgr.recents {
+        if !self.settings.db_recents.is_empty() {
+            quick.push(widget::text("Recent:").into());
+            for path in &self.settings.db_recents {
                 let label = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -6318,7 +10137,7 @@ impl App {
         if let Some(project) = &self.project {
             let found: Vec<PathBuf> = db::find_project_databases(&project.path)
                 .into_iter()
-                .filter(|p| !mgr.recents.contains(p))
+                .filter(|p| !self.settings.db_recents.contains(p))
                 .collect();
             if !found.is_empty() {
                 quick.push(widget::text("In this project:").into());
@@ -6342,7 +10161,9 @@ impl App {
         if let Some(error) = &mgr.error {
             items.push(
                 widget::text(error.clone())
-                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().highlight,
+                    )))
                     .into(),
             );
         }
@@ -6353,7 +10174,9 @@ impl App {
             items.push(
                 widget::row(vec![
                     widget::text(confirm.prompt())
-                        .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                        .class(cosmic::theme::Text::Color(hex_color(
+                            self.palette().highlight,
+                        )))
                         .width(Length::Fill)
                         .into(),
                     widget::button::suggested("Yes")
@@ -6640,11 +10463,15 @@ impl App {
                     for value in row {
                         let cell: Element<'_, Message> = match value {
                             DbValue::Null => widget::text("NULL")
-                                .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                                .class(cosmic::theme::Text::Color(hex_color(
+                                    self.palette().highlight,
+                                )))
                                 .width(Length::FillPortion(1))
                                 .into(),
                             DbValue::Blob(_) => widget::text(value.display())
-                                .class(cosmic::theme::Text::Color(hex_color(GLOW_TRAIL)))
+                                .class(cosmic::theme::Text::Color(hex_color(
+                                    self.palette().secondary_text,
+                                )))
                                 .width(Length::FillPortion(1))
                                 .into(),
                             _ => widget::text(value.display())
@@ -6783,6 +10610,7 @@ impl App {
             widget::TextEditor::new(&mgr.sql_editor)
                 .on_action(Message::DbSqlAction)
                 .font(cosmic::iced::Font::MONOSPACE)
+                .size(self.settings.editor_font_size)
                 .padding(8)
                 .height(Length::Fixed(80.0))
                 .into(),
@@ -6820,11 +10648,15 @@ impl App {
                         .map(|value| {
                             let cell: Element<'_, Message> = match value {
                                 DbValue::Null => widget::text("NULL")
-                                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                                    .class(cosmic::theme::Text::Color(hex_color(
+                                        self.palette().highlight,
+                                    )))
                                     .width(Length::FillPortion(1))
                                     .into(),
                                 DbValue::Blob(_) => widget::text(value.display())
-                                    .class(cosmic::theme::Text::Color(hex_color(GLOW_TRAIL)))
+                                    .class(cosmic::theme::Text::Color(hex_color(
+                                        self.palette().secondary_text,
+                                    )))
                                     .width(Length::FillPortion(1))
                                     .into(),
                                 _ => widget::text(value.display())
@@ -6938,13 +10770,17 @@ impl App {
             }
             items.push(
                 widget::text(strip)
-                    .class(cosmic::theme::Text::Color(hex_color(ACCENT_BLUE)))
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().accent_text,
+                    )))
                     .into(),
             );
         } else if let Some(error) = &self.git_error {
             items.push(
                 widget::text(error.clone())
-                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().highlight,
+                    )))
                     .into(),
             );
         }
@@ -6953,7 +10789,9 @@ impl App {
             items.push(
                 widget::row(vec![
                     widget::text(confirm.prompt())
-                        .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                        .class(cosmic::theme::Text::Color(hex_color(
+                            self.palette().highlight,
+                        )))
                         .width(Length::Fill)
                         .into(),
                     widget::button::suggested("Yes, do it")
@@ -7008,9 +10846,9 @@ impl App {
         } else {
             for line in self.git_mgr.output.iter().rev().take(60).rev() {
                 let colour = if line.starts_with("$ ") {
-                    hex_color(GLOW_TRAIL)
+                    hex_color(self.palette().secondary_text)
                 } else {
-                    Color::WHITE
+                    hex_color(self.palette().text)
                 };
                 items.push(
                     widget::text(line.clone())
@@ -7092,7 +10930,9 @@ impl App {
                     file.additions(),
                     file.deletions()
                 ))
-                .class(cosmic::theme::Text::Color(hex_color(ACCENT_BLUE)))
+                .class(cosmic::theme::Text::Color(hex_color(
+                    self.palette().accent_text,
+                )))
                 .into(),
             );
             if file.binary {
@@ -7102,7 +10942,9 @@ impl App {
             for (hi, hunk) in file.hunks.iter().enumerate() {
                 let mut hunk_head: Vec<Element<'_, Message>> =
                     vec![widget::text(hunk.header.clone())
-                        .class(cosmic::theme::Text::Color(hex_color(GLOW_TRAIL)))
+                        .class(cosmic::theme::Text::Color(hex_color(
+                            self.palette().secondary_text,
+                        )))
                         .width(Length::Fill)
                         .into()];
                 // Per-hunk actions only for a working-tree file
@@ -7140,10 +10982,10 @@ impl App {
                     GitDiffMode::Unified => {
                         for line in &hunk.lines {
                             let colour = match line.kind {
-                                DiffLineKind::Add => hex_color(ACCENT_BLUE),
-                                DiffLineKind::Remove => hex_color(HIGHLIGHT_PURPLE),
-                                DiffLineKind::Meta => hex_color(GLOW_TRAIL),
-                                DiffLineKind::Context => Color::WHITE,
+                                DiffLineKind::Add => hex_color(self.palette().diff_add),
+                                DiffLineKind::Remove => hex_color(self.palette().diff_remove),
+                                DiffLineKind::Meta => hex_color(self.palette().diff_meta),
+                                DiffLineKind::Context => hex_color(self.palette().diff_context),
                             };
                             items.push(
                                 widget::text(line.text.clone())
@@ -7158,12 +11000,14 @@ impl App {
                                 widget::row(vec![
                                     widget::text(old.unwrap_or_default())
                                         .class(cosmic::theme::Text::Color(hex_color(
-                                            HIGHLIGHT_PURPLE,
+                                            self.palette().diff_remove,
                                         )))
                                         .width(Length::FillPortion(1))
                                         .into(),
                                     widget::text(new.unwrap_or_default())
-                                        .class(cosmic::theme::Text::Color(hex_color(ACCENT_BLUE)))
+                                        .class(cosmic::theme::Text::Color(hex_color(
+                                            self.palette().accent_text,
+                                        )))
                                         .width(Length::FillPortion(1))
                                         .into(),
                                 ])
@@ -7398,7 +11242,9 @@ impl App {
         if let Some(notice) = &self.git_notice {
             items.push(
                 widget::text(notice.clone())
-                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().highlight,
+                    )))
                     .into(),
             );
         }
@@ -7455,7 +11301,9 @@ impl App {
         if let Some(notice) = &self.git_notice {
             items.push(
                 widget::text(notice.clone())
-                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().highlight,
+                    )))
                     .into(),
             );
         }
@@ -7543,7 +11391,9 @@ impl App {
         if let Some(notice) = &self.git_notice {
             items.push(
                 widget::text(notice.clone())
-                    .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().highlight,
+                    )))
                     .into(),
             );
         }
@@ -7593,12 +11443,13 @@ impl App {
 
     /// Status bar (UI restyle round, mockup): branch, error /
     /// warning counts from rust-analyzer diagnostics,
-    /// rust-analyzer status, cursor Ln/Col, UTF-8, language.
-    /// Dark bar (#232323, a shade under the #2E2E2E base) with
-    /// the live bits in Pluto blue — not a solid blue bar. A
-    /// missing value is simply absent: no branch without a
-    /// `.git`, no counts without diagnostics.
+    /// rust-analyzer status, cursor Ln/Col, Spaces: N (the
+    /// Settings tab width), UTF-8, language. Palette status
+    /// colours (Pluto Dark: #232323 bar, live bits in Pluto
+    /// blue — not a solid blue bar). A missing value is
+    /// simply absent: no branch without a `.git`.
     fn status_bar_view(&self) -> Element<'_, Message> {
+        let palette = self.palette();
         let (errors, warnings) = self.diagnostic_counts();
         let mut left: Vec<Element<'_, Message>> = Vec::new();
         if let Some(project) = &self.project {
@@ -7630,7 +11481,9 @@ impl App {
                 }
                 left.push(
                     widget::text(label)
-                        .class(cosmic::theme::Text::Color(hex_color(ACCENT_BLUE)))
+                        .class(cosmic::theme::Text::Color(hex_color(
+                            self.palette().accent_text,
+                        )))
                         .into(),
                 );
             }
@@ -7638,9 +11491,9 @@ impl App {
         left.push(
             widget::text(format!("⊘ {errors}  ⚠ {warnings}",))
                 .class(cosmic::theme::Text::Color(if errors > 0 {
-                    hex_color(ACCENT_BLUE)
+                    hex_color(self.palette().accent_text)
                 } else {
-                    Color::WHITE
+                    hex_color(self.palette().status_text)
                 }))
                 .into(),
         );
@@ -7654,9 +11507,9 @@ impl App {
         left.push(
             widget::text(lsp_label)
                 .class(cosmic::theme::Text::Color(if lsp_live {
-                    hex_color(ACCENT_BLUE)
+                    hex_color(self.palette().accent_text)
                 } else {
-                    Color::WHITE
+                    hex_color(self.palette().status_text)
                 }))
                 .into(),
         );
@@ -7680,12 +11533,17 @@ impl App {
         row_items.push(
             widget::text(format!("Ln {}, Col {}", cursor.line + 1, cursor.column + 1)).into(),
         );
+        // Honest now (Settings round): the tab-width setting
+        // exists and Tab really inserts this many spaces.
+        row_items.push(widget::text(format!("Spaces: {}", self.settings.tab_width)).into());
         row_items.push(widget::text("UTF-8").into());
         row_items.push(widget::text(lang).into());
         widget::container(widget::row(row_items).spacing(16))
             .padding(6)
             .width(Length::Fill)
-            .class(cosmic::theme::Container::custom(status_bar_style))
+            .class(cosmic::theme::Container::custom(move |_theme| {
+                status_bar_style(palette)
+            }))
             .into()
     }
 
@@ -7701,6 +11559,7 @@ impl App {
                 form: form.clone(),
                 selected: self.selected_control.clone(),
                 pending: self.toolbox_pending,
+                palette: self.palette(),
             })
             .width(Length::Fill)
             .height(Length::Fill)
@@ -7814,6 +11673,7 @@ impl App {
                     self.flex_selected.as_deref(),
                     &self.flex_text_values,
                     &self.flex_toggle_values,
+                    self.palette(),
                 ),
                 widget::container(flex_inspector_view(
                     &self.flex_schema,
@@ -7861,28 +11721,46 @@ impl App {
                 },
             )
         };
-        let status = widget::row(vec![
-            widget::text(count_label).into(),
-            widget::text(sync_label)
-                .class(cosmic::theme::Text::Color(
-                    if self.flex_codegen_dirty || self.form_dirty {
-                        hex_color(ACCENT_BLUE)
-                    } else {
-                        Color::WHITE
-                    },
-                ))
-                .width(Length::Fill)
+        let palette = self.palette();
+        let status = widget::container(
+            widget::row(vec![
+                widget::text(count_label).into(),
+                widget::text(if self.settings.designer_grid_snap {
+                    "Grid snap on"
+                } else {
+                    "Grid snap off"
+                })
                 .into(),
-        ])
-        .spacing(16);
+                widget::text(sync_label)
+                    .class(cosmic::theme::Text::Color(
+                        if self.flex_codegen_dirty || self.form_dirty {
+                            hex_color(self.palette().accent_text)
+                        } else {
+                            hex_color(self.palette().status_text)
+                        },
+                    ))
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .spacing(16),
+        )
+        .padding(6)
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            status_bar_style(palette)
+        }));
 
         // The designer window bypasses libcosmic's main-window
         // template (`view_main`), which is what paints the main
         // window's dark background — without this container the
         // window renders transparent and the desktop shows
         // through (same trap as rv64-emu-gui's display window).
+        let mut column_items: Vec<Element<'_, Message>> = vec![tab_row.into(), body.into()];
+        if self.settings.show_status_bar {
+            column_items.push(status.into());
+        }
         widget::container(
-            widget::column(vec![tab_row.into(), body.into(), status.into()])
+            widget::column(column_items)
                 .spacing(8)
                 .padding(8)
                 .width(Length::Fill)
@@ -7951,18 +11829,20 @@ impl App {
     /// placement, so it gets the schema picker instead.
     fn toolbox_view(&self) -> Element<'_, Message> {
         let mut items: Vec<Element<'_, Message>> = vec![widget::text::heading("Toolbox").into()];
-        for kind in [
-            ControlKind::Button,
-            ControlKind::Label,
-            ControlKind::TextBox,
-            ControlKind::CheckBox,
-            ControlKind::Slider,
-            ControlKind::Panel,
-        ] {
+        // Nineteen controls, grouped Gambas-style under category
+        // headers (`ControlKind::ALL` is in category order), each
+        // with its glyph. The column scrolls, so no search
+        // filter is needed at this count.
+        let mut last_category = "";
+        for kind in ControlKind::ALL {
+            if kind.category() != last_category {
+                last_category = kind.category();
+                items.push(widget::text::heading(last_category).into());
+            }
             let label = if self.toolbox_pending == Some(kind) {
-                format!("{} ✓ placing", kind.label())
+                format!("{} {} ✓ placing", kind.glyph(), kind.label())
             } else {
-                kind.label().to_string()
+                format!("{} {}", kind.glyph(), kind.label())
             };
             items.push(
                 widget::button::standard(label)
@@ -8003,6 +11883,29 @@ impl App {
                 .id(WidgetId::new(CODE_EDITOR_ID))
                 .on_action(Message::EditorAction)
                 .font(cosmic::iced::Font::MONOSPACE)
+                .size(self.settings.editor_font_size)
+                .wrapping(if self.settings.editor_word_wrap {
+                    cosmic::iced::core::text::Wrapping::Word
+                } else {
+                    cosmic::iced::core::text::Wrapping::None
+                })
+                // Tab / Shift+Tab (Settings tab width): the
+                // pinned editor binds neither by default, so
+                // route them to our messages; every other key
+                // keeps the editor's default binding.
+                .key_binding(|key_press: EditorKeyPress| {
+                    let is_tab = matches!(
+                        key_press.key,
+                        cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Tab)
+                    );
+                    if is_tab && key_press.modifiers.shift() {
+                        Some(EditorBinding::Custom(Message::EditorUnindent))
+                    } else if is_tab {
+                        Some(EditorBinding::Custom(Message::EditorTab))
+                    } else {
+                        EditorBinding::from_key_press(key_press)
+                    }
+                })
                 .padding(8)
                 .height(Length::Fill)
                 .into()];
@@ -8158,13 +12061,115 @@ impl App {
                     c.name.clone(),
                     Message::PropNameChanged,
                 ));
+                let text_label = match c.kind {
+                    ControlKind::SearchBox => "Placeholder",
+                    ControlKind::Frame => "Title",
+                    ControlKind::ScrollArea => "Content",
+                    ControlKind::Button
+                    | ControlKind::CheckBox
+                    | ControlKind::Toggler
+                    | ControlKind::SpinBox => "Label",
+                    _ => "Text",
+                };
                 items.push(self.prop_field(
-                    "Text",
+                    text_label,
                     changed_text,
                     "",
                     c.text.clone(),
                     Message::PropTextChanged,
                 ));
+                if c.kind.has_items() {
+                    items.push(self.prop_field(
+                        if c.kind == ControlKind::Tabs {
+                            "Page titles (| separated)"
+                        } else {
+                            "Items (| separated)"
+                        },
+                        c.items != defaults.items,
+                        "One | Two | Three",
+                        format_items(&c.items),
+                        Message::PropItemsChanged,
+                    ));
+                }
+                if c.kind == ControlKind::Tabs {
+                    items.push(self.prop_field(
+                        "Page texts (| separated)",
+                        c.page_texts != defaults.page_texts,
+                        "First page | Second page",
+                        format_items(&c.page_texts),
+                        Message::PropPageTextsChanged,
+                    ));
+                }
+                if c.kind.has_value() {
+                    items.push(self.prop_field(
+                        if c.kind == ControlKind::ProgressBar {
+                            "Value %"
+                        } else {
+                            "Value"
+                        },
+                        c.value != defaults.value,
+                        "0",
+                        format_number(c.value),
+                        Message::PropValueChanged,
+                    ));
+                    if c.kind != ControlKind::ProgressBar {
+                        items.push(self.prop_field(
+                            "Min",
+                            c.min != defaults.min,
+                            "0",
+                            format_number(c.min),
+                            Message::PropMinChanged,
+                        ));
+                        items.push(self.prop_field(
+                            "Max",
+                            c.max != defaults.max,
+                            "100",
+                            format_number(c.max),
+                            Message::PropMaxChanged,
+                        ));
+                    }
+                    if c.kind == ControlKind::SpinBox {
+                        items.push(self.prop_field(
+                            "Step",
+                            c.step != defaults.step,
+                            "1",
+                            format_number(c.step),
+                            Message::PropStepChanged,
+                        ));
+                    }
+                }
+                if c.kind.has_selected() {
+                    items.push(self.prop_field(
+                        "Selected index (-1 = none)",
+                        c.selected != defaults.selected,
+                        "0",
+                        c.selected.to_string(),
+                        Message::PropSelectedChanged,
+                    ));
+                }
+                if matches!(c.kind, ControlKind::CheckBox | ControlKind::Toggler) {
+                    items.push(
+                        widget::row(vec![
+                            widget::text("Checked")
+                                .font(self.bold_if(c.checked != defaults.checked))
+                                .into(),
+                            widget::checkbox(c.checked)
+                                .on_toggle(Message::PropCheckedToggled)
+                                .into(),
+                        ])
+                        .spacing(6)
+                        .into(),
+                    );
+                }
+                if c.kind == ControlKind::Image {
+                    items.push(self.prop_field(
+                        "Image path",
+                        c.path != defaults.path,
+                        "assets/icon.png",
+                        c.path.clone(),
+                        Message::PropPathChanged,
+                    ));
+                }
                 for (label, value, msg) in [
                     (
                         "X",
@@ -8327,6 +12332,7 @@ impl App {
                                 widget::row(vec![
                                     widget::text(line.text.clone())
                                         .font(cosmic::iced::Font::MONOSPACE)
+                                        .size(self.settings.editor_font_size)
                                         .width(Length::Fill)
                                         .into(),
                                     widget::button::text(format!("{}:{}:{}", file.display(), l, c))
@@ -8342,6 +12348,7 @@ impl App {
                             }
                             None => widget::text(line.text.clone())
                                 .font(cosmic::iced::Font::MONOSPACE)
+                                .size(self.settings.editor_font_size)
                                 .width(Length::Fill)
                                 .into(),
                         };
@@ -8704,7 +12711,10 @@ impl App {
                                 widget::container(widget::text(""))
                                     .width(Length::Fixed(bar_width))
                                     .height(Length::Fixed(10.0))
-                                    .class(cosmic::theme::Container::custom(profile_bar_style))
+                                    .class(cosmic::theme::Container::custom({
+                                        let palette = self.palette();
+                                        move |_theme| profile_bar_style(palette)
+                                    }))
                                     .into(),
                                 row_label,
                             ])
@@ -8751,7 +12761,9 @@ impl App {
                     if let Some(error) = &self.i18n_error {
                         items.push(
                             widget::text(error.clone())
-                                .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                                .class(cosmic::theme::Text::Color(hex_color(
+                                    self.palette().highlight,
+                                )))
                                 .into(),
                         );
                     }
@@ -8761,7 +12773,9 @@ impl App {
                     if self.i18n_dirty {
                         items.push(
                             widget::text("Unsaved changes — Save translations to keep them.")
-                                .class(cosmic::theme::Text::Color(hex_color(HIGHLIGHT_PURPLE)))
+                                .class(cosmic::theme::Text::Color(hex_color(
+                                    self.palette().highlight,
+                                )))
                                 .into(),
                         );
                     }
@@ -8875,7 +12889,7 @@ impl App {
                                 widget::row(vec![
                                     widget::text("●")
                                         .class(cosmic::theme::Text::Color(hex_color(
-                                            HIGHLIGHT_PURPLE,
+                                            self.palette().diff_remove,
                                         )))
                                         .into(),
                                     input.into(),
@@ -8941,21 +12955,24 @@ fn form_tab_label(path: &std::path::Path) -> String {
         .unwrap_or(name)
 }
 
-/// Status-bar style: a shade darker than the #2E2E2E base so the
-/// bar reads as a bar, in both light and dark themes (the app
-/// forces the dark theme, but the style does not depend on it).
-fn status_bar_style(_theme: &cosmic::theme::Theme) -> cosmic::iced::widget::container::Style {
+/// Status-bar style from the theme palette (Pluto Dark:
+/// #232323, a shade under the #2E2E2E base; Pluto Light: a
+/// pale blue-grey with dark text).
+fn status_bar_style(palette: ThemePalette) -> cosmic::iced::widget::container::Style {
     cosmic::iced::widget::container::Style {
-        background: Some(cosmic::iced::Background::Color(hex_color(STATUS_BAR_BG))),
+        background: Some(cosmic::iced::Background::Color(hex_color(
+            palette.status_background,
+        ))),
+        text_color: Some(hex_color(palette.status_text)),
         ..Default::default()
     }
 }
 
-/// Profile hot-spot bar: Pluto accent blue (#3E88FF), width
-/// scaled by the row's self-time percentage (backlog round 5).
-fn profile_bar_style(_theme: &cosmic::theme::Theme) -> cosmic::iced::widget::container::Style {
+/// Profile hot-spot bar: theme accent fill, width scaled by
+/// the row's self-time percentage (backlog round 5).
+fn profile_bar_style(palette: ThemePalette) -> cosmic::iced::widget::container::Style {
     cosmic::iced::widget::container::Style {
-        background: Some(cosmic::iced::Background::Color(hex_color(ACCENT_BLUE))),
+        background: Some(cosmic::iced::Background::Color(hex_color(palette.accent))),
         ..Default::default()
     }
 }
@@ -9069,6 +13086,7 @@ mod tests {
             form: sample_form(),
             selected: None,
             pending: None,
+            palette: ThemeId::PlutoDark.palette(),
         }
     }
 
@@ -9277,6 +13295,29 @@ mod tests {
             i18n_notice: None,
             i18n_new_language: String::new(),
             db_mgr: DbManagerState::default(),
+            icon_ed: IconEditorState::default(),
+            ai_panel: AiPanelState::default(),
+            settings: Settings::default(),
+            // Tests never write the real config: unique temp
+            // path per test_app() (parallel-safe).
+            settings_path: {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static COUNTER: AtomicUsize = AtomicUsize::new(0);
+                std::env::temp_dir().join(format!(
+                    "rustide-test-settings-{}-{}/settings.ron",
+                    std::process::id(),
+                    COUNTER.fetch_add(1, Ordering::SeqCst)
+                ))
+            },
+            settings_error: None,
+            settings_overwrite_armed: false,
+            settings_notice: None,
+            show_settings_dialog: false,
+            settings_key_input: String::new(),
+            settings_key_visible: false,
+            settings_mcp_name: String::new(),
+            settings_mcp_command: String::new(),
+            settings_mcp_args: String::new(),
             dap_stop_deadline: None,
             running: None,
             run_rx: None,
@@ -9413,6 +13454,58 @@ mod tests {
         // Files again collapses.
         let _ = app.update(Message::RailFiles);
         assert!(app.explorer_collapsed);
+    }
+
+    #[test]
+    fn icon_editor_stroke_shape_undo_redo() {
+        let mut app = test_app();
+        let _ = app.update(Message::RailIcon);
+        assert_eq!(app.sidebar, Sidebar::Icon);
+        // Pencil stroke with drag interpolation.
+        let _ = app.update(Message::IconCanvasPress(2, 2));
+        let _ = app.update(Message::IconCanvasDrag(6, 2));
+        let _ = app.update(Message::IconCanvasRelease);
+        assert_eq!(app.icon_ed.image.get(4, 2), Some([0x3E, 0x88, 0xFF, 255]));
+        // Shape commits on release, not before.
+        let _ = app.update(Message::IconToolSelected(IconTool::Rect));
+        let _ = app.update(Message::IconCanvasPress(10, 10));
+        let _ = app.update(Message::IconCanvasDrag(14, 14));
+        assert_eq!(app.icon_ed.image.get(10, 10), Some(icon::TRANSPARENT));
+        let _ = app.update(Message::IconCanvasRelease);
+        assert_eq!(app.icon_ed.image.get(10, 10), Some([0x3E, 0x88, 0xFF, 255]));
+        assert_eq!(app.icon_ed.image.get(12, 12), Some(icon::TRANSPARENT));
+        // Undo removes the rect, keeps the stroke; redo restores.
+        let _ = app.update(Message::IconUndo);
+        assert_eq!(app.icon_ed.image.get(10, 10), Some(icon::TRANSPARENT));
+        assert_eq!(app.icon_ed.image.get(4, 2), Some([0x3E, 0x88, 0xFF, 255]));
+        let _ = app.update(Message::IconRedo);
+        assert_eq!(app.icon_ed.image.get(10, 10), Some([0x3E, 0x88, 0xFF, 255]));
+        // Eyedropper picks the colour and returns to Pencil.
+        let _ = app.update(Message::IconToolSelected(IconTool::Eyedropper));
+        let _ = app.update(Message::IconCanvasPress(10, 10));
+        assert_eq!(app.icon_ed.tool, IconTool::Pencil);
+        assert_eq!(app.icon_ed.colour, [0x3E, 0x88, 0xFF, 255]);
+    }
+
+    #[test]
+    fn icon_generate_without_key_refuses_plainly() {
+        let mut app = test_app();
+        app.icon_ed.prompt = "a blue planet".to_string();
+        assert!(!app.settings.is_configured());
+        let _ = app.update(Message::IconGenerate);
+        // No worker spawned, refusal names the missing key.
+        assert!(!app.icon_ed.generating);
+        assert!(app.icon_ed.rx.is_none());
+        let error = app.icon_ed.error.clone().unwrap_or_default();
+        assert!(error.contains("no API key"), "{error}");
+        // Hex entry: valid applies, invalid refuses.
+        app.icon_ed.hex_input = "#CF7DFF".to_string();
+        let _ = app.update(Message::IconHexApply);
+        assert_eq!(app.icon_ed.colour, [0xCF, 0x7D, 0xFF, 255]);
+        app.icon_ed.hex_input = "not-a-colour".to_string();
+        let _ = app.update(Message::IconHexApply);
+        assert!(app.icon_ed.error.is_some());
+        assert_eq!(app.icon_ed.colour, [0xCF, 0x7D, 0xFF, 255]);
     }
 
     #[test]
@@ -9869,7 +13962,7 @@ mod tests {
         app.db_mgr.path_input = path.display().to_string();
         let _ = app.update(Message::DbCreatePath);
         assert!(app.db_mgr.db.is_some(), "error: {:?}", app.db_mgr.error);
-        assert_eq!(app.db_mgr.recents, vec![path.clone()]);
+        assert_eq!(app.settings.db_recents, vec![path.clone()]);
 
         // Create a table through the form.
         let _ = app.update(Message::DbToggleCreateTable);
@@ -9965,5 +14058,329 @@ mod tests {
             .unwrap_or("")
             .contains("not a SQLite database"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_rail_switches_and_collapses() {
+        let mut app = test_app();
+        let _ = app.update(Message::RailAi);
+        assert_eq!(app.sidebar, Sidebar::Ai);
+        assert!(!app.explorer_collapsed);
+        let _ = app.update(Message::RailAi);
+        assert!(app.explorer_collapsed);
+        let _ = app.update(Message::RailFiles);
+        assert_eq!(app.sidebar, Sidebar::Explorer);
+    }
+
+    #[test]
+    fn ai_send_without_key_refuses_plainly() {
+        let mut app = test_app();
+        assert!(!app.settings.chat_is_configured());
+        app.ai_panel.input = "hello".to_string();
+        let _ = app.update(Message::AiSend);
+        assert!(!app.ai_panel.busy, "nothing sent without a key");
+        assert!(app
+            .ai_panel
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("no API key"));
+        assert!(app.ai_panel.entries.is_empty());
+    }
+
+    #[test]
+    fn ai_context_pieces_follow_toggles() {
+        let mut app = test_app();
+        app.editor = EditorContent::with_text("fn main() {}\n");
+        app.editor_path = Some(PathBuf::from("/proj/src/main.rs"));
+        app.lsp_diagnostics.push(LspDiagnostic {
+            file: PathBuf::from("/proj/src/main.rs"),
+            line: 1,
+            col: 1,
+            severity: 1,
+            message: "boom".to_string(),
+        });
+        let labels: Vec<String> = app
+            .ai_context_pieces()
+            .iter()
+            .map(|p| p.label.clone())
+            .collect();
+        assert_eq!(
+            labels.len(),
+            2,
+            "file + diagnostics, no selection: {labels:?}"
+        );
+        assert!(labels[0].contains("main.rs"));
+        assert!(labels[1].contains("Diagnostics (1)"));
+        // Toggles off = pieces gone (what preview shows is
+        // what sends — same helper).
+        app.ai_panel.include_file = false;
+        app.ai_panel.include_diagnostics = false;
+        assert!(app.ai_context_pieces().is_empty());
+    }
+
+    #[test]
+    fn ai_proposed_edit_apply_reject_and_stale_refusal() {
+        let mut app = test_app();
+        let path = PathBuf::from("/proj/src/main.rs");
+        app.editor = EditorContent::with_text("fn main() { old(); }\n");
+        app.editor_path = Some(path.clone());
+        app.sidebar = Sidebar::Ai;
+
+        // Reject: editor untouched.
+        app.ai_panel.proposed = Some(AiProposedEdit {
+            path: path.clone(),
+            old_text: "fn main() { old(); }\n".to_string(),
+            new_text: "fn main() { new(); }".to_string(),
+        });
+        let _ = app.update(Message::AiRejectEdit);
+        assert_eq!(app.editor.text(), "fn main() { old(); }\n");
+        assert!(app.ai_panel.proposed.is_none());
+
+        // Stale proposal (file changed since): Apply refuses.
+        app.ai_panel.proposed = Some(AiProposedEdit {
+            path: path.clone(),
+            old_text: "something else entirely".to_string(),
+            new_text: "fn main() { new(); }".to_string(),
+        });
+        let _ = app.update(Message::AiApplyEdit);
+        assert_eq!(app.editor.text(), "fn main() { old(); }\n");
+        assert!(app.ai_panel.proposed.is_some(), "kept for Reject");
+        assert!(app
+            .ai_panel
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("changed since"));
+
+        // Fresh proposal: Apply goes through the editor.
+        app.ai_panel.proposed = Some(AiProposedEdit {
+            path: path.clone(),
+            old_text: "fn main() { old(); }\n".to_string(),
+            new_text: "fn main() { new(); }".to_string(),
+        });
+        let _ = app.update(Message::AiApplyEdit);
+        assert_eq!(app.editor.text(), "fn main() { new(); }");
+        assert!(app.editor_dirty, "applied edit is unsaved, like typing");
+        assert!(app.ai_panel.proposed.is_none());
+        assert_eq!(app.sidebar, Sidebar::Explorer);
+    }
+
+    #[test]
+    fn ai_insert_block_at_cursor() {
+        let mut app = test_app();
+        app.editor = EditorContent::with_text("fn main() {}\n");
+        app.editor_path = Some(PathBuf::from("/proj/src/main.rs"));
+        app.ai_panel.entries.push(AiEntry::Assistant(
+            "Try:\n```rust\nfn helper() {}\n```".to_string(),
+        ));
+        let _ = app.update(Message::AiInsertBlock(0, 0));
+        assert!(
+            app.editor.text().contains("fn helper() {}"),
+            "{}",
+            app.editor.text()
+        );
+        assert!(app.editor_dirty);
+    }
+
+    #[test]
+    fn ai_mcp_add_validates_and_dedupes() {
+        // MCP list management lives in Settings now.
+        let mut app = test_app();
+        // Empty form refuses plainly.
+        let _ = app.update(Message::SettingsMcpAdd);
+        assert!(app.settings_notice.is_some());
+        assert!(app.settings.mcp_servers.is_empty());
+        // Malformed settings file: add is refused, list intact.
+        app.settings_error = Some("malformed".to_string());
+        app.settings_mcp_name = "files".to_string();
+        app.settings_mcp_command = "npx".to_string();
+        app.settings_mcp_args = "-y server-filesystem".to_string();
+        let _ = app.update(Message::SettingsMcpAdd);
+        assert!(app.settings.mcp_servers.is_empty());
+        assert!(app.settings_notice.is_some());
+        // Valid add persists to the (temp) settings file.
+        app.settings_error = None;
+        let _ = app.update(Message::SettingsMcpAdd);
+        assert_eq!(app.settings.mcp_servers.len(), 1);
+        let loaded = settings::load_settings_from(&app.settings_path).unwrap();
+        assert_eq!(loaded.mcp_servers.len(), 1);
+        // Duplicate name refused; remove works and persists.
+        app.settings_mcp_name = "files".to_string();
+        app.settings_mcp_command = "npx".to_string();
+        let _ = app.update(Message::SettingsMcpAdd);
+        assert_eq!(app.settings.mcp_servers.len(), 1);
+        let _ = app.update(Message::SettingsMcpRemove("files".to_string()));
+        assert!(app.settings.mcp_servers.is_empty());
+        let loaded = settings::load_settings_from(&app.settings_path).unwrap();
+        assert!(loaded.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn settings_dialog_open_close_and_persistence() {
+        let mut app = test_app();
+        assert!(!app.show_settings_dialog);
+        let _ = app.update(Message::SettingsOpen);
+        assert!(app.show_settings_dialog);
+        // AI fields + key save on Close.
+        let _ = app.update(Message::SettingsChatModelChanged("gpt-x".to_string()));
+        let _ = app.update(Message::SettingsKeyChanged("sk-test-1234".to_string()));
+        let _ = app.update(Message::SettingsClose);
+        assert!(!app.show_settings_dialog);
+        assert!(app.settings_key_input.is_empty());
+        let loaded = settings::load_settings_from(&app.settings_path).unwrap();
+        assert_eq!(loaded.chat_model, "gpt-x");
+        assert_eq!(loaded.api_key, "sk-test-1234");
+        assert!(loaded.chat_is_configured());
+        // Close without saving leaves the file alone.
+        let _ = app.update(Message::SettingsOpen);
+        let _ = app.update(Message::SettingsChatModelChanged("gpt-y".to_string()));
+        let _ = app.update(Message::SettingsCloseWithoutSaving);
+        assert!(!app.show_settings_dialog);
+        let loaded = settings::load_settings_from(&app.settings_path).unwrap();
+        assert_eq!(loaded.chat_model, "gpt-x");
+    }
+
+    #[test]
+    fn settings_malformed_file_needs_second_informed_save() {
+        let mut app = test_app();
+        std::fs::create_dir_all(app.settings_path.parent().unwrap()).unwrap();
+        std::fs::write(&app.settings_path, "(base_url: ").unwrap();
+        app.settings_error = Some("malformed".to_string());
+        let _ = app.update(Message::SettingsOpen);
+        // Theme change applies live but does not overwrite.
+        let _ = app.update(Message::SettingsThemeSelected(ThemeId::PlutoLight));
+        assert_eq!(app.settings.theme, ThemeId::PlutoLight);
+        assert_eq!(
+            std::fs::read_to_string(&app.settings_path).unwrap(),
+            "(base_url: "
+        );
+        // First Close only arms + warns, dialog stays open.
+        let _ = app.update(Message::SettingsClose);
+        assert!(app.show_settings_dialog);
+        assert!(app.settings_overwrite_armed);
+        assert_eq!(
+            std::fs::read_to_string(&app.settings_path).unwrap(),
+            "(base_url: "
+        );
+        // Second informed Close overwrites and closes.
+        let _ = app.update(Message::SettingsClose);
+        assert!(!app.show_settings_dialog);
+        let loaded = settings::load_settings_from(&app.settings_path).unwrap();
+        assert_eq!(loaded.theme, ThemeId::PlutoLight);
+    }
+
+    #[test]
+    fn settings_theme_font_tab_toggles_apply_and_persist() {
+        let mut app = test_app();
+        let _ = app.update(Message::SettingsThemeSelected(ThemeId::PlutoLight));
+        assert_eq!(app.palette().background, "#F4F6F8");
+        assert_eq!(app.palette().text, "#17202A");
+        let _ = app.update(Message::SettingsFontSizeChanged(18));
+        assert_eq!(app.settings.editor_font_size, 18);
+        let _ = app.update(Message::SettingsFontSizeChanged(99));
+        assert_eq!(
+            app.settings.editor_font_size,
+            settings::EDITOR_FONT_SIZE_MAX
+        );
+        let _ = app.update(Message::SettingsTabWidthSelected(2));
+        assert_eq!(app.settings.tab_width, 2);
+        let _ = app.update(Message::SettingsTabWidthSelected(3));
+        assert_eq!(app.settings.tab_width, settings::TAB_WIDTH_DEFAULT);
+        for (message, check) in [
+            (Message::SettingsWordWrapToggled(false), "wrap"),
+            (Message::SettingsShowStatusBarToggled(false), "status"),
+            (Message::SettingsShowBottomPanelToggled(false), "bottom"),
+            (Message::SettingsShowOutlineToggled(false), "outline"),
+            (Message::SettingsShowBreadcrumbsToggled(false), "crumbs"),
+            (
+                Message::SettingsOpenDesignerOnStartupToggled(false),
+                "designer",
+            ),
+            (Message::SettingsGridSnapToggled(true), "snap"),
+        ] {
+            let _ = app.update(message);
+            let _ = check;
+        }
+        assert!(!app.settings.editor_word_wrap);
+        assert!(!app.settings.show_status_bar);
+        assert!(!app.settings.show_bottom_panel);
+        assert!(!app.settings.show_outline);
+        assert!(!app.settings.show_breadcrumbs);
+        assert!(!app.settings.open_designer_on_startup);
+        assert!(app.settings.designer_grid_snap);
+        let loaded = settings::load_settings_from(&app.settings_path).unwrap();
+        assert_eq!(loaded, app.settings);
+    }
+
+    #[test]
+    fn editor_tab_and_unindent_follow_tab_width() {
+        let mut app = test_app();
+        app.settings.tab_width = 4;
+        app.editor = EditorContent::with_text("fn main() {}\n");
+        let _ = app.update(Message::EditorTab);
+        assert_eq!(app.editor.text(), "    fn main() {}\n");
+        let _ = app.update(Message::EditorUnindent);
+        assert_eq!(app.editor.text(), "fn main() {}\n");
+        // Mid-line Tab goes to the next tab stop.
+        app.editor.move_to(cosmic::widget::text_editor::Cursor {
+            position: cosmic::widget::text_editor::Position { line: 0, column: 2 },
+            selection: None,
+        });
+        let _ = app.update(Message::EditorTab);
+        assert_eq!(app.editor.text(), "fn   main() {}\n");
+        // Tab width 2.
+        app.settings.tab_width = 2;
+        app.editor = EditorContent::with_text("x\n");
+        let _ = app.update(Message::EditorTab);
+        assert_eq!(app.editor.text(), "  x\n");
+    }
+
+    #[test]
+    fn designer_grid_snap_placement_and_drag() {
+        assert_eq!(snap_to_grid(23.0, false), 23.0);
+        assert_eq!(snap_to_grid(23.0, true), 20.0);
+        assert_eq!(snap_to_grid(31.0, true), 40.0);
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.settings.designer_grid_snap = true;
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 23.0, 47.0));
+        let form = app.form.as_ref().unwrap();
+        assert_eq!((form.controls[0].x, form.controls[0].y), (20, 40));
+        let _ = app.update(Message::CanvasDragTo(63.0, 88.0));
+        let form = app.form.as_ref().unwrap();
+        assert_eq!((form.controls[0].x, form.controls[0].y), (60, 80));
+        // Snap off: free placement/drag (the confirmed drag).
+        app.settings.designer_grid_snap = false;
+        let _ = app.update(Message::CanvasDragTo(63.0, 88.0));
+        let form = app.form.as_ref().unwrap();
+        assert_eq!((form.controls[0].x, form.controls[0].y), (63, 88));
+    }
+
+    #[test]
+    fn ai_options_live_in_settings_not_panel_or_icon_editor() {
+        // Generation + chat read App::settings (the gear
+        // dialog's struct); unconfigured refusals point at
+        // Settings, and configuring there unblocks both.
+        let mut app = test_app();
+        app.icon_ed.prompt = "a planet".to_string();
+        let _ = app.update(Message::IconGenerate);
+        assert!(app
+            .icon_ed
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Settings"));
+        app.ai_panel.input = "hello".to_string();
+        let _ = app.update(Message::AiSend);
+        assert!(app
+            .ai_panel
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Settings"));
+        app.settings.api_key = "sk-test".to_string();
+        assert!(app.settings.is_configured());
+        assert!(app.settings.chat_is_configured());
     }
 }

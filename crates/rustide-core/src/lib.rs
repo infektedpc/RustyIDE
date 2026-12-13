@@ -3,6 +3,7 @@
 //! and process-output streaming. No GUI dependencies: everything here
 //! is unit-testable headlessly.
 
+pub mod ai;
 pub mod ast_inject;
 pub mod breakpoints;
 pub mod codegen;
@@ -13,14 +14,18 @@ pub mod git;
 pub mod highlight;
 pub mod history;
 pub mod i18n;
+pub mod icon;
 pub mod layout;
+pub mod mcp;
 pub mod outline;
 pub mod package;
 pub mod profile;
 pub mod project;
 pub mod run;
 pub mod scaffold;
+pub mod settings;
 pub mod tasks;
+pub mod theme;
 pub mod ui_schema;
 
 pub use ast_inject::{ensure_handler_exists, user_logic_template};
@@ -38,8 +43,8 @@ pub use project::{git_branch, scaffold_project, Project, ProjectKind};
 pub use scaffold::{sanitize_crate_name, scaffold_v5_project, V5ProjectPaths};
 pub use tasks::{scan_tasks, TaskItem};
 pub use ui_schema::{
-    ButtonStyle, FormKind, FormSchema, LayoutProps, ParamType, ParamValue, SizeRule, WidgetKind,
-    WidgetNode,
+    ButtonStyle, FormKind, FormSchema, LayoutProps, ParamType, ParamValue, SizeRule, TabPage,
+    WidgetKind, WidgetNode,
 };
 
 use std::fs;

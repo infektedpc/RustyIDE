@@ -62,6 +62,17 @@ pub enum PropertyValue {
     OnInputEvent(Option<String>),
     /// Toggler `on_toggle` binding (Milestone 4: `…Toggled`).
     OnToggleEvent(Option<String>),
+    /// Item list (dropdown / radio / list options; tab page
+    /// titles — page bodies are preserved positionally).
+    Items(Vec<String>),
+    /// Numeric initial value (progress percent / spin-box /
+    /// slider value).
+    Number(f64),
+    /// Selection binding (dropdown / radio / list / tabs
+    /// `on_select`, payload `usize`).
+    OnSelectEvent(Option<String>),
+    /// Numeric-change binding (slider / spin-box `on_change`).
+    OnChangeEvent(Option<String>),
 }
 
 /// Find a node mutably anywhere in the tree (self included).
@@ -69,11 +80,9 @@ fn find_mut<'a>(node: &'a mut WidgetNode, id: &str) -> Option<&'a mut WidgetNode
     if node.id == id {
         return Some(node);
     }
-    match &mut node.kind {
-        WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } => {
-            children.iter_mut().find_map(|c| find_mut(c, id))
-        }
-        _ => None,
+    match node.kind.children_mut() {
+        Some(children) => children.iter_mut().find_map(|c| find_mut(c, id)),
+        None => None,
     }
 }
 
@@ -82,16 +91,17 @@ fn find_mut<'a>(node: &'a mut WidgetNode, id: &str) -> Option<&'a mut WidgetNode
 /// parent, so callers pass `&mut schema.root`.
 fn find_parent_mut<'a>(node: &'a mut WidgetNode, parent_id: &str) -> Option<&'a mut WidgetNode> {
     if node.id == parent_id {
-        return match &node.kind {
-            WidgetKind::Column { .. } | WidgetKind::Row { .. } => Some(node),
-            _ => None,
+        return if node.kind.is_container() {
+            Some(node)
+        } else {
+            None
         };
     }
-    match &mut node.kind {
-        WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } => children
+    match node.kind.children_mut() {
+        Some(children) => children
             .iter_mut()
             .find_map(|c| find_parent_mut(c, parent_id)),
-        _ => None,
+        None => None,
     }
 }
 
@@ -102,20 +112,26 @@ pub fn read_property(node: &WidgetNode, template: &PropertyValue) -> Option<Prop
     match template {
         PropertyValue::Id(_) => Some(PropertyValue::Id(node.id.clone())),
         PropertyValue::Label(_) => match &node.kind {
-            WidgetKind::Button { label, .. } => Some(PropertyValue::Label(label.clone())),
+            WidgetKind::Button { label, .. }
+            | WidgetKind::Toggler { label, .. }
+            | WidgetKind::CheckBox { label, .. }
+            | WidgetKind::SpinBox { label, .. } => Some(PropertyValue::Label(label.clone())),
             WidgetKind::Text { content, .. } => Some(PropertyValue::Label(content.clone())),
+            WidgetKind::Frame { title, .. } => Some(PropertyValue::Label(title.clone())),
             _ => None,
         },
         PropertyValue::Placeholder(_) => match &node.kind {
-            WidgetKind::TextInput { placeholder, .. } => {
+            WidgetKind::TextInput { placeholder, .. }
+            | WidgetKind::SearchInput { placeholder, .. } => {
                 Some(PropertyValue::Placeholder(placeholder.clone()))
             }
             _ => None,
         },
         PropertyValue::Spacing(_) => match &node.kind {
-            WidgetKind::Column { spacing, .. } | WidgetKind::Row { spacing, .. } => {
-                Some(PropertyValue::Spacing(*spacing))
-            }
+            WidgetKind::Column { spacing, .. }
+            | WidgetKind::Row { spacing, .. }
+            | WidgetKind::ScrollArea { spacing, .. }
+            | WidgetKind::Frame { spacing, .. } => Some(PropertyValue::Spacing(*spacing)),
             _ => None,
         },
         PropertyValue::Padding(_) => Some(PropertyValue::Padding(node.layout.padding)),
@@ -132,14 +148,44 @@ pub fn read_property(node: &WidgetNode, template: &PropertyValue) -> Option<Prop
             _ => None,
         },
         PropertyValue::OnInputEvent(_) => match &node.kind {
-            WidgetKind::TextInput { on_input, .. } => {
+            WidgetKind::TextInput { on_input, .. } | WidgetKind::SearchInput { on_input, .. } => {
                 Some(PropertyValue::OnInputEvent(on_input.clone()))
             }
             _ => None,
         },
         PropertyValue::OnToggleEvent(_) => match &node.kind {
-            WidgetKind::Toggler { on_toggle, .. } => {
+            WidgetKind::Toggler { on_toggle, .. } | WidgetKind::CheckBox { on_toggle, .. } => {
                 Some(PropertyValue::OnToggleEvent(on_toggle.clone()))
+            }
+            _ => None,
+        },
+        PropertyValue::Items(_) => match &node.kind {
+            WidgetKind::Dropdown { items, .. }
+            | WidgetKind::RadioGroup { items, .. }
+            | WidgetKind::ListBox { items, .. } => Some(PropertyValue::Items(items.clone())),
+            WidgetKind::Tabs { pages, .. } => Some(PropertyValue::Items(
+                pages.iter().map(|p| p.title.clone()).collect(),
+            )),
+            _ => None,
+        },
+        PropertyValue::Number(_) => match &node.kind {
+            WidgetKind::ProgressBar { value } => Some(PropertyValue::Number(f64::from(*value))),
+            WidgetKind::SpinBox { value, .. } => Some(PropertyValue::Number(*value)),
+            WidgetKind::Slider { value, .. } => Some(PropertyValue::Number(f64::from(*value))),
+            _ => None,
+        },
+        PropertyValue::OnSelectEvent(_) => match &node.kind {
+            WidgetKind::Dropdown { on_select, .. }
+            | WidgetKind::RadioGroup { on_select, .. }
+            | WidgetKind::ListBox { on_select, .. }
+            | WidgetKind::Tabs { on_select, .. } => {
+                Some(PropertyValue::OnSelectEvent(on_select.clone()))
+            }
+            _ => None,
+        },
+        PropertyValue::OnChangeEvent(_) => match &node.kind {
+            WidgetKind::Slider { on_change, .. } | WidgetKind::SpinBox { on_change, .. } => {
+                Some(PropertyValue::OnChangeEvent(on_change.clone()))
             }
             _ => None,
         },
@@ -155,7 +201,10 @@ pub fn apply_property(node: &mut WidgetNode, value: &PropertyValue) -> bool {
             true
         }
         PropertyValue::Label(label) => match &mut node.kind {
-            WidgetKind::Button { label: l, .. } => {
+            WidgetKind::Button { label: l, .. }
+            | WidgetKind::Toggler { label: l, .. }
+            | WidgetKind::CheckBox { label: l, .. }
+            | WidgetKind::SpinBox { label: l, .. } => {
                 *l = label.clone();
                 true
             }
@@ -163,17 +212,25 @@ pub fn apply_property(node: &mut WidgetNode, value: &PropertyValue) -> bool {
                 *content = label.clone();
                 true
             }
+            WidgetKind::Frame { title, .. } => {
+                *title = label.clone();
+                true
+            }
             _ => false,
         },
         PropertyValue::Placeholder(placeholder) => match &mut node.kind {
-            WidgetKind::TextInput { placeholder: p, .. } => {
+            WidgetKind::TextInput { placeholder: p, .. }
+            | WidgetKind::SearchInput { placeholder: p, .. } => {
                 *p = placeholder.clone();
                 true
             }
             _ => false,
         },
         PropertyValue::Spacing(spacing) => match &mut node.kind {
-            WidgetKind::Column { spacing: s, .. } | WidgetKind::Row { spacing: s, .. } => {
+            WidgetKind::Column { spacing: s, .. }
+            | WidgetKind::Row { spacing: s, .. }
+            | WidgetKind::ScrollArea { spacing: s, .. }
+            | WidgetKind::Frame { spacing: s, .. } => {
                 *s = *spacing;
                 true
             }
@@ -206,15 +263,70 @@ pub fn apply_property(node: &mut WidgetNode, value: &PropertyValue) -> bool {
             _ => false,
         },
         PropertyValue::OnInputEvent(event) => match &mut node.kind {
-            WidgetKind::TextInput { on_input, .. } => {
+            WidgetKind::TextInput { on_input, .. } | WidgetKind::SearchInput { on_input, .. } => {
                 *on_input = event.clone();
                 true
             }
             _ => false,
         },
         PropertyValue::OnToggleEvent(event) => match &mut node.kind {
-            WidgetKind::Toggler { on_toggle, .. } => {
+            WidgetKind::Toggler { on_toggle, .. } | WidgetKind::CheckBox { on_toggle, .. } => {
                 *on_toggle = event.clone();
+                true
+            }
+            _ => false,
+        },
+        PropertyValue::Items(items) => match &mut node.kind {
+            WidgetKind::Dropdown { items: i, .. }
+            | WidgetKind::RadioGroup { items: i, .. }
+            | WidgetKind::ListBox { items: i, .. } => {
+                *i = items.clone();
+                true
+            }
+            WidgetKind::Tabs { pages, .. } => {
+                // Titles are replaced; bodies are preserved
+                // positionally, new pages get an empty body.
+                let old: Vec<String> = pages.iter().map(|p| p.text.clone()).collect();
+                *pages = items
+                    .iter()
+                    .enumerate()
+                    .map(|(n, title)| crate::ui_schema::TabPage {
+                        title: title.clone(),
+                        text: old.get(n).cloned().unwrap_or_default(),
+                    })
+                    .collect();
+                true
+            }
+            _ => false,
+        },
+        PropertyValue::Number(value) => match &mut node.kind {
+            WidgetKind::ProgressBar { value: v } => {
+                *v = *value as f32;
+                true
+            }
+            WidgetKind::SpinBox { value: v, .. } => {
+                *v = *value;
+                true
+            }
+            WidgetKind::Slider { value: v, .. } => {
+                *v = *value as f32;
+                true
+            }
+            _ => false,
+        },
+        PropertyValue::OnSelectEvent(event) => match &mut node.kind {
+            WidgetKind::Dropdown { on_select, .. }
+            | WidgetKind::RadioGroup { on_select, .. }
+            | WidgetKind::ListBox { on_select, .. }
+            | WidgetKind::Tabs { on_select, .. } => {
+                *on_select = event.clone();
+                true
+            }
+            _ => false,
+        },
+        PropertyValue::OnChangeEvent(event) => match &mut node.kind {
+            WidgetKind::Slider { on_change, .. } | WidgetKind::SpinBox { on_change, .. } => {
+                *on_change = event.clone();
                 true
             }
             _ => false,
@@ -232,13 +344,13 @@ pub fn apply_command(root: &mut WidgetNode, cmd: &EditCommand) -> bool {
             index,
             node,
         } => match find_parent_mut(root, parent_id) {
-            Some(parent) => match &mut parent.kind {
-                WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } => {
+            Some(parent) => match parent.kind.children_mut() {
+                Some(children) => {
                     let at = (*index).min(children.len());
                     children.insert(at, node.clone());
                     true
                 }
-                _ => false,
+                None => false,
             },
             None => false,
         },
@@ -247,8 +359,8 @@ pub fn apply_command(root: &mut WidgetNode, cmd: &EditCommand) -> bool {
             index,
             removed_node,
         } => match find_parent_mut(root, parent_id) {
-            Some(parent) => match &mut parent.kind {
-                WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. }
+            Some(parent) => match parent.kind.children_mut() {
+                Some(children)
                     if *index < children.len() && children[*index].id == removed_node.id =>
                 {
                     children.remove(*index);
@@ -269,14 +381,12 @@ pub fn apply_command(root: &mut WidgetNode, cmd: &EditCommand) -> bool {
             // when old and new parent are the same, so index-based
             // removal would be wrong there).
             let taken = match find_parent_mut(root, old_parent_id) {
-                Some(parent) => match &mut parent.kind {
-                    WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } => {
-                        children
-                            .iter()
-                            .position(|c| &c.id == widget_id)
-                            .map(|pos| children.remove(pos))
-                    }
-                    _ => None,
+                Some(parent) => match parent.kind.children_mut() {
+                    Some(children) => children
+                        .iter()
+                        .position(|c| &c.id == widget_id)
+                        .map(|pos| children.remove(pos)),
+                    None => None,
                 },
                 None => None,
             };
@@ -284,13 +394,13 @@ pub fn apply_command(root: &mut WidgetNode, cmd: &EditCommand) -> bool {
                 return false;
             };
             match find_parent_mut(root, new_parent_id) {
-                Some(parent) => match &mut parent.kind {
-                    WidgetKind::Column { children, .. } | WidgetKind::Row { children, .. } => {
+                Some(parent) => match parent.kind.children_mut() {
+                    Some(children) => {
                         let at = (*new_index).min(children.len());
                         children.insert(at, node);
                         true
                     }
-                    _ => false,
+                    None => false,
                 },
                 None => false,
             }
@@ -878,5 +988,67 @@ mod tests {
         );
         assert!(history.undo(&mut schema.root));
         assert!(schema.find_node("btn").is_none());
+    }
+
+    #[test]
+    fn new_kind_properties_round_trip_through_history() {
+        let mut node = WidgetNode {
+            id: "dd".to_string(),
+            kind: WidgetKind::Dropdown {
+                items: vec!["One".into()],
+                state_field: "dd".into(),
+                selected: Some(0),
+                on_select: None,
+            },
+            layout: crate::ui_schema::LayoutProps {
+                width: SizeRule::Fill,
+                height: SizeRule::Shrink,
+                padding: 0,
+            },
+        };
+        assert_eq!(
+            read_property(&node, &PropertyValue::Items(vec![])),
+            Some(PropertyValue::Items(vec!["One".to_string()]))
+        );
+        assert!(apply_property(
+            &mut node,
+            &PropertyValue::Items(vec!["A".into(), "B".into()])
+        ));
+        assert!(apply_property(
+            &mut node,
+            &PropertyValue::OnSelectEvent(Some("DdSelected".into()))
+        ));
+        assert_eq!(
+            read_property(&node, &PropertyValue::OnSelectEvent(None)),
+            Some(PropertyValue::OnSelectEvent(Some("DdSelected".into())))
+        );
+        // Tabs: replacing titles preserves page bodies.
+        let mut tabs = WidgetNode {
+            id: "tabs".to_string(),
+            kind: WidgetKind::Tabs {
+                pages: vec![crate::ui_schema::TabPage {
+                    title: "Old".into(),
+                    text: "Body".into(),
+                }],
+                state_field: "tab".into(),
+                selected: Some(0),
+                on_select: None,
+            },
+            layout: crate::ui_schema::LayoutProps {
+                width: SizeRule::Fill,
+                height: SizeRule::Shrink,
+                padding: 0,
+            },
+        };
+        assert!(apply_property(
+            &mut tabs,
+            &PropertyValue::Items(vec!["New".into(), "Extra".into()])
+        ));
+        let WidgetKind::Tabs { pages, .. } = &tabs.kind else {
+            panic!("tabs kind changed")
+        };
+        assert_eq!(pages[0].title, "New");
+        assert_eq!(pages[0].text, "Body");
+        assert_eq!(pages[1].text, "");
     }
 }

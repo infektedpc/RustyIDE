@@ -13,6 +13,21 @@ pub enum ControlKind {
     CheckBox,
     Slider,
     Panel,
+    // Toolbox expansion (Joel, 2026-12-12: "a lot more stuff in
+    // the toolbox" / "i want all of those").
+    Dropdown,
+    Toggler,
+    RadioGroup,
+    ProgressBar,
+    Spinner,
+    Image,
+    Divider,
+    SearchBox,
+    SpinBox,
+    ListBox,
+    Tabs,
+    ScrollArea,
+    Frame,
 }
 
 impl ControlKind {
@@ -25,6 +40,19 @@ impl ControlKind {
             ControlKind::CheckBox => (140, 28),
             ControlKind::Slider => (180, 28),
             ControlKind::Panel => (200, 150),
+            ControlKind::Dropdown => (180, 36),
+            ControlKind::Toggler => (160, 32),
+            ControlKind::RadioGroup => (180, 96),
+            ControlKind::ProgressBar => (200, 24),
+            ControlKind::Spinner => (48, 48),
+            ControlKind::Image => (160, 120),
+            ControlKind::Divider => (200, 12),
+            ControlKind::SearchBox => (200, 36),
+            ControlKind::SpinBox => (160, 36),
+            ControlKind::ListBox => (200, 140),
+            ControlKind::Tabs => (320, 200),
+            ControlKind::ScrollArea => (240, 180),
+            ControlKind::Frame => (240, 180),
         }
     }
 
@@ -37,7 +65,126 @@ impl ControlKind {
             ControlKind::CheckBox => "CheckBox",
             ControlKind::Slider => "",
             ControlKind::Panel => "",
+            ControlKind::Dropdown => "",
+            ControlKind::Toggler => "Toggler",
+            ControlKind::RadioGroup => "",
+            ControlKind::ProgressBar => "",
+            ControlKind::Spinner => "",
+            ControlKind::Image => "",
+            ControlKind::Divider => "",
+            ControlKind::SearchBox => "Search",
+            ControlKind::SpinBox => "Value",
+            ControlKind::ListBox => "",
+            ControlKind::Tabs => "",
+            ControlKind::ScrollArea => "Scroll area content\nLine two\nLine three\nLine four\nLine five\nLine six\nLine seven\nLine eight",
+            ControlKind::Frame => "Frame",
         }
+    }
+
+    /// Every toolbox kind, in toolbox order (grouped by
+    /// [`ControlKind::category`]).
+    pub const ALL: [ControlKind; 19] = [
+        ControlKind::Button,
+        ControlKind::Label,
+        ControlKind::TextBox,
+        ControlKind::SearchBox,
+        ControlKind::CheckBox,
+        ControlKind::Toggler,
+        ControlKind::RadioGroup,
+        ControlKind::Dropdown,
+        ControlKind::ListBox,
+        ControlKind::Slider,
+        ControlKind::SpinBox,
+        ControlKind::ProgressBar,
+        ControlKind::Spinner,
+        ControlKind::Image,
+        ControlKind::Divider,
+        ControlKind::Panel,
+        ControlKind::Frame,
+        ControlKind::ScrollArea,
+        ControlKind::Tabs,
+    ];
+
+    /// Toolbox category header this kind sits under.
+    pub fn category(self) -> &'static str {
+        match self {
+            ControlKind::Button | ControlKind::Label => "Basic",
+            ControlKind::TextBox | ControlKind::SearchBox => "Input",
+            ControlKind::CheckBox
+            | ControlKind::Toggler
+            | ControlKind::RadioGroup
+            | ControlKind::Dropdown
+            | ControlKind::ListBox => "Choice",
+            ControlKind::Slider | ControlKind::SpinBox => "Numeric",
+            ControlKind::ProgressBar | ControlKind::Spinner => "Status",
+            ControlKind::Image | ControlKind::Divider => "Display",
+            ControlKind::Panel
+            | ControlKind::Frame
+            | ControlKind::ScrollArea
+            | ControlKind::Tabs => "Containers",
+        }
+    }
+
+    /// Small glyph shown before the toolbox label, so the
+    /// nineteen items scan by shape as well as by name.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            ControlKind::Button => "▭",
+            ControlKind::Label => "T",
+            ControlKind::TextBox => "⌨",
+            ControlKind::SearchBox => "⌕",
+            ControlKind::CheckBox => "☑",
+            ControlKind::Toggler => "◐",
+            ControlKind::RadioGroup => "◉",
+            ControlKind::Dropdown => "▾",
+            ControlKind::ListBox => "☰",
+            ControlKind::Slider => "─●─",
+            ControlKind::SpinBox => "↕",
+            ControlKind::ProgressBar => "▰",
+            ControlKind::Spinner => "◌",
+            ControlKind::Image => "▣",
+            ControlKind::Divider => "―",
+            ControlKind::Panel => "▢",
+            ControlKind::Frame => "⊞",
+            ControlKind::ScrollArea => "⇕",
+            ControlKind::Tabs => "▤",
+        }
+    }
+
+    /// Default item list for a fresh control of this kind
+    /// (dropdown / radio / list options, tab page titles).
+    pub fn default_items(self) -> Vec<String> {
+        match self {
+            ControlKind::Dropdown | ControlKind::RadioGroup | ControlKind::ListBox => {
+                vec!["One".into(), "Two".into(), "Three".into()]
+            }
+            ControlKind::Tabs => vec!["First".into(), "Second".into()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether this kind carries an editable item list.
+    pub fn has_items(self) -> bool {
+        matches!(
+            self,
+            ControlKind::Dropdown
+                | ControlKind::RadioGroup
+                | ControlKind::ListBox
+                | ControlKind::Tabs
+        )
+    }
+
+    /// Whether this kind carries a numeric value + range.
+    pub fn has_value(self) -> bool {
+        matches!(
+            self,
+            ControlKind::Slider | ControlKind::ProgressBar | ControlKind::SpinBox
+        )
+    }
+
+    /// Whether this kind carries a selected-item index.
+    pub fn has_selected(self) -> bool {
+        self.has_items()
     }
 
     /// Short label used in the toolbox and the tree.
@@ -49,6 +196,19 @@ impl ControlKind {
             ControlKind::CheckBox => "CheckBox",
             ControlKind::Slider => "Slider",
             ControlKind::Panel => "Panel",
+            ControlKind::Dropdown => "Dropdown",
+            ControlKind::Toggler => "Toggler",
+            ControlKind::RadioGroup => "RadioGroup",
+            ControlKind::ProgressBar => "ProgressBar",
+            ControlKind::Spinner => "Spinner",
+            ControlKind::Image => "Image",
+            ControlKind::Divider => "Divider",
+            ControlKind::SearchBox => "SearchBox",
+            ControlKind::SpinBox => "SpinBox",
+            ControlKind::ListBox => "ListBox",
+            ControlKind::Tabs => "Tabs",
+            ControlKind::ScrollArea => "ScrollArea",
+            ControlKind::Frame => "Frame",
         }
     }
 }
@@ -72,6 +232,47 @@ pub struct Control {
     pub bg: String,
     /// Foreground (text) colour as `#RRGGBB`.
     pub fg: String,
+    /// Item list: dropdown / radio / list options, tab page
+    /// titles. Empty for kinds without items. `serde(default)`
+    /// so `.form.json` files written before the toolbox
+    /// expansion still load.
+    #[serde(default)]
+    pub items: Vec<String>,
+    /// Tab page bodies, parallel to `items` (Tabs only).
+    #[serde(default)]
+    pub page_texts: Vec<String>,
+    /// Numeric value: slider / progress percent / spin box.
+    #[serde(default)]
+    pub value: f64,
+    /// Numeric range low (slider / progress / spin box).
+    #[serde(default)]
+    pub min: f64,
+    /// Numeric range high. Defaults to 100 so pre-expansion
+    /// sliders (generated as `0.0..=100.0`) keep their range.
+    #[serde(default = "default_max")]
+    pub max: f64,
+    /// Spin-box step (slider step is not modelled).
+    #[serde(default = "default_step")]
+    pub step: f64,
+    /// Selected item index (dropdown / radio / list / tabs);
+    /// -1 means nothing selected.
+    #[serde(default)]
+    pub selected: i32,
+    /// Checked state (check box / toggler).
+    #[serde(default)]
+    pub checked: bool,
+    /// Image file path (Image only), relative to the project
+    /// or absolute. Empty means no image chosen yet.
+    #[serde(default)]
+    pub path: String,
+}
+
+fn default_max() -> f64 {
+    100.0
+}
+
+fn default_step() -> f64 {
+    1.0
 }
 
 impl Control {
@@ -96,6 +297,43 @@ impl Control {
             enabled: true,
             bg: default_bg(kind),
             fg: "#FFFFFF".to_string(),
+            items: kind.default_items(),
+            page_texts: if kind == ControlKind::Tabs {
+                vec!["First page".to_string(), "Second page".to_string()]
+            } else {
+                Vec::new()
+            },
+            value: if kind == ControlKind::ProgressBar {
+                50.0
+            } else {
+                0.0
+            },
+            min: 0.0,
+            max: 100.0,
+            step: 1.0,
+            selected: 0,
+            checked: false,
+            path: String::new(),
+        }
+    }
+
+    /// The selected index clamped into the item list, or
+    /// `None` when nothing is (or can be) selected.
+    pub fn selected_index(&self) -> Option<usize> {
+        if self.selected < 0 || self.items.is_empty() {
+            None
+        } else {
+            Some((self.selected as usize).min(self.items.len() - 1))
+        }
+    }
+
+    /// The numeric value clamped into [min, max] (a reversed
+    /// or empty range clamps to `min`, never panics).
+    pub fn clamped_value(&self) -> f64 {
+        if self.max > self.min {
+            self.value.clamp(self.min, self.max)
+        } else {
+            self.min
         }
     }
 
@@ -110,13 +348,42 @@ impl Control {
 pub fn default_bg(kind: ControlKind) -> String {
     match kind {
         ControlKind::Button => "#3E88FF".to_string(),
-        ControlKind::Panel => "#2E2E2E".to_string(),
-        ControlKind::Slider => "#A1C0EB".to_string(),
+        ControlKind::Panel | ControlKind::Frame | ControlKind::ScrollArea | ControlKind::Tabs => {
+            "#2E2E2E".to_string()
+        }
+        ControlKind::Slider | ControlKind::ProgressBar => "#A1C0EB".to_string(),
         _ => "#4A4A4A".to_string(),
     }
 }
 
 /// A form: the design surface plus its controls.
+/// Parse the Properties/inspector item-list field: entries
+/// separated by `|`, whitespace trimmed, empties dropped.
+/// One definition shared by the flat Properties panel and the
+/// flex inspector so the two designers cannot drift.
+pub fn parse_items(text: &str) -> Vec<String> {
+    text.split('|')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Inverse of [`parse_items`] for display in the field.
+pub fn format_items(items: &[String]) -> String {
+    items.join(" | ")
+}
+
+/// Compact number for property fields: `50`, not `50.0`;
+/// `0.5` stays `0.5`.
+pub fn format_number(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Form {
     pub name: String,
@@ -380,16 +647,116 @@ mod tests {
 
     #[test]
     fn default_sizes_are_positive() {
-        for kind in [
-            ControlKind::Button,
-            ControlKind::Label,
-            ControlKind::TextBox,
-            ControlKind::CheckBox,
-            ControlKind::Slider,
-            ControlKind::Panel,
-        ] {
+        for kind in ControlKind::ALL {
             let (w, h) = kind.default_size();
             assert!(w > 0 && h > 0, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn toolbox_has_all_nineteen_kinds_grouped() {
+        assert_eq!(ControlKind::ALL.len(), 19);
+        let mut seen = std::collections::HashSet::new();
+        for kind in ControlKind::ALL {
+            assert!(seen.insert(kind.label()), "duplicate {}", kind.label());
+            assert!(!kind.category().is_empty());
+            assert!(!kind.glyph().is_empty());
+        }
+        // Categories appear in contiguous runs in toolbox order.
+        let cats: Vec<&str> = ControlKind::ALL.iter().map(|k| k.category()).collect();
+        let mut runs: Vec<&str> = Vec::new();
+        for c in cats {
+            if runs.last() != Some(&c) {
+                runs.push(c);
+            }
+        }
+        assert_eq!(
+            runs,
+            vec![
+                "Basic",
+                "Input",
+                "Choice",
+                "Numeric",
+                "Status",
+                "Display",
+                "Containers"
+            ]
+        );
+    }
+
+    #[test]
+    fn new_controls_carry_their_defaults() {
+        let dd = Control::new("c1", ControlKind::Dropdown, "Dropdown1", 0, 0);
+        assert_eq!(dd.items, vec!["One", "Two", "Three"]);
+        assert_eq!(dd.selected_index(), Some(0));
+        let pb = Control::new("c2", ControlKind::ProgressBar, "ProgressBar1", 0, 0);
+        assert_eq!(pb.value, 50.0);
+        assert_eq!(pb.clamped_value(), 50.0);
+        let tabs = Control::new("c3", ControlKind::Tabs, "Tabs1", 0, 0);
+        assert_eq!(tabs.items.len(), tabs.page_texts.len());
+        let spin = Control::new("c4", ControlKind::SpinBox, "SpinBox1", 0, 0);
+        assert_eq!((spin.min, spin.max, spin.step), (0.0, 100.0, 1.0));
+    }
+
+    #[test]
+    fn every_kind_json_round_trips() {
+        let mut f = Form::new("FMain", 2000, 2000);
+        for (i, kind) in ControlKind::ALL.iter().enumerate() {
+            f.add_control(*kind, 10, 10 + i as i32 * 60);
+        }
+        let json = f.to_json().unwrap();
+        let back = Form::from_json(&json).unwrap();
+        assert_eq!(f, back);
+    }
+
+    #[test]
+    fn items_field_parse_format_round_trip() {
+        assert_eq!(parse_items("One | Two|Three "), vec!["One", "Two", "Three"]);
+        assert_eq!(parse_items(""), Vec::<String>::new());
+        assert_eq!(parse_items(" | | "), Vec::<String>::new());
+        assert_eq!(
+            format_items(&["One".to_string(), "Two".to_string()]),
+            "One | Two"
+        );
+        assert_eq!(format_number(50.0), "50");
+        assert_eq!(format_number(0.5), "0.5");
+        assert_eq!(format_number(-3.0), "-3");
+    }
+
+    #[test]
+    fn pre_expansion_json_still_loads_with_sane_defaults() {
+        // A .form.json written before items/value/etc. existed.
+        let json = r##"{
+            "name": "FMain", "width": 640, "height": 480,
+            "controls": [{
+                "id": "c1", "kind": "Slider", "name": "Slider1",
+                "text": "", "x": 10, "y": 10, "w": 180, "h": 28,
+                "visible": true, "enabled": true,
+                "bg": "#A1C0EB", "fg": "#FFFFFF"
+            }],
+            "next_id": 2
+        }"##;
+        let f = Form::from_json(json).unwrap();
+        let c = &f.controls[0];
+        assert_eq!((c.min, c.max, c.step, c.value), (0.0, 100.0, 1.0, 0.0));
+        assert!(c.items.is_empty() && !c.checked && c.path.is_empty());
+    }
+
+    #[test]
+    fn selected_and_value_clamp_honestly() {
+        let mut dd = Control::new("c1", ControlKind::ListBox, "ListBox1", 0, 0);
+        dd.selected = 99;
+        assert_eq!(dd.selected_index(), Some(2));
+        dd.selected = -1;
+        assert_eq!(dd.selected_index(), None);
+        dd.items.clear();
+        dd.selected = 0;
+        assert_eq!(dd.selected_index(), None);
+        let mut spin = Control::new("c2", ControlKind::SpinBox, "SpinBox1", 0, 0);
+        spin.value = 250.0;
+        assert_eq!(spin.clamped_value(), 100.0);
+        spin.min = 10.0;
+        spin.max = 5.0;
+        assert_eq!(spin.clamped_value(), 10.0);
     }
 }
