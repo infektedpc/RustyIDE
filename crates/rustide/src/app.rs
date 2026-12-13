@@ -1,23 +1,25 @@
 //! RustyIDE main window: a Gambas-style visual Rust IDE, in the
 //! layout of Joel's interface mockup (2026-12-10), refined by
-//! Erin (2026-12-13): one window at launch, designer docked in.
+//! Erin (2026-12-13): one window at launch, designer docked in
+//! its own whole pane.
 //!
 //! * main window — header bar with RustyIDE + menu buttons and
-//!   code file tabs, left icon rail, Explorer tree + Outline
-//!   (auto-collapsed while the designer is docked), centre code
-//!   editor with breadcrumbs, designer pane docked on the right
-//!   (its own header row: "Designer" + form tabs + "+" + pop-out;
-//!   Toolbox left, canvas centre, Properties right), bottom
-//!   Terminal | Tasks | Breakpoints | Problems | Debug panel,
-//!   status bar (branch, diagnostics, rust-analyzer, Ln/Col)
-//! * designer popped out — its own client-decorated window
+//!   code file tabs, left icon rail, and one whole pane at a
+//!   time: either Explorer tree + Outline beside the code
+//!   editor with breadcrumbs, or the designer filling the pane
+//!   (its own header row: "Designer" + form tabs + "+" +
+//!   Undock; Toolbox left, canvas centre, Properties right).
+//!   The Designer header button / Design rail icon switches
+//!   panes; bottom Terminal | Tasks | Breakpoints | Problems |
+//!   Debug panel and status bar stay below either pane.
+//! * designer undocked — its own client-decorated window
 //!   (libcosmic multi-window): the form tabs + "+" live in
 //!   its title bar row itself, same row as the "Designer"
 //!   heading and the window controls (Erin, 2026-12-13).
 //!   Popping it back in (Designer button / rail / View menu,
 //!   the title bar's pop-in button, or its close control)
-//!   docks it again; closing it never quits the IDE and
-//!   never hides it.
+//!   returns it to its whole pane; closing it never quits
+//!   the IDE and never hides it.
 //!
 //! The GUI cannot run in the sandbox (no Wayland compositor); it is
 //! verified by build / test / clippy / fmt plus the headless core
@@ -111,11 +113,6 @@ const CONSOLE_CAP_LINES: usize = 500;
 const LSP_DIAGNOSTICS_CAP: usize = 200;
 /// Width of the left icon rail in the code window (mockup).
 const ICON_RAIL_WIDTH: f32 = 48.0;
-/// Docked designer side columns: narrower than the popped-out
-/// window's 230/260 (`SIDE_LEFT_WIDTH`/`SIDE_RIGHT_WIDTH`) so
-/// code + Toolbox + canvas + Properties share one window.
-const DOCKED_TOOLBOX_WIDTH: f32 = 160.0;
-const DOCKED_PROPERTIES_WIDTH: f32 = 200.0;
 /// Dotted-grid spacing on the designer canvas, in form units.
 const GRID_SPACING: f32 = 20.0;
 /// Cap on the outline recompute: a file bigger than this keeps
@@ -309,26 +306,40 @@ fn snap_to_grid(value: f32, snap: bool) -> f32 {
     }
 }
 
-/// Which designer the designer (docked pane or popped window) shows. `Form(i)` is the
-/// i-th opened `.form.json` (v4 absolute canvas); `Flex` is the
-/// v5 tree-schema preview. The designer header's tab row switches
-/// this. The old Design/Code centre tabs are gone: the main
-/// window is always the code window now (UI restyle round).
+/// Which designer the designer (docked whole pane or popped
+/// window) shows. `Form(i)` is the i-th opened `.form.json`
+/// (v4 absolute canvas); `Flex` is the v5 tree-schema preview.
+/// The designer header's tab row switches this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesignerActive {
     Form(usize),
     Flex,
 }
 
-/// Where the designer lives (Erin, 2026-12-13): docked in the
-/// main window at launch — one window — or popped out into its
-/// own window. The Designer header button, the rail icon and
-/// View > Designer Window all toggle this; the popped window's
-/// own close control pops it back in, never hides it.
+/// Where the designer lives (Erin, 2026-12-13): docked in its
+/// own whole pane in the main window at launch — one window —
+/// or undocked into its own separate window. The docked
+/// pane's Undock button and View > Designer Window toggle
+/// this; the popped window's own close control pops it back
+/// into its whole pane, never hides it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesignerPlacement {
     Docked,
     PoppedOut,
+}
+
+/// Which whole pane the main window shows while the designer
+/// is docked (Erin, 2026-12-13): the code pane (Explorer +
+/// editor) or the designer pane filling the content area —
+/// never a split squeezed beside the code. While the designer
+/// is popped out the main window shows the code pane (or a
+/// whole-centre panel) whatever this says; popping back in
+/// selects `Designer` again. Launch selects `Designer`, so
+/// the designer is visible docked in the one opening window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainPane {
+    Code,
+    Designer,
 }
 
 /// What the designer "+" menu creates (Erin, 2026-12-13):
@@ -1224,11 +1235,18 @@ pub enum Message {
     // Project browser / tabs.
     TreeFileClicked(PathBuf),
     BottomTabSelected(BottomTab),
-    // Designer placement (Erin, 2026-12-13): docked in the
-    // main window at launch, popped out to its own window
-    // (libcosmic multi-window) and back in again. Closing the
-    // popped window pops it back in — never quits the IDE,
-    // never hides the designer.
+    // Designer placement/pane (Erin, 2026-12-13): docked in
+    // its own whole pane at launch, undocked to its own
+    // window (libcosmic multi-window) and back in again.
+    // `ToggleDesignerPane` is the header Designer button /
+    // Design rail icon: docked, it switches the whole pane
+    // between designer and code; popped out, it pops back
+    // in. `ToggleDesignerWindow` is placement only (the
+    // pane's Undock button, the popped title bar's Pop in,
+    // View > Designer Window). Closing the popped window
+    // pops it back in — never quits the IDE, never hides
+    // the designer.
+    ToggleDesignerPane,
     ToggleDesignerWindow,
     DesignerWindowOpened(window::Id),
     DesignerWindowClosed(window::Id),
@@ -2570,23 +2588,23 @@ pub struct App {
     project: Option<Project>,
     tree: Vec<PathBuf>,
     bottom_tab: BottomTab,
-    // Designer placement (Erin, 2026-12-13): docked in the
-    // main window at launch (`DesignerPlacement::Docked`, the
-    // default), or popped out to its own window
-    // (`designer_window`, see `view_window`). Closing the
-    // popped window docks it again — the IDE keeps running
-    // and the designer stays visible. `designer_form_tabs`
-    // are the `.form.json` files opened in it, in tab order;
+    // Designer placement/pane (Erin, 2026-12-13): docked in
+    // its own whole pane at launch (`DesignerPlacement::
+    // Docked` + `MainPane::Designer`, the defaults), or
+    // undocked to its own window (`designer_window`, see
+    // `view_window`). Closing the popped window docks it
+    // back into its whole pane — the IDE keeps running and
+    // the designer stays visible. `designer_form_tabs` are
+    // the `.form.json` files opened in it, in tab order;
     // `designer_active` picks the visible one.
     // `designer_focused` routes designer keyboard shortcuts
-    // while docked (set by designer interactions, cleared by
-    // code-tab/editor/Explorer interaction).
-    // `explorer_collapsed_before_dock` is the Explorer state
-    // to restore on pop-out (docking auto-collapses it).
+    // while the docked pane is visible (set by designer
+    // interactions, cleared by code-tab/editor/Explorer
+    // interaction).
     designer_placement: DesignerPlacement,
+    main_pane: MainPane,
     designer_window: Option<window::Id>,
     designer_focused: bool,
-    explorer_collapsed_before_dock: bool,
     designer_form_tabs: Vec<PathBuf>,
     designer_active: DesignerActive,
     /// The designer "+" add menu (New window form / New
@@ -3801,7 +3819,7 @@ impl App {
         self.outline_dirty = true;
         self.ai_panel.proposed = None;
         self.ai_panel.error = None;
-        self.sidebar = Sidebar::Explorer;
+        self.show_code_pane();
         self.explorer_collapsed = false;
         self.log(format!(
             "AI proposed edit applied to {} (unsaved — Save writes it).",
@@ -3830,7 +3848,7 @@ impl App {
             .perform(EditorAction::Edit(EditorEdit::Paste(Arc::new(block))));
         self.editor_dirty = true;
         self.outline_dirty = true;
-        self.sidebar = Sidebar::Explorer;
+        self.show_code_pane();
         self.explorer_collapsed = false;
         self.log("AI code block inserted at the cursor (unsaved).");
     }
@@ -4874,6 +4892,7 @@ impl App {
                     ));
                 }
                 self.load_code_file(&logic_path);
+                self.show_code_pane();
                 // Cursor on the injected arm's todo!() line
                 // (0-based target_line from the injector).
                 self.editor.move_to(cosmic::widget::text_editor::Cursor {
@@ -5443,6 +5462,7 @@ impl App {
                 return;
             }
         }
+        self.show_code_pane();
         self.editor.move_to(cosmic::widget::text_editor::Cursor {
             position: cosmic::widget::text_editor::Position {
                 line: line.saturating_sub(1),
@@ -5607,6 +5627,51 @@ impl App {
     /// start the rust-analyzer client for it (Milestone 4).
     /// Returns the task driving the async LSP spawn — callers
     /// must return it from `update()`.
+    /// A whole-centre panel (Git/Database/Icon/AI) is covering
+    /// the main pane. Those panels replace the middle row and
+    /// bottom panel; the retained `main_pane` returns when the
+    /// panel is collapsed from the rail.
+    fn whole_centre_active(&self) -> bool {
+        self.sidebar != Sidebar::Explorer && !self.explorer_collapsed
+    }
+
+    /// The docked designer is the visible whole pane.
+    fn designer_pane_visible(&self) -> bool {
+        self.designer_placement == DesignerPlacement::Docked
+            && self.main_pane == MainPane::Designer
+            && !self.whole_centre_active()
+    }
+
+    /// The code pane is visible in the main window. While the
+    /// designer is popped out the main window is the code
+    /// window whatever pane was retained underneath.
+    fn code_pane_visible(&self) -> bool {
+        !self.whole_centre_active()
+            && (self.designer_placement == DesignerPlacement::PoppedOut
+                || self.main_pane == MainPane::Code)
+    }
+
+    /// Bring the code pane forward (code tab / Explorer code
+    /// file / handler jump / Find / AI edit). Placement is
+    /// untouched: a popped-out designer stays popped out.
+    fn show_code_pane(&mut self) {
+        self.main_pane = MainPane::Code;
+        self.sidebar = Sidebar::Explorer;
+        self.designer_focused = false;
+    }
+
+    /// Bring the docked designer whole pane forward (Design
+    /// rail / header Designer / Explorer or Git form click).
+    /// No-op placement-wise while popped out — callers raise
+    /// that window instead.
+    fn show_designer_pane(&mut self) {
+        if self.designer_placement == DesignerPlacement::Docked {
+            self.main_pane = MainPane::Designer;
+            self.sidebar = Sidebar::Explorer;
+            self.designer_focused = true;
+        }
+    }
+
     /// Settings for the designer window: client-decorated
     /// (`decorations: false`, Erin 2026-12-13) so our
     /// `widget::header_bar()` IS its title bar — "Designer" +
@@ -5627,13 +5692,14 @@ impl App {
         }
     }
 
-    /// Pop the designer out into its own window if it is
+    /// Undock the designer into its own window if it is
     /// docked; return the task that reports back when it
     /// opens. Already popped out: no-op (the id is set once,
     /// here, synchronously — `DesignerWindowOpened` only
-    /// confirms it). Popping out restores the Explorer state
-    /// from before docking, unless the user already expanded
-    /// it by hand while docked.
+    /// confirms it). The main window then shows the code
+    /// pane (or whichever whole-centre panel was active);
+    /// Explorer state is the user's own, never auto-collapsed
+    /// to make room — the docked designer has a whole pane.
     fn ensure_designer_window(&mut self) -> Task<Message> {
         if self.designer_window.is_some() {
             self.designer_placement = DesignerPlacement::PoppedOut;
@@ -5644,28 +5710,24 @@ impl App {
         self.designer_window = Some(id);
         self.designer_placement = DesignerPlacement::PoppedOut;
         self.designer_focused = true;
-        if self.explorer_collapsed {
-            self.explorer_collapsed = self.explorer_collapsed_before_dock;
-        }
         spawn.map(|id| cosmic::Action::App(Message::DesignerWindowOpened(id)))
     }
 
-    /// Dock the designer back into the main window: placement
-    /// flips immediately and the window id is cleared, so the
-    /// `DesignerWindowClosed` that follows a programmatic
-    /// `window::close` is a no-op. Docking auto-collapses the
-    /// Explorer (its state is restored on pop-out) so code +
-    /// designer share the window. Designer keyboard focus is
-    /// dropped until the user clicks into the docked pane.
+    /// Dock the designer back into its own whole pane:
+    /// placement flips immediately and the window id is
+    /// cleared, so the `DesignerWindowClosed` that follows a
+    /// programmatic `window::close` is a no-op. The designer
+    /// pane comes forward (replacing code or a whole-centre
+    /// panel) — popping back in never hides it behind
+    /// something else. Designer keyboard focus is dropped
+    /// until the user clicks into the pane.
     fn dock_designer(&mut self) {
-        if self.designer_placement != DesignerPlacement::Docked {
-            self.explorer_collapsed_before_dock = self.explorer_collapsed;
-        }
         self.designer_placement = DesignerPlacement::Docked;
+        self.main_pane = MainPane::Designer;
+        self.sidebar = Sidebar::Explorer;
         self.designer_window = None;
         self.designer_focused = false;
         self.designer_add_menu_open = false;
-        self.explorer_collapsed = true;
     }
 
     /// Recompute the Explorer outline + breadcrumbs from the
@@ -5898,15 +5960,10 @@ impl App {
         self.designer_active = DesignerActive::Flex;
         self.outline.clear();
         self.outline_dirty = false;
-        // Docked designer auto-collapses the Explorer (also at
-        // startup, where `init` opens the demo project);
-        // popped out, a new project expands it as before.
-        if self.designer_placement == DesignerPlacement::Docked {
-            self.explorer_collapsed_before_dock = false;
-            self.explorer_collapsed = true;
-        } else {
-            self.explorer_collapsed = false;
-        }
+        // A new project expands the Explorer in the code pane.
+        // No auto-collapse: the docked designer has its own
+        // whole pane, so nothing needs squeezing to fit.
+        self.explorer_collapsed = false;
         self.form = None;
         self.form_path = None;
         self.form_dirty = false;
@@ -6099,11 +6156,12 @@ impl App {
         modifiers: keyboard::Modifiers,
     ) -> Task<Message> {
         // Designer shortcuts fire in the popped-out designer
-        // window, or while docked only after a designer
-        // interaction focused the pane (code-tab/editor/
-        // Explorer interaction clears that focus).
+        // window, or while its docked whole pane is visible
+        // and a designer interaction focused it (code-tab/
+        // editor/Explorer interaction clears that focus; a
+        // whole-centre panel covering the pane also blocks).
         let in_designer = Some(id) == self.designer_window
-            || (self.designer_placement == DesignerPlacement::Docked && self.designer_focused);
+            || (self.designer_pane_visible() && self.designer_focused);
         let dialog_open = self.show_settings_dialog
             || self.show_new_dialog
             || self.show_quit_dialog
@@ -6769,6 +6827,7 @@ impl App {
             self.editor_dirty = true;
             self.log(format!("Added event stub {fn_name}() to src/main.rs"));
         }
+        self.show_code_pane();
         // Move the cursor to the stub.
         if let Some(line) = text
             .lines()
@@ -6893,12 +6952,13 @@ impl App {
         binds
     }
 
-    /// Is the code editor the visible centre? Edit-menu
+    /// Is the code editor the visible pane? Edit-menu
     /// actions act on the editor buffer, so they disable
-    /// honestly while a whole-centre panel (Git/DB/Icon/AI)
-    /// covers it instead of editing a hidden buffer.
+    /// honestly while the designer whole pane or a
+    /// whole-centre panel (Git/DB/Icon/AI) covers it instead
+    /// of editing a hidden buffer.
     fn editor_visible(&self) -> bool {
-        self.explorer_collapsed || self.sidebar == Sidebar::Explorer
+        self.code_pane_visible()
     }
 
     /// File/Edit/View dropdowns. Every item is real; disabled
@@ -6965,7 +7025,15 @@ impl App {
         ];
 
         let settings = &self.settings;
-        let panel = |sidebar: Sidebar| self.sidebar == sidebar && !self.explorer_collapsed;
+        let panel = |sidebar: Sidebar| {
+            if sidebar == Sidebar::Explorer {
+                // Explorer shows only in the code pane (the
+                // designer whole pane has no Explorer column).
+                self.code_pane_visible() && !self.explorer_collapsed
+            } else {
+                self.sidebar == sidebar && !self.explorer_collapsed
+            }
+        };
         let view_items = vec![
             check(
                 "Project Explorer",
@@ -7544,18 +7612,18 @@ impl Application for App {
             tree: Vec::new(),
             bottom_tab: BottomTab::Console,
             designer_placement: DesignerPlacement::Docked,
+            main_pane: MainPane::Designer,
             designer_window: None,
             designer_focused: false,
-            explorer_collapsed_before_dock: false,
             designer_form_tabs: Vec::new(),
             designer_active: DesignerActive::Flex,
             designer_add_menu_open: false,
             file_add_menu_open: false,
             open_files: Vec::new(),
             file_texts: HashMap::new(),
-            // Docked at launch: Explorer auto-collapsed,
-            // restored on pop-out.
-            explorer_collapsed: true,
+            // Designer whole pane at launch; Explorer state
+            // is the user's own (expanded in the code pane).
+            explorer_collapsed: false,
             sidebar: Sidebar::Explorer,
             git_status: None,
             git_error: None,
@@ -7710,12 +7778,13 @@ impl Application for App {
             Task::none()
         };
         // One window at launch (Erin, 2026-12-13): the
-        // designer starts docked in the main window's right
-        // pane, whatever any saved settings say — the old
+        // designer starts docked in its own whole pane,
+        // whatever any saved settings say — the old
         // `open_designer_on_startup` field is kept in the
         // settings file for compatibility but ignored. The
-        // Designer header button / rail icon / View menu pops
-        // it out to its own window and back in again.
+        // Designer header button / Design rail icon switches
+        // between designer and code panes; the pane's Undock
+        // button shows it in its own window.
         let tasks = vec![
             cosmic::command::set_theme(cosmic_theme_for(app.settings.theme)),
             lsp_task,
@@ -7729,8 +7798,9 @@ impl Application for App {
             // Key events carry the window they came from
             // (`listen_with`): designer shortcuts (Delete,
             // Ctrl+Z/Y) only fire in the popped-out designer
-            // window, or docked after a designer interaction
-            // focused the pane, so typing in the editor can
+            // window, or in its visible docked whole pane
+            // after a designer interaction focused it, so
+            // typing in the editor can
             // never delete a control or undo a form edit by
             // accident. Only
             // Ignored events are delivered (like `listen()`):
@@ -7770,14 +7840,18 @@ impl Application for App {
         // Mockup right side: Build/Debug/Package/Designer,
         // then the single Run/Stop toggle. libcosmic appends
         // window controls after these.
-        // Designer is the pop-out/pop-in toggle: pressed
-        // (standard) while popped out, plain text while
-        // docked — same pressed language as the code tabs.
-        let designer_popped = self.designer_placement == DesignerPlacement::PoppedOut;
+        // Designer is the pane toggle: pressed (standard)
+        // while its whole pane is showing or it is popped
+        // out, plain text while the code pane shows — same
+        // pressed language as the code tabs. Docked, it
+        // switches panes; popped out, it pops back in. The
+        // pane's own Undock button is what undocks it.
+        let designer_showing =
+            self.designer_pane_visible() || self.designer_placement == DesignerPlacement::PoppedOut;
         let mut items: Vec<Element<'_, Message>> = Self::header_end_items()
             .into_iter()
             .map(|(label, message)| {
-                let button = if label == "Designer" && designer_popped {
+                let button = if label == "Designer" && designer_showing {
                     widget::button::standard(label)
                 } else {
                     widget::button::text(label)
@@ -7982,6 +8056,10 @@ impl Application for App {
             | Message::EditorUnindent
             | Message::OutlineItemClicked(_)
             | Message::RailFiles
+            | Message::RailGit
+            | Message::RailDatabase
+            | Message::RailIcon
+            | Message::RailAi
             | Message::CompletionAccept(_) => self.designer_focused = false,
             _ => {}
         }
@@ -8500,8 +8578,9 @@ impl Application for App {
                 Task::none()
             }
             Message::FindOpen => {
-                // Find lives in the editor: bring it forward.
-                self.sidebar = Sidebar::Explorer;
+                // Find lives in the editor: bring the code
+                // pane forward.
+                self.show_code_pane();
                 self.explorer_collapsed = false;
                 self.find_open = true;
                 if let Some(selection) = self.editor.selection().filter(|s| !s.is_empty()) {
@@ -8789,20 +8868,21 @@ impl Application for App {
                         .unwrap_or(false);
                 if is_form {
                     // A form belongs to the designer: load it
-                    // wherever the designer lives (docked pane
-                    // or popped window) and leave the placement
-                    // alone — an Explorer click never pops the
-                    // designer out or back in. Already popped:
-                    // raise that window.
+                    // wherever the designer lives and leave the
+                    // placement alone — an Explorer click never
+                    // undocks or docks it. Docked: its whole
+                    // pane comes forward. Already popped: raise
+                    // that window, main pane untouched.
                     self.load_form(&path);
+                    self.show_designer_pane();
                     self.designer_focused = true;
                     match self.designer_window {
                         Some(id) => window::gain_focus(id),
                         None => Task::none(),
                     }
                 } else {
-                    self.designer_focused = false;
                     self.load_code_file(&path);
+                    self.show_code_pane();
                     Task::none()
                 }
             }
@@ -8810,13 +8890,39 @@ impl Application for App {
                 self.bottom_tab = tab;
                 Task::none()
             }
+            Message::ToggleDesignerPane => match self.designer_placement {
+                // Header Designer button / Design rail icon.
+                // Docked: switch the whole pane — designer
+                // showing goes to code, anything else (code
+                // pane, whole-centre panel) brings the
+                // designer pane forward. Popped out: pop back
+                // into its whole pane. Undocking is the
+                // pane's own Undock button, never this toggle.
+                DesignerPlacement::Docked => {
+                    if self.designer_pane_visible() {
+                        self.show_code_pane();
+                    } else {
+                        self.show_designer_pane();
+                    }
+                    Task::none()
+                }
+                DesignerPlacement::PoppedOut => {
+                    let id = self.designer_window;
+                    self.dock_designer();
+                    match id {
+                        Some(id) => window::close(id),
+                        None => Task::none(),
+                    }
+                }
+            },
             Message::ToggleDesignerWindow => match self.designer_placement {
-                // One toggle everywhere (header button, rail
-                // icon, View menu, docked pane's pop-out
-                // button): docked pops out, popped pops back
-                // in. Pop-in flips placement and clears the id
-                // immediately (`dock_designer`), so the close
-                // event that follows is a no-op.
+                // Placement toggle (docked pane's Undock
+                // button, popped title bar's Pop in, View >
+                // Designer Window): docked undocks into its
+                // own window, popped pops back into its whole
+                // pane. Pop-in flips placement and clears the
+                // id immediately (`dock_designer`), so the
+                // close event that follows is a no-op.
                 DesignerPlacement::Docked => self.ensure_designer_window(),
                 DesignerPlacement::PoppedOut => {
                     let id = self.designer_window;
@@ -8853,6 +8959,7 @@ impl Application for App {
                 Task::none()
             }
             Message::DesignerTabSelected(active) => {
+                self.show_designer_pane();
                 match active {
                     DesignerActive::Form(i) => {
                         if let Some(path) = self.designer_form_tabs.get(i).cloned() {
@@ -8876,6 +8983,7 @@ impl Application for App {
             Message::DesignerNewForm(kind) => {
                 self.designer_add_menu_open = false;
                 self.create_new_form(kind);
+                self.show_designer_pane();
                 Task::none()
             }
             // Popped designer title bar (client-decorated):
@@ -8910,11 +9018,16 @@ impl Application for App {
                 }
             }
             Message::FileTabSelected(path) => {
+                // Code tabs live in the title bar over either
+                // pane: picking one brings the code pane
+                // forward (placement untouched).
                 self.load_code_file(&path);
+                self.show_code_pane();
                 Task::none()
             }
             Message::FileTabClosed(path) => {
                 self.close_file_tab(&path);
+                self.show_code_pane();
                 Task::none()
             }
             Message::ToggleFileAddMenu => {
@@ -8928,13 +9041,21 @@ impl Application for App {
             Message::NewFileTab(kind) => {
                 self.file_add_menu_open = false;
                 self.create_new_file(kind);
+                self.show_code_pane();
                 Task::none()
             }
             Message::RailFiles => {
-                if self.sidebar == Sidebar::Explorer && !self.explorer_collapsed {
+                // Files = code pane + Explorer. Already there
+                // with the Explorer open: collapse the column.
+                // From the designer pane / a whole-centre panel
+                // / collapsed: bring code + Explorer forward.
+                if self.code_pane_visible()
+                    && self.sidebar == Sidebar::Explorer
+                    && !self.explorer_collapsed
+                {
                     self.explorer_collapsed = true;
                 } else {
-                    self.sidebar = Sidebar::Explorer;
+                    self.show_code_pane();
                     self.explorer_collapsed = false;
                 }
                 Task::none()
@@ -9925,20 +10046,21 @@ impl Application for App {
                 }
                 if path.ends_with(".form.json") {
                     // Same as an Explorer form click: load into
-                    // the designer, placement untouched, raise
-                    // it only if already popped out.
+                    // the designer, placement untouched. Docked:
+                    // its whole pane replaces the Git panel.
+                    // Popped: raise that window, Git stays.
                     self.load_form(&full);
+                    self.show_designer_pane();
                     self.designer_focused = true;
                     match self.designer_window {
                         Some(id) => window::gain_focus(id),
                         None => Task::none(),
                     }
                 } else {
-                    self.designer_focused = false;
                     self.load_code_file(&full);
-                    // Back to the code: the editor is the point
-                    // of opening the file.
-                    self.sidebar = Sidebar::Explorer;
+                    // Back to the code pane: the editor is the
+                    // point of opening the file.
+                    self.show_code_pane();
                     self.explorer_collapsed = false;
                     Task::none()
                 }
@@ -10634,8 +10756,8 @@ impl Application for App {
                     self.log(format!("Cannot jump: {} does not exist", path.display()));
                 } else {
                     self.load_code_file(&path);
-                    // load_code_file switches to the Code tab;
-                    // move the cursor onto the location (the
+                    self.show_code_pane();
+                    // Move the cursor onto the location (the
                     // stored line/col are 1-based, the editor
                     // cursor is 0-based).
                     self.editor.move_to(cosmic::widget::text_editor::Cursor {
@@ -10685,13 +10807,15 @@ impl Application for App {
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
-        // Main window (Erin, 2026-12-13): code on the left,
-        // designer docked on the right of the middle row at
-        // launch (like risky's attached Display), popped out
-        // to its own window (`view_window`) on toggle. The
-        // whole-centre panels (Git/Database/Icon/AI) still
-        // take the centre while active; the docked designer
-        // returns with the Explorer/code layout. The New
+        // Main window (Erin, 2026-12-13): one whole pane at a
+        // time beside the rail — the designer docked in its
+        // own whole pane at launch (like risky's attached
+        // Display), or Explorer + code; never a split. The
+        // pane's Undock button shows the designer in its own
+        // window (`view_window`), and the main window is then
+        // the code window. Whole-centre panels
+        // (Git/Database/Icon/AI) still take the centre while
+        // active, over whichever pane was retained. The New
         // Project dialog lives in `Application::dialog()` as a
         // modal overlay — never in-flow here.
         let mut row_items: Vec<Element<'_, Message>> = Vec::new();
@@ -10756,7 +10880,9 @@ impl Application for App {
             rail_button(
                 "folder",
                 Message::RailFiles,
-                self.sidebar == Sidebar::Explorer && !self.explorer_collapsed,
+                self.code_pane_visible()
+                    && self.sidebar == Sidebar::Explorer
+                    && !self.explorer_collapsed,
                 None,
             ),
             rail_button(
@@ -10783,12 +10909,15 @@ impl Application for App {
                 self.sidebar == Sidebar::Ai && !self.explorer_collapsed,
                 None,
             ),
-            // Design rail icon: pop-out/pop-in toggle, active
-            // while popped out.
+            // Design rail icon: pane toggle, active while the
+            // designer whole pane shows or it is popped out.
+            // Docked it switches panes; popped it pops back
+            // in. Undocking is the pane header's Undock area.
             rail_button(
                 "design",
-                Message::ToggleDesignerWindow,
-                self.designer_placement == DesignerPlacement::PoppedOut,
+                Message::ToggleDesignerPane,
+                self.designer_pane_visible()
+                    || self.designer_placement == DesignerPlacement::PoppedOut,
                 None,
             ),
             // Same Run/Stop toggle as the header button: play
@@ -10889,47 +11018,41 @@ impl Application for App {
                 .into();
         }
 
-        // --- Left: Explorer tree + Outline (collapsible).
-        if !self.explorer_collapsed {
-            row_items.push(self.explorer_view());
-        }
-
-        // --- Centre: breadcrumbs (Settings toggle) + editor.
-        // Docked, code and designer split the middle row
-        // 2:3 by portion (designer FillPortion(3), editor
-        // FillPortion(2)); popped out, code takes it all.
-        let docked = self.designer_placement == DesignerPlacement::Docked;
-        let mut centre_items: Vec<Element<'_, Message>> = Vec::new();
-        if self.settings.show_breadcrumbs {
-            centre_items.push(self.breadcrumbs_view());
-        }
-        centre_items.push(self.code_view());
-        let centre = widget::column(centre_items)
-            .spacing(0)
-            .padding(0)
-            .width(if docked {
-                Length::FillPortion(2)
-            } else {
-                Length::Fill
-            })
-            .height(Length::Fill);
-        row_items.push(centre.into());
-
-        // --- Right: docked designer pane, its own header row
-        // directly under the main title bar ("Designer" +
-        // form tabs + "+" + pop-out; code tabs stay alone in
-        // the title bar). Toolbox left / canvas centre /
-        // Properties right inside the pane, narrower columns
-        // than the popped window. The Explorer is
-        // auto-collapsed while docked (restored on pop-out),
-        // unless the user expands it by hand.
-        if docked {
+        if self.designer_pane_visible() {
+            // --- Designer whole pane: fills the content area
+            // beside the rail — no Explorer, no code, no
+            // split (Erin, 2026-12-13). Its own header row
+            // directly under the main title bar ("Designer" +
+            // form tabs + "+" + Undock; code tabs stay alone
+            // in the title bar). Toolbox left / canvas centre
+            // / Properties right at the popped window's column
+            // widths. Bottom panel + status bar stay below.
             row_items.push(
                 widget::container(self.designer_view(DesignerPlacement::Docked))
-                    .width(Length::FillPortion(3))
+                    .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
             );
+        } else {
+            // --- Code pane: Explorer tree + Outline
+            // (collapsible) beside breadcrumbs (Settings
+            // toggle) + editor, filling the content area.
+            // This is also the main window while the designer
+            // is popped out into its own window.
+            if !self.explorer_collapsed {
+                row_items.push(self.explorer_view());
+            }
+            let mut centre_items: Vec<Element<'_, Message>> = Vec::new();
+            if self.settings.show_breadcrumbs {
+                centre_items.push(self.breadcrumbs_view());
+            }
+            centre_items.push(self.code_view());
+            let centre = widget::column(centre_items)
+                .spacing(0)
+                .padding(0)
+                .width(Length::Fill)
+                .height(Length::Fill);
+            row_items.push(centre.into());
         }
 
         // Middle row and bottom panel split the height 3:1 by
@@ -15282,10 +15405,12 @@ impl App {
     }
 
     /// The one designer header builder, two hosts (Erin,
-    /// 2026-12-13). Docked: the pane header row directly
-    /// under the main title bar — "Designer" + tab bar +
-    /// pop-out button, code tabs alone in the title bar
-    /// above. Popped out: the window is client-decorated, so
+    /// 2026-12-13). Docked: the whole pane's header row
+    /// directly under the main title bar — "Designer" + tab
+    /// bar + Undock button (clicking the undock area shows
+    /// the designer in its own window), code tabs alone in
+    /// the title bar above. Popped out: the window is
+    /// client-decorated, so
     /// this `widget::header_bar()` IS the title bar — the
     /// form tabs and "+" sit in the title bar row itself,
     /// same row as the "Designer" heading and the window
@@ -15302,7 +15427,7 @@ impl App {
                     widget::text::heading("Designer").into(),
                     self.designer_tab_bar(),
                     widget::text("").width(Length::Fill).into(),
-                    widget::button::standard("Pop out")
+                    widget::button::standard("Undock")
                         .padding([4, 10])
                         .on_press(Message::ToggleDesignerWindow)
                         .into(),
@@ -15331,19 +15456,17 @@ impl App {
         }
     }
 
-    /// The designer itself, docked pane or popped window:
-    /// header (docked pane row / popped title bar), Toolbox
-    /// left, canvas centre, Properties right, designer status
-    /// bar. Fixed sides + Fill centre,
-    /// same v4 rule as the main window, so maximise ->
-    /// un-maximise cannot overlap the panels. Docked side
-    /// columns are narrower (160/200) than popped (230/260).
+    /// The designer itself, docked whole pane or popped
+    /// window: header (docked pane row / popped title bar),
+    /// Toolbox left, canvas centre, Properties right,
+    /// designer status bar. Fixed sides + Fill centre, same
+    /// v4 rule as the main window, so maximise ->
+    /// un-maximise cannot overlap the panels. Side columns
+    /// are the same 230/260 in both hosts — the docked pane
+    /// is a whole pane, not a squeezed split.
     fn designer_view(&self, placement: DesignerPlacement) -> Element<'_, Message> {
         let flex_active = self.designer_active == DesignerActive::Flex;
-        let (left_width, right_width) = match placement {
-            DesignerPlacement::Docked => (DOCKED_TOOLBOX_WIDTH, DOCKED_PROPERTIES_WIDTH),
-            DesignerPlacement::PoppedOut => (SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH),
-        };
+        let (left_width, right_width) = (SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
         let tab_row = self.designer_header(placement);
 
         // Body: [toolbox | canvas | properties] in absolute mode,
@@ -15836,7 +15959,7 @@ impl App {
             ("Build", Message::Build),
             ("Debug", Message::Debug),
             ("Package", Message::Package),
-            ("Designer", Message::ToggleDesignerWindow),
+            ("Designer", Message::ToggleDesignerPane),
         ]
     }
 
@@ -17033,7 +17156,7 @@ mod tests {
         assert!(!end.contains(&"Stop") && !end.contains(&"RustyIDE"));
         assert!(matches!(
             App::header_end_items()[3].1,
-            Message::ToggleDesignerWindow
+            Message::ToggleDesignerPane
         ));
     }
 
@@ -17198,18 +17321,18 @@ mod tests {
             tree: Vec::new(),
             bottom_tab: BottomTab::Console,
             designer_placement: DesignerPlacement::Docked,
+            main_pane: MainPane::Designer,
             designer_window: None,
             designer_focused: false,
-            explorer_collapsed_before_dock: false,
             designer_form_tabs: Vec::new(),
             designer_active: DesignerActive::Flex,
             designer_add_menu_open: false,
             file_add_menu_open: false,
             open_files: Vec::new(),
             file_texts: HashMap::new(),
-            // Docked at launch: Explorer auto-collapsed,
-            // restored on pop-out.
-            explorer_collapsed: true,
+            // Designer whole pane at launch; Explorer state
+            // is the user's own (expanded in the code pane).
+            explorer_collapsed: false,
             sidebar: Sidebar::Explorer,
             git_status: None,
             git_error: None,
@@ -17378,26 +17501,30 @@ mod tests {
         assert_eq!(app.designer_window, Some(id));
         assert_eq!(app.designer_placement, DesignerPlacement::PoppedOut);
         // WM close on the popped window pops it back in:
-        // docked (never hidden), id cleared, Explorer
-        // auto-collapsed for the docked layout.
+        // docked in its whole pane (never hidden), id
+        // cleared, Explorer state untouched.
         let _ = app.update(Message::DesignerWindowClosed(id));
         assert_eq!(app.designer_window, None);
         assert_eq!(app.designer_placement, DesignerPlacement::Docked);
-        assert!(app.explorer_collapsed);
+        assert!(app.designer_pane_visible());
+        assert!(!app.explorer_collapsed);
     }
 
     #[test]
     fn ensure_designer_window_opens_once() {
         let mut app = test_app();
-        // Docked at launch, Explorer auto-collapsed.
+        // Docked whole pane at launch; Explorer untouched.
         assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert!(app.designer_pane_visible());
         assert_eq!(app.designer_window, None);
-        assert!(app.explorer_collapsed);
+        assert!(!app.explorer_collapsed);
         let _ = app.ensure_designer_window();
         assert!(app.designer_window.is_some());
         assert_eq!(app.designer_placement, DesignerPlacement::PoppedOut);
-        // Pop-out restores the Explorer.
+        // Undocking never touches Explorer state; the main
+        // window shows the code pane meanwhile.
         assert!(!app.explorer_collapsed);
+        assert!(app.code_pane_visible());
         let id = app.designer_window;
         let _ = app.ensure_designer_window();
         assert_eq!(app.designer_window, id);
@@ -17412,17 +17539,20 @@ mod tests {
         let form_path = dir.join("forms").join("FMain.form.json");
         std::fs::write(&form_path, Form::new("FMain", 640, 480).to_json().unwrap()).unwrap();
         let mut app = test_app();
-        // One window at launch: docked, no designer window,
-        // Explorer auto-collapsed.
+        // One window at launch: designer docked in its whole
+        // pane, no designer window, Explorer untouched.
         assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert!(app.designer_pane_visible());
         assert_eq!(app.designer_window, None);
-        assert!(app.explorer_collapsed);
+        assert!(!app.explorer_collapsed);
         // Explorer form click loads the form, placement alone.
         let _ = app.update(Message::TreeFileClicked(form_path.clone()));
         assert_eq!(app.form_path.as_ref(), Some(&form_path));
         assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert!(app.designer_pane_visible());
         assert_eq!(app.designer_window, None);
-        // Toggle: pop out (id set once, Explorer restored).
+        // Undock toggle: own window (id set once, Explorer
+        // state untouched, code pane in the main window).
         let _ = app.update(Message::ToggleDesignerWindow);
         assert_eq!(app.designer_placement, DesignerPlacement::PoppedOut);
         let id = app.designer_window.expect("popped window id");
@@ -17432,12 +17562,13 @@ mod tests {
         let _ = app.update(Message::TreeFileClicked(form_path.clone()));
         assert_eq!(app.designer_placement, DesignerPlacement::PoppedOut);
         assert_eq!(app.designer_window, Some(id));
-        // Toggle: pop back in immediately, id cleared,
-        // Explorer auto-collapsed again.
+        // Toggle: pop back into the whole pane immediately,
+        // id cleared, Explorer state still untouched.
         let _ = app.update(Message::ToggleDesignerWindow);
         assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert!(app.designer_pane_visible());
         assert_eq!(app.designer_window, None);
-        assert!(app.explorer_collapsed);
+        assert!(!app.explorer_collapsed);
         // The close event for the just-closed window is a
         // no-op, as is an unknown id.
         let _ = app.update(Message::DesignerWindowClosed(id));
@@ -17451,7 +17582,111 @@ mod tests {
         assert_ne!(id2, id);
         let _ = app.update(Message::DesignerWindowClosed(id2));
         assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert!(app.designer_pane_visible());
         assert_eq!(app.designer_window, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn designer_docked_gets_its_own_whole_pane() {
+        // Erin, 2026-12-13 correction: docked, the designer
+        // gets its own WHOLE pane — never squeezed beside the
+        // code, no Explorer auto-collapse. The header/rail
+        // Designer toggle switches panes; the pane's Undock
+        // area (ToggleDesignerWindow) shows it in its own
+        // window; popping back in returns the whole pane.
+        let dir =
+            std::env::temp_dir().join(format!("rustide-test-wholepane-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("forms")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let form_path = dir.join("forms").join("FMain.form.json");
+        std::fs::write(&form_path, Form::new("FMain", 640, 480).to_json().unwrap()).unwrap();
+        let code_path = dir.join("src").join("main.rs");
+        std::fs::write(&code_path, "fn main() {}\n").unwrap();
+
+        let mut app = test_app();
+        // Launch: one window, designer whole pane showing,
+        // code pane (and its editor) not visible, Explorer
+        // state untouched.
+        assert!(app.designer_pane_visible());
+        assert!(!app.code_pane_visible());
+        assert!(!app.editor_visible());
+        assert!(!app.explorer_collapsed);
+        // Header/rail Designer toggle: designer -> code ->
+        // designer, placement docked throughout.
+        let _ = app.update(Message::ToggleDesignerPane);
+        assert!(app.code_pane_visible());
+        assert!(!app.designer_pane_visible());
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        let _ = app.update(Message::ToggleDesignerPane);
+        assert!(app.designer_pane_visible());
+        // Files rail brings code + Explorer forward; again
+        // collapses only the Explorer column. Pane switches
+        // never rewrite the user's Explorer state.
+        let _ = app.update(Message::RailFiles);
+        assert!(app.code_pane_visible());
+        assert!(!app.explorer_collapsed);
+        let _ = app.update(Message::RailFiles);
+        assert!(app.code_pane_visible());
+        assert!(app.explorer_collapsed);
+        let _ = app.update(Message::ToggleDesignerPane);
+        assert!(app.designer_pane_visible());
+        assert!(app.explorer_collapsed, "no auto-expand either");
+        let _ = app.update(Message::ToggleDesignerPane);
+        assert!(app.code_pane_visible());
+        assert!(app.explorer_collapsed, "collapsed state retained");
+        let _ = app.update(Message::RailFiles);
+        assert!(!app.explorer_collapsed);
+        // Title-bar code tab and Explorer clicks switch panes.
+        let _ = app.update(Message::ToggleDesignerPane);
+        assert!(app.designer_pane_visible());
+        let _ = app.update(Message::FileTabSelected(code_path.clone()));
+        assert!(app.code_pane_visible());
+        let _ = app.update(Message::TreeFileClicked(form_path.clone()));
+        assert!(app.designer_pane_visible());
+        let _ = app.update(Message::TreeFileClicked(code_path.clone()));
+        assert!(app.code_pane_visible());
+        // Whole-centre panel covers the designer pane;
+        // collapsing it returns the retained designer pane,
+        // and the Designer toggle also brings it forward
+        // straight from the panel.
+        let _ = app.update(Message::ToggleDesignerPane);
+        assert!(app.designer_pane_visible());
+        let _ = app.update(Message::RailGit);
+        assert!(app.whole_centre_active());
+        assert!(!app.designer_pane_visible());
+        assert!(!app.code_pane_visible());
+        let _ = app.update(Message::RailGit);
+        assert!(app.designer_pane_visible(), "retained pane returns");
+        let _ = app.update(Message::RailGit);
+        assert!(app.whole_centre_active());
+        let _ = app.update(Message::ToggleDesignerPane);
+        assert!(app.designer_pane_visible());
+        assert!(!app.whole_centre_active());
+        // Undock area: own window, code pane in the main
+        // window, Explorer state exactly as left (collapsed
+        // here, to prove nothing auto-collapses/expands).
+        app.explorer_collapsed = true;
+        let _ = app.update(Message::ToggleDesignerWindow);
+        assert_eq!(app.designer_placement, DesignerPlacement::PoppedOut);
+        assert!(app.designer_window.is_some());
+        assert!(app.code_pane_visible());
+        assert!(app.explorer_collapsed);
+        // Header/rail Designer while popped pops back into
+        // the whole pane (never hides, never quits).
+        let _ = app.update(Message::ToggleDesignerPane);
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert!(app.designer_pane_visible());
+        assert_eq!(app.designer_window, None);
+        assert!(app.explorer_collapsed);
+        // Undock again, then WM-close: whole pane returns.
+        let _ = app.update(Message::ToggleDesignerWindow);
+        let id = app.designer_window.expect("popped id");
+        let _ = app.update(Message::DesignerWindowClosed(id));
+        assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert!(app.designer_pane_visible());
+        assert!(app.explorer_collapsed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -17703,8 +17938,9 @@ mod tests {
         app.explorer_collapsed = false;
         let _ = app.update(Message::DesignerWindowCloseRequested);
         assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert!(app.designer_pane_visible());
         assert_eq!(app.designer_window, None);
-        assert!(app.explorer_collapsed);
+        assert!(!app.explorer_collapsed);
     }
 
     #[test]
@@ -17750,10 +17986,13 @@ mod tests {
     fn rail_switches_sidebar_and_collapses() {
         let mut app = test_app();
         assert_eq!(app.sidebar, Sidebar::Explorer);
-        // Docked designer at launch auto-collapses Explorer;
-        // Files on the rail expands it by hand.
-        assert!(app.explorer_collapsed);
+        // Designer whole pane at launch (Explorer column not
+        // showing, but not collapsed either); Files on the
+        // rail brings the code pane + Explorer forward.
+        assert!(app.designer_pane_visible());
+        assert!(!app.explorer_collapsed);
         let _ = app.update(Message::RailFiles);
+        assert!(app.code_pane_visible());
         assert!(!app.explorer_collapsed);
         // Source Control opens the Git panel (no project here,
         // so no worker spawns and the panel state stays plain).
@@ -18390,10 +18629,14 @@ mod tests {
         let _ = app.update(Message::RailAi);
         assert_eq!(app.sidebar, Sidebar::Ai);
         assert!(!app.explorer_collapsed);
+        // Collapsing the whole-centre panel returns the
+        // retained designer whole pane.
         let _ = app.update(Message::RailAi);
         assert!(app.explorer_collapsed);
+        assert!(app.designer_pane_visible());
         let _ = app.update(Message::RailFiles);
         assert_eq!(app.sidebar, Sidebar::Explorer);
+        assert!(app.code_pane_visible());
     }
 
     #[test]
@@ -19160,10 +19403,10 @@ mod tests {
         parts.extend(app.header_end());
         build_frame(&mut header_tree, widget::row(parts).into());
         // Designer frames (own cache in the real app): both
-        // placements on one tree, alternating — docked pane
-        // header with pop-out button and narrower side
-        // columns, popped title bar (header_bar) with the
-        // pill tabs + pop-in and no divider. Flex mode first
+        // placements on one tree, alternating — docked whole
+        // pane header with Undock button, popped title bar
+        // (header_bar) with the pill tabs + pop-in and no
+        // divider; same side columns in both. Flex mode first
         // (Undo/Redo in the status bar), then form tabs
         // (Toolbox/Properties), then the "+" add menu open in
         // both hosts.
@@ -19213,29 +19456,38 @@ mod tests {
             &mut designer_tree,
             app.designer_view(DesignerPlacement::Docked),
         );
-        // Main-window frames alternating docked/popped on one
-        // tree (Erin, 2026-12-13): the designer pane appears/
-        // disappears on the right, the Explorer auto-collapses
-        // docked and restores popped, the editor (named id)
-        // must survive every swap.
+        // Main-window frames alternating panes/placements on
+        // one tree (Erin, 2026-12-13): designer whole pane
+        // <-> code pane <-> undocked window, the editor
+        // (named id) must survive every swap.
         app.sidebar = Sidebar::Explorer;
         app.designer_placement = DesignerPlacement::Docked;
+        app.main_pane = MainPane::Designer;
         app.designer_window = None;
-        app.explorer_collapsed = true;
-        app.explorer_collapsed_before_dock = false;
+        app.explorer_collapsed = false;
         build_frame(&mut tree, app.view());
         build_frame(&mut tree, app.view());
-        // Pop out via the toggle.
+        // Pane toggle to code and back to the designer pane.
+        let _ = app.update(Message::ToggleDesignerPane);
+        assert!(app.code_pane_visible());
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        let _ = app.update(Message::ToggleDesignerPane);
+        assert!(app.designer_pane_visible());
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        // Undock via the placement toggle.
         let _ = app.update(Message::ToggleDesignerWindow);
         assert_eq!(app.designer_placement, DesignerPlacement::PoppedOut);
         build_frame(&mut tree, app.view());
         build_frame(&mut tree, app.view());
-        // Pop back in via the toggle.
+        // Pop back in via the toggle: whole pane returns.
         let _ = app.update(Message::ToggleDesignerWindow);
         assert_eq!(app.designer_placement, DesignerPlacement::Docked);
+        assert!(app.designer_pane_visible());
         build_frame(&mut tree, app.view());
         build_frame(&mut tree, app.view());
-        // Pop out, then WM-close pops back in.
+        // Undock again, then WM-close pops back in.
         let _ = app.update(Message::ToggleDesignerWindow);
         build_frame(&mut tree, app.view());
         let popped_id = app.designer_window.expect("popped id");

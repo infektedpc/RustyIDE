@@ -1,6 +1,6 @@
 # RustyIDE
 
-A Gambas-style **visual Rust IDE**, written in Rust with [libcosmic](https://github.com/pop-os/libcosmic) (Wayland only). v1. Opens as one window with the form designer docked beside the code; the designer pops out into its own window and pops back in (Erin's interface mockup, 2026-12-13, Pluto colours).
+A Gambas-style **visual Rust IDE**, written in Rust with [libcosmic](https://github.com/pop-os/libcosmic) (Wayland only). v1. Opens as one window with the form designer docked in its own whole pane; clicking Undock shows it in its own separate window, and it pops back into its whole pane (Erin's interface mockup, 2026-12-13, Pluto colours).
 
 Gambas is a visual BASIC IDE: a project browser, a form designer with a
 toolbox and properties panel, a code editor, and a bottom panel with console,
@@ -14,7 +14,7 @@ project — with a form open, its window (see the Run rule below).
 |---|---|
 | Menu + toolbar | Header bar (interface mockup): RustyIDE + File/Edit/View dropdown menus left (native libcosmic menu widget, shortcut labels shown); code file tabs centre in the title bar as pill tabs (`rs main.rs` ext chip, dirty dot, selected tab raised `#434343` with an accent top bar, max four + `+N ›` overflow, `+` after the last tab opening a New Rust file / New text file menu); Build, Debug, Package, Designer, and one Run/Stop toggle right (▶ Run accent, green on hover; while anything runs it reads ■ Stop in red — click or F5 stops it; no separate Stop button anywhere) |
 | Project Browser (Sources/Data tree) | Left panel: real files of the open project, grouped by directory (`Cargo.toml`, `src/`, `forms/`) — click a `.rs` file to edit it, a `.form.json` to design it (in the docked designer pane, or its popped-out window); Outline below lists the open file's structs/fns — click one to jump the cursor there |
-| Form designer + Toolbox | **Designer** (docked in the main window at launch; pops out into its own window and back in — closing the popped window docks it again, never quits the IDE): form tabs as pill tabs (in the designer pane's header row while docked, in the title bar while popped out; one per opened form, Flex tab last), `+` after the last tab opening a New window form / New dialog form menu, Toolbox on the left (19 controls, grouped: Basic / Input / Choice / Numeric / Status / Display / Containers — Button, Label, TextBox, SearchBox, CheckBox, Toggler, RadioGroup, Dropdown, ListBox, Slider, SpinBox, ProgressBar, Spinner, Image, Divider, Panel, Frame, ScrollArea, Tabs), dotted-grid canvas in the centre, Properties on the right; Flex tab shows the v5 tree-schema preview with its own inspector |
+| Form designer + Toolbox | **Designer** (docked in its own whole pane at launch — the full content area, never squeezed beside the code; the pane header's Undock button shows it in its own separate window, and popping back in / closing that window returns it to its whole pane, never quits the IDE; the Designer header button / Design rail icon switches between designer and code panes): form tabs as pill tabs (in the designer pane's header row while docked, in the title bar while popped out; one per opened form, Flex tab last), `+` after the last tab opening a New window form / New dialog form menu, Toolbox on the left (19 controls, grouped: Basic / Input / Choice / Numeric / Status / Display / Containers — Button, Label, TextBox, SearchBox, CheckBox, Toggler, RadioGroup, Dropdown, ListBox, Slider, SpinBox, ProgressBar, Spinner, Image, Divider, Panel, Frame, ScrollArea, Tabs), dotted-grid canvas in the centre, Properties on the right; Flex tab shows the v5 tree-schema preview with its own inspector |
 | Properties panel (changed = bold) | Designer pane/window, right panel: Name, Text/Label/Placeholder/Title/Content, Items / page titles + page texts (`|` separated), Value/Min/Max/Step, Selected index, Checked, Image path, X, Y, W, H, Bg colour, Visible, Enabled — only the fields the selected control actually has — edits apply live; properties that differ from a fresh control's default are shown **bold** |
 | Double-click a control → its event | Double-click a control on the canvas → opens the code file and inserts the handler stub if missing, cursor on the stub |
 | Code editor + syntax highlighting | Main window: multiline editor (libcosmic `TextEditor`) with breadcrumbs (`src > main.rs > fn main`), line count + cursor line shown, Save writes the file, tasks rescanned on save; autocomplete panel under the editor (`.` / `::` trigger, Enter/click accepts) |
@@ -47,13 +47,20 @@ Libcosmic-native only, no new deps, same palette, 8px gaps everywhere:
 
 ## Layout: one window, designer docked, pop out / pop in (2026-12-13)
 
-RustyIDE opens as **one window**: code on the left/centre, the form
-designer docked beside it (code and designer split the middle row
-2:3). The Designer header button, the Design rail icon and View >
-Designer Window pop the designer out into its own window (libcosmic
-`multi-window`); the same toggle — or closing the popped window —
-pops it back in. It is never hidden and closing it never quits the
-IDE. While popped out, code takes the full middle row.
+RustyIDE opens as **one window** with the form designer docked in
+its own **whole pane** — the full content area beside the icon
+rail, never a split squeezed beside the code. The Designer header
+button and the Design rail icon switch the whole pane between
+designer and code (picking a code tab or a code file also brings
+the code pane forward; picking a form brings the designer pane
+forward). Clicking the docked pane header's **Undock** button (or
+View > Designer Window) shows the designer in its own separate
+window (libcosmic `multi-window`); Pop in, the Designer
+button/rail icon, or closing that window returns it to its whole
+pane. It is never hidden and closing it never quits the IDE.
+While undocked, the main window shows the code pane. Whole-centre
+panels (Git / Database / Icon / AI) cover whichever pane was
+showing; collapsing the panel from the rail returns that pane.
 
 - Main window: title bar with RustyIDE + File/Edit/View menus left,
   code file pill tabs centre (ext chip, dirty dot, selected tab
@@ -69,13 +76,14 @@ IDE. While popped out, code takes the full middle row.
   Breakpoints | Problems | Debug | Profile | Translations, status
   bar (branch + change count, diagnostics, rust-analyzer, Ln/Col,
   Spaces: N, UTF-8, language).
-- Designer (docked pane or popped window, same view): its own
-  header row with the form pill tabs (one per opened `.form.json`,
-  Flex tab, `+` after the last tab for a new window/dialog form)
-  and the pop-out/pop-in button — while popped out that header row
-  is the window's title bar. Toolbox left, dotted-grid canvas
-  centre, Properties right, status bar with control count + grid
-  snap + sync state.
+- Designer (docked whole pane or popped window, same view, same
+  230/260 side columns): its own header row with the form pill
+  tabs (one per opened `.form.json`, Flex tab, `+` after the last
+  tab for a new window/dialog form) and the Undock / Pop in
+  button — while popped out that header row is the window's title
+  bar. Toolbox left, dotted-grid canvas centre, Properties right,
+  status bar with control count + grid snap + sync state. The
+  bottom panel and main status bar stay below the docked pane.
 - Pluto Dark by default, Erin's palette exactly: `#2E2E2E` dark
   grey background/surfaces/canvas, `#434343` hover (and the
   selected pill tab's raised fill), `#FFFFFF` text, `#3E88FF`
@@ -108,7 +116,7 @@ switch — `EditorContent` is not cloneable).
   Paste, Select All, Find… — all with working shortcuts (Ctrl+N/O/S/
   Shift+S/Q, Ctrl+Z/Shift+Z, Ctrl+X/C/V/A/F). **View**: Explorer /
   Source Control / Database / Icon Editor / AI Assistant panels,
-  Designer Window (pop out / pop back in), Designer Toolbox,
+  Designer Window (undock / pop back in), Designer Toolbox,
   Designer Properties, Grid Snap, Terminal (bottom panel), Status Bar, Outline,
   Breadcrumbs, Theme submenu, Zoom In/Out/Reset, Toggle Maximize.
   View toggles write the same Settings fields the Settings dialog
@@ -544,7 +552,7 @@ layout code:
 - Open Folder portal picker opens a project.
 - **Resize check (v4 fix):** maximise, then un-maximise to ~1024x700 — the form's blue title bar stops at the form's right edge, no panel is clipped, the Console spans the full window width with its scrollbar at the right edge, nothing overlaps; then maximise again, same. At ~800x600 the same must hold.
 - **Header check:** "RustyIDE" once, File/Edit/View left, code pill tabs centre readable at ~1024px (no grey disc), Build/Debug/Package/Designer/▶ Run right; open 7+ files and check the +N overflow; `+` after the last code tab offers New Rust file / New text file.
-- **Designer dock check (2026-12-13):** launches as one window, designer docked right with its form pill tabs + `+` (New window form / New dialog form) in its header row; Designer button pops it out (tabs move to its title bar), closing that window or pressing Designer again docks it back in; nothing is lost either way.
+- **Designer dock check (2026-12-13):** launches as one window with the designer filling its own whole pane (no code beside it, no squeezed split), form pill tabs + `+` (New window form / New dialog form) and Undock in its header row; Designer button / Design rail icon switches to the code pane and back (Explorer state as you left it); clicking Undock shows the designer in its own window (tabs move to its title bar, code pane in the main window), and Pop in / Designer again / closing that window returns it to its whole pane; nothing is lost either way. Git/Database/Icon/AI panels cover the pane and collapsing them returns it.
 - **Palette check (2026-12-13):** flat `#2E2E2E` everywhere including header chrome, `#434343` on hover (tabs, `+` menus, header/toolbox buttons) and on the selected pill tab, white text, `#3E88FF` accent, `#A1C0EB` secondary, `#CF7DFF` highlight; no Ubuntu purple/orange.
 - **Right-panel check (v4):** Toolbox and Properties are visibly two sections with a divider between them; Properties inputs shrink with the panel, no input is clipped at the right edge.
 - **Polish check (v1.1):** open Design and Code tabs at 1024x700 and maximised — the tab row stays on one line (path truncated with …), Toolbox items look like buttons, "Form FMain — 1 control" reads right, editor text is not jammed against its border.
