@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::project::ProjectKind;
+use crate::project::{detect_project_kind, ProjectKind};
 
 /// One detected tool: the first line of its `--version` output,
 /// or `None` when the command could not be run at all.
@@ -218,15 +218,7 @@ pub fn inspect_import(path: &Path) -> ImportReport {
             report.form_files = forms;
         }
     }
-    report.kind = if !report.form_files.is_empty() || report.has_forms_dir {
-        ProjectKind::Graphical
-    } else if path.join("src").join("lib.rs").is_file()
-        && !path.join("src").join("main.rs").is_file()
-    {
-        ProjectKind::Library
-    } else {
-        ProjectKind::Console
-    };
+    report.kind = detect_project_kind(path);
     if !report.has_cargo_toml {
         report.refusal = Some(format!(
             "{} has no Cargo.toml — RustyIDE projects are Cargo projects. \

@@ -27,7 +27,7 @@ fn main() -> cosmic::iced::Result {
     }
     if matches!(args.get(1).map(|a| a.as_str()), Some("--help" | "-h")) {
         println!(
-            "RustyIDE — a Gambas-style visual Rust IDE (libcosmic, Wayland only)\n\
+            "RustyIDE — a Gambas-style visual Rust IDE (libcosmic, Wayland + X11, client-side decorations)\n\
              \n\
              Usage:\n\
              \x20 rustide                  open the IDE\n\
@@ -39,6 +39,9 @@ fn main() -> cosmic::iced::Result {
         );
         std::process::exit(0);
     }
+    // Forced client-side decorations on Wayland and X11
+    // alike (Erin, 2026-12-13): our header bar with the
+    // title-bar tabs is the decoration, never the WM's.
     cosmic::app::run::<app::App>(
         cosmic::app::Settings::default().client_decorations(true),
         (),

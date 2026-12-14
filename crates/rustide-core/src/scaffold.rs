@@ -45,6 +45,12 @@ const RUST_KEYWORDS: &[&str] = &[
     "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "gen",
 ];
 
+/// Is `name` a Rust keyword (strict + reserved)? Shared with
+/// the flat-form wizard's name validation in `project.rs`.
+pub fn is_rust_keyword(name: &str) -> bool {
+    RUST_KEYWORDS.contains(&name)
+}
+
 /// Sanitize a user-supplied project name into a valid `snake_case`
 /// crate name: lowercase, spaces/hyphens/underscores become `_`
 /// (runs collapse to one), everything else must be ASCII

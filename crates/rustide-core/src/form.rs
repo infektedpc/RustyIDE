@@ -472,6 +472,24 @@ impl Form {
         }
     }
 
+    /// Set a control's rect from a resize drag, clamped so
+    /// the whole control stays on the form and never reaches
+    /// zero size — the same bounds rule as `move_control`.
+    /// The drag math itself (handles, snap, minimum size)
+    /// lives in `layout::resize_rect`.
+    pub fn resize_control(&mut self, id: &str, x: i32, y: i32, w: u32, h: u32) -> bool {
+        let (width, height) = (self.width, self.height);
+        if let Some(c) = self.control_mut(id) {
+            c.w = w.max(1).min(width.max(1));
+            c.h = h.max(1).min(height.max(1));
+            c.x = x.clamp(0, width.saturating_sub(c.w) as i32);
+            c.y = y.clamp(0, height.saturating_sub(c.h) as i32);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Rename a control; fails when the name is taken or empty.
     pub fn rename_control(&mut self, id: &str, new_name: &str) -> Result<(), String> {
         let new_name = new_name.trim();

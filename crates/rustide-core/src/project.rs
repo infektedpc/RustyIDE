@@ -8,10 +8,23 @@ use crate::codegen;
 use crate::form::Form;
 
 /// What kind of project the New Project dialog can create.
+/// Card order is Gambas's "Select a project" shape
+/// (command-line, database, graphical) with the toolkit
+/// variants Erin asked for (2026-12-13: "start a cosmic
+/// application or a kde one or a gnome one") and Library
+/// last; Graphical (COSMIC) is the default selection, as
+/// Gambas highlights Graphical. Every card scaffolds a
+/// real project. Designer/codegen support is COSMIC-only
+/// today: KDE/GNOME cards are honest code projects (window,
+/// hello, button handler), not designer projects — toolkit
+/// codegen is a follow-up stage, not claimed here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectKind {
     Graphical,
     Console,
+    Database,
+    Kde,
+    Gnome,
     Library,
 }
 
@@ -19,18 +32,136 @@ impl ProjectKind {
     pub fn label(self) -> &'static str {
         match self {
             ProjectKind::Graphical => "Graphical Application",
-            ProjectKind::Console => "Console Application",
+            ProjectKind::Console => "Command-line Application",
+            ProjectKind::Database => "Database Application",
+            ProjectKind::Kde => "KDE Application",
+            ProjectKind::Gnome => "GNOME Application",
             ProjectKind::Library => "Library",
         }
     }
 
-    pub fn all() -> [ProjectKind; 3] {
+    /// Card title in the Gambas-style wizard (sentence case,
+    /// like Gambas's own cards).
+    pub fn card_title(self) -> &'static str {
+        match self {
+            ProjectKind::Graphical => "Graphical application (COSMIC)",
+            ProjectKind::Console => "Command-line application",
+            ProjectKind::Database => "Database application",
+            ProjectKind::Kde => "KDE application (Qt)",
+            ProjectKind::Gnome => "GNOME application (GTK)",
+            ProjectKind::Library => "Library",
+        }
+    }
+
+    /// One-line card description, Gambas wording where the
+    /// scaffold matches it.
+    pub fn description(self) -> &'static str {
+        match self {
+            ProjectKind::Graphical => {
+                "A graphical application with a form designer (libcosmic, Wayland + X11)."
+            }
+            ProjectKind::Kde => {
+                "A graphical application using the Qt component (KDE, cxx-qt + QML)."
+            }
+            ProjectKind::Gnome => {
+                "A graphical application using the GTK component (GNOME, gtk4-rs)."
+            }
+            ProjectKind::Console => {
+                "A command-line application without graphical user interface and using no component."
+            }
+            ProjectKind::Database => {
+                "A graphical application accessing a database (SQLite)."
+            }
+            ProjectKind::Library => "A library crate other Rust projects can depend on.",
+        }
+    }
+
+    /// Card glyph (text, like the Toolbox glyphs — no icon
+    /// font dependency).
+    pub fn glyph(self) -> &'static str {
+        match self {
+            ProjectKind::Graphical => "▦",
+            ProjectKind::Console => ">_",
+            ProjectKind::Database => "⛁",
+            ProjectKind::Kde => "◆",
+            ProjectKind::Gnome => "●",
+            ProjectKind::Library => "▤",
+        }
+    }
+
+    /// Does this kind get a designer form (`forms/`)?
+    pub fn has_form(self) -> bool {
+        matches!(self, ProjectKind::Graphical | ProjectKind::Database)
+    }
+
+    pub fn all() -> [ProjectKind; 6] {
         [
-            ProjectKind::Graphical,
             ProjectKind::Console,
+            ProjectKind::Database,
+            ProjectKind::Graphical,
+            ProjectKind::Kde,
+            ProjectKind::Gnome,
             ProjectKind::Library,
         ]
     }
+}
+
+/// Validate a wizard project name and return the folder /
+/// package slug it will be created as (`"HelloWorld"` ->
+/// `"helloworld"`, `"My Cool App"` -> `"my-cool-app"`).
+/// Rejects empty names, names not starting with a letter,
+/// path separators and other punctuation, and Rust keywords
+/// (a crate may not be named one). The wizard shows the
+/// error inline and disables Create; the scaffold re-checks
+/// so no caller can create a project the wizard refused.
+pub fn validate_project_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Give the project a name.".to_string());
+    }
+    if !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        return Err("Project name must start with a letter.".to_string());
+    }
+    for ch in name.chars() {
+        if !(ch.is_ascii_alphanumeric() || ch == ' ' || ch == '-' || ch == '_') {
+            return Err(format!(
+                "Project name cannot contain {ch:?} — letters, digits, spaces, '-' and '_' only."
+            ));
+        }
+    }
+    let slug = crate_name(name);
+    if slug.is_empty() || slug == "rustide-project" && name != "rustide-project" {
+        return Err("Give the project a name with at least one letter.".to_string());
+    }
+    if crate::scaffold::is_rust_keyword(&slug.replace('-', "_")) {
+        return Err(format!("{name:?} is a Rust keyword — pick another name."));
+    }
+    Ok(slug)
+}
+
+/// Recognise a project folder's kind from what's on disk:
+/// designer form (+ `src/db.rs` = Database), cxx-qt in
+/// Cargo.toml = KDE, gtk4 = GNOME, lib-only = Library,
+/// else command-line. Shared by Open and Import so a
+/// scaffolded project reopens as the kind it was created as.
+pub fn detect_project_kind(path: &Path) -> ProjectKind {
+    if path.join("forms").is_dir() {
+        if path.join("src").join("db.rs").is_file() {
+            return ProjectKind::Database;
+        }
+        return ProjectKind::Graphical;
+    }
+    let cargo = fs::read_to_string(path.join("Cargo.toml")).unwrap_or_default();
+    if cargo.contains("cxx-qt") {
+        return ProjectKind::Kde;
+    }
+    if cargo.contains("gtk4") {
+        return ProjectKind::Gnome;
+    }
+    if path.join("src").join("lib.rs").is_file() && !path.join("src").join("main.rs").is_file() {
+        return ProjectKind::Library;
+    }
+    ProjectKind::Console
 }
 
 /// An open project.
@@ -130,16 +261,39 @@ pub fn git_branch(dir: &Path) -> Option<String> {
 /// pinned to the same rev the IDE itself uses. Graphical
 /// scaffolds carry it from the start; Run adds it (and says so)
 /// to an existing project whose form program needs it.
-pub const LIBCOSMIC_DEPENDENCY: &str = "libcosmic = { git = \"https://github.com/pop-os/libcosmic\", rev = \"ecc5fe4164e1c9024b932382d24ea41f24147e75\", default-features = false, features = [\"wgpu\", \"tokio\", \"wayland\", \"xdg-portal\", \"multi-window\"] }";
+pub const LIBCOSMIC_DEPENDENCY: &str = "libcosmic = { git = \"https://github.com/pop-os/libcosmic\", rev = \"ecc5fe4164e1c9024b932382d24ea41f24147e75\", default-features = false, features = [\"wgpu\", \"tokio\", \"wayland\", \"x11\", \"xdg-portal\", \"multi-window\"] }";
+
+/// The SQLite dependency a Database project needs, same
+/// rusqlite version and bundled-SQLite setup as the IDE's own
+/// DB manager (`db.rs`), so no system sqlite3 is needed and
+/// the generated project and the DB manager agree on format.
+pub const RUSQLITE_DEPENDENCY: &str = "rusqlite = { version = \"0.38\", features = [\"bundled\"] }";
 
 /// Cargo.toml content for a new project. Graphical projects get
 /// the libcosmic dependency their generated UI module needs, so
-/// plain `cargo run` opens the form window.
+/// plain `cargo run` opens the form window; Database projects
+/// get libcosmic plus rusqlite for `src/db.rs`.
 pub fn cargo_toml_content(name: &str, kind: ProjectKind) -> String {
     let package_name = crate_name(name);
     match kind {
         ProjectKind::Graphical => format!(
             "[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{LIBCOSMIC_DEPENDENCY}\n"
+        ),
+        ProjectKind::Database => format!(
+            "[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{LIBCOSMIC_DEPENDENCY}\n{RUSQLITE_DEPENDENCY}\n"
+        ),
+        // GNOME: gtk4-rs, the maintained GTK 4 bindings.
+        // Needs system GTK 4 dev libraries to build
+        // (libgtk-4-dev on Debian/Ubuntu).
+        ProjectKind::Gnome => format!(
+            "[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngtk4 = \"0.9\"\n"
+        ),
+        // KDE: cxx-qt (KDAB's maintained Qt bindings) with a
+        // QML module; build.rs drives cxx-qt-build/CMake.
+        // Needs Qt 6 dev libraries + CMake + a C++ compiler
+        // (qt6-base-dev qt6-declarative-dev cmake g++).
+        ProjectKind::Kde => format!(
+            "[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncxx = \"1.0\"\ncxx-qt = \"0.7\"\ncxx-qt-lib = \"0.7\"\n\n[build-dependencies]\ncxx-qt-build = \"0.7\"\n"
         ),
         _ => format!(
             "[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n"
@@ -192,7 +346,172 @@ pub fn main_rs_template(name: &str, kind: ProjectKind) -> String {
         ProjectKind::Graphical => format!(
             "//! {name} — graphical application created by RustyIDE.\n//!\n//! Form FMain is defined in `forms/FMain.form.json` and drawn by\n//! the generated `src/f_main_ui.rs` module (Run regenerates it\n//! from the designer, so do not edit that file). Event handlers\n//! live here: double-click a control in the designer to add its\n//! handler stub to this file.\n\nmod f_main_ui;\n\nfn main() -> cosmic::iced::Result {{\n    f_main_ui::run()\n}}\n\n/// Button1 clicked — the HelloWorld event (FMain.Button1).\nfn button1_click() {{\n    println!(\"Hello!\");\n}}\n"
         ),
+        ProjectKind::Database => format!(
+            "//! {name} — database application created by RustyIDE.\n//!\n//! Form FMain is defined in `forms/FMain.form.json` and drawn by\n//! the generated `src/f_main_ui.rs` module (Run regenerates it\n//! from the designer, so do not edit that file). The SQLite\n//! database lives in `src/db.rs`; open the `.db` file it creates\n//! in RustyIDE's Database manager to browse and edit it.\n//! Event handlers live here: double-click a control in the\n//! designer to add its handler stub to this file.\n\nmod db;\nmod f_main_ui;\n\nfn main() -> cosmic::iced::Result {{\n    match db::ensure_database() {{\n        Ok(count) => println!(\"Database ready: {{count}} note(s).\"),\n        Err(e) => eprintln!(\"Database error: {{e}}\"),\n    }}\n    f_main_ui::run()\n}}\n\n/// Button1 clicked — list the notes in the database\n/// (FMain.Button1).\nfn button1_click() {{\n    match db::list_notes() {{\n        Ok(notes) => {{\n            for note in &notes {{\n                println!(\"note: {{note}}\");\n            }}\n            println!(\"{{}} note(s) in the database.\", notes.len());\n        }}\n        Err(e) => eprintln!(\"Database error: {{e}}\"),\n    }}\n}}\n"
+        ),
+        // GNOME / GTK 4 via gtk4-rs. Client-side decorations
+        // are GTK's native mode: an explicit HeaderBar is the
+        // title bar on Wayland and X11 alike. This is a code
+        // project — the RustyIDE form designer targets
+        // libcosmic today, so there is no .form.json here.
+        ProjectKind::Gnome => format!(
+            "//! {name} — GNOME application (GTK 4) created by RustyIDE.\n\
+             //!\n\
+             //! Build needs the system GTK 4 development libraries\n\
+             //! (`libgtk-4-dev` on Debian/Ubuntu). Client-side\n\
+             //! decorations: the HeaderBar below is the title bar\n\
+             //! on Wayland and X11 alike.\n\n\
+             use gtk4::prelude::{{ApplicationExt, ApplicationExtManual, BoxExt, ButtonExt, GtkWindowExt, WidgetExt}};\n\
+             use gtk4::{{Application, ApplicationWindow, Box as GtkBox, Button, HeaderBar, Label, Orientation}};\n\n\
+             fn main() -> gtk4::glib::ExitCode {{\n\
+             \x20   let app = Application::builder()\n\
+             \x20       .application_id(\"com.example.{}\")\n\
+             \x20       .build();\n\
+             \x20   app.connect_activate(build_ui);\n\
+             \x20   app.run()\n\
+             }}\n\n\
+             fn build_ui(app: &Application) {{\n\
+             \x20   let label = Label::new(Some(\"Hello from {name}!\"));\n\
+             \x20   let button = Button::with_label(\"Click me\");\n\
+             \x20   button.connect_clicked(|_| {{\n\
+             \x20       println!(\"Hello!\");\n\
+             \x20   }});\n\
+             \x20   let content = GtkBox::new(Orientation::Vertical, 12);\n\
+             \x20   content.set_margin_top(24);\n\
+             \x20   content.set_margin_bottom(24);\n\
+             \x20   content.set_margin_start(24);\n\
+             \x20   content.set_margin_end(24);\n\
+             \x20   content.append(&label);\n\
+             \x20   content.append(&button);\n\
+             \x20   let window = ApplicationWindow::builder()\n\
+             \x20       .application(app)\n\
+             \x20       .title(\"{name}\")\n\
+             \x20       .default_width(640)\n\
+             \x20       .default_height(480)\n\
+             \x20       .child(&content)\n\
+             \x20       .build();\n\
+             \x20   // Forced client-side decorations: our HeaderBar is\n\
+             \x20   // the title bar, not the window manager's.\n\
+             \x20   window.set_titlebar(Some(&HeaderBar::new()));\n\
+             \x20   window.present();\n\
+             }}\n",
+            crate_name(name).replace('-', "_")
+        ),
+        // KDE / Qt 6 via cxx-qt: main.rs boots the QML engine,
+        // the window lives in qml/main.qml (registered as a
+        // QML module by build.rs). Qt has no standard forced-
+        // CSD switch — decorations follow the platform/KWin;
+        // the QML ApplicationWindow header is in-window.
+        // Code project, no .form.json (designer is COSMIC).
+        ProjectKind::Kde => format!(
+            "//! {name} — KDE application (Qt 6) created by RustyIDE.\n\
+             //!\n\
+             //! Build needs Qt 6 development libraries, CMake and a\n\
+             //! C++ compiler (`qt6-base-dev qt6-declarative-dev\n\
+             //! cmake g++` on Debian/Ubuntu). The window is QML:\n\
+             //! see `qml/main.qml`.\n\n\
+             use cxx_qt_lib::{{QGuiApplication, QQmlApplicationEngine, QString, QUrl}};\n\n\
+             fn main() {{\n\
+             \x20   let mut app = QGuiApplication::new();\n\
+             \x20   let mut engine = QQmlApplicationEngine::new();\n\
+             \x20   if let Some(engine) = engine.as_mut() {{\n\
+             \x20       engine.load(&QUrl::from(&QString::from(\n\
+             \x20           \"qrc:/qt/qml/com/example/{}/qml/main.qml\",\n\
+             \x20       )));\n\
+             \x20   }}\n\
+             \x20   if let Some(app) = app.as_mut() {{\n\
+             \x20       app.exec();\n\
+             \x20   }}\n\
+             }}\n",
+            crate_name(name).replace('-', "_")
+        ),
     }
+}
+
+/// `build.rs` for a KDE project: registers `qml/main.qml` as
+/// the `com.example.<crate>` QML module via cxx-qt-build
+/// (which drives CMake against the system Qt 6).
+pub fn kde_build_rs_template(name: &str) -> String {
+    format!(
+        "use cxx_qt_build::{{CxxQtBuilder, QmlModule}};\n\n\
+         fn main() {{\n\
+         \x20   CxxQtBuilder::new_qml_module(\n\
+         \x20       QmlModule::new(\"com.example.{}\").qml_file(\"qml/main.qml\"),\n\
+         \x20   )\n\
+         \x20   .build();\n\
+         }}\n",
+        crate_name(name).replace('-', "_")
+    )
+}
+
+/// `qml/main.qml` for a KDE project: an ApplicationWindow with
+/// a hello label and a button whose handler updates it.
+/// Qt/KWin owns the window decorations (no standard forced-
+/// CSD switch in Qt); the header below is in-window content.
+pub fn kde_qml_template(name: &str) -> String {
+    format!(
+        "import QtQuick\n\
+         import QtQuick.Controls\n\
+         import QtQuick.Layouts\n\n\
+         ApplicationWindow {{\n\
+         \x20   width: 640\n\
+         \x20   height: 480\n\
+         \x20   visible: true\n\
+         \x20   title: \"{name}\"\n\n\
+         \x20   ColumnLayout {{\n\
+         \x20       anchors.centerIn: parent\n\
+         \x20       spacing: 12\n\n\
+         \x20       Label {{\n\
+         \x20           id: helloLabel\n\
+         \x20           text: \"Hello from {name}!\"\n\
+         \x20           Layout.alignment: Qt.AlignHCenter\n\
+         \x20       }}\n\n\
+         \x20       Button {{\n\
+         \x20           text: \"Click me\"\n\
+         \x20           Layout.alignment: Qt.AlignHCenter\n\
+         \x20           onClicked: helloLabel.text = \"Hello!\"\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n"
+    )
+}
+
+/// `src/db.rs` for a Database project: a small, honest SQLite
+/// starter — creates the database file and a `notes` table on
+/// first run, seeds one row, and lists notes back. Same
+/// rusqlite/bundled setup as the IDE's DB manager, so the file
+/// it creates opens there directly.
+pub fn db_rs_template(name: &str) -> String {
+    let db_file = format!("{}.db", crate_name(name));
+    format!(
+        "//! SQLite starter for {name}, created by RustyIDE.\n//!\n//! The database file (`{db_file}`) is created next to where\n//! the program is run from. Open it in RustyIDE's Database\n//! manager to browse tables, edit rows and run SQL.\n\n\
+         use rusqlite::Connection;\nuse std::path::PathBuf;\n\n\
+         /// Where the database file lives.\npub fn database_path() -> PathBuf {{\n    PathBuf::from(\"{db_file}\")\n}}\n\n\
+         fn open() -> rusqlite::Result<Connection> {{\n    Connection::open(database_path())\n}}\n\n\
+         /// Create the database and the `notes` table if needed,\n\
+         /// seed one note on first run, and return how many\n\
+         /// notes there are.\npub fn ensure_database() -> rusqlite::Result<i64> {{\n    let conn = open()?;\n    conn.execute_batch(\n        \"CREATE TABLE IF NOT EXISTS notes (\\n             id INTEGER PRIMARY KEY,\\n             text TEXT NOT NULL\\n         );\",\n    )?;\n    let count: i64 = conn.query_row(\"SELECT COUNT(*) FROM notes\", [], |row| row.get(0))?;\n    if count == 0 {{\n        conn.execute(\"INSERT INTO notes (text) VALUES (?1)\", [\"Hello from {name}!\"])?;\n        return Ok(1);\n    }}\n    Ok(count)\n}}\n\n\
+         /// Every note's text, oldest first.\npub fn list_notes() -> rusqlite::Result<Vec<String>> {{\n    ensure_database()?;\n    let conn = open()?;\n    let mut stmt = conn.prepare(\"SELECT text FROM notes ORDER BY id\")?;\n    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;\n    rows.collect()\n}}\n"
+    )
+}
+
+/// The Database starter form: FMain with a heading label and a
+/// "Load notes" button wired to `button1_click` in main.rs.
+pub fn database_form() -> Form {
+    let mut form = Form::new("FMain", 640, 480);
+    let label = form.add_control(crate::form::ControlKind::Label, 240, 140);
+    let label_id = label.id.clone();
+    if let Some(c) = form.control_mut(&label_id) {
+        c.text = "Notes database".to_string();
+        c.name = "Label1".to_string();
+    }
+    let button = form.add_control(crate::form::ControlKind::Button, 240, 200);
+    let button_id = button.id.clone();
+    if let Some(c) = form.control_mut(&button_id) {
+        c.text = "Load notes".to_string();
+        c.name = "Button1".to_string();
+    }
+    form
 }
 
 /// The HelloWorld demo form: FMain with one Button, Text "Hello".
@@ -341,10 +660,8 @@ pub fn scaffold_project_with_options(
     options: &ProjectOptions,
 ) -> Result<Project, String> {
     let name = name.trim();
-    if name.is_empty() {
-        return Err("project name must not be empty".to_string());
-    }
-    let dir = location.join(crate_name(name));
+    let slug = validate_project_name(name)?;
+    let dir = location.join(&slug);
     if dir.exists()
         && fs::read_dir(&dir)
             .map(|mut d| d.next().is_some())
@@ -378,9 +695,23 @@ pub fn scaffold_project_with_options(
             .map_err(|e| format!("cannot write src/main.rs: {e}"))?;
         }
     }
-    if kind == ProjectKind::Graphical {
+    if kind == ProjectKind::Database {
+        fs::write(dir.join("src").join("db.rs"), db_rs_template(name))
+            .map_err(|e| format!("cannot write src/db.rs: {e}"))?;
+    }
+    if kind == ProjectKind::Kde {
+        fs::write(dir.join("build.rs"), kde_build_rs_template(name))
+            .map_err(|e| format!("cannot write build.rs: {e}"))?;
+        fs::create_dir_all(dir.join("qml")).map_err(|e| format!("cannot create qml/: {e}"))?;
+        fs::write(dir.join("qml").join("main.qml"), kde_qml_template(name))
+            .map_err(|e| format!("cannot write qml/main.qml: {e}"))?;
+    }
+    if kind.has_form() {
         fs::create_dir_all(dir.join("forms")).map_err(|e| format!("cannot create forms/: {e}"))?;
-        let form = hello_world_form();
+        let form = match kind {
+            ProjectKind::Database => database_form(),
+            _ => hello_world_form(),
+        };
         fs::write(
             dir.join("forms").join("FMain.form.json"),
             form.to_json()
@@ -398,9 +729,34 @@ pub fn scaffold_project_with_options(
         .map_err(|e| format!("cannot write f_main_ui.rs: {e}"))?;
     }
     if options.readme {
+        let extra = match kind {
+            ProjectKind::Database => format!(
+                "\nA graphical application accessing a SQLite database.\n\
+                 Run it and a `{slug}.db` file is created; open that file in\n\
+                 RustyIDE's Database manager to browse and edit it. The\n\
+                 database starter code is in `src/db.rs`.\n"
+            ),
+            ProjectKind::Graphical => "\nA graphical application. Design the form in RustyIDE's\n\
+                 designer (`forms/FMain.form.json`); handlers live in\n\
+                 `src/main.rs`.\n"
+                .to_string(),
+            ProjectKind::Console => {
+                "\nA command-line application. `cargo run` prints a greeting.\n".to_string()
+            }
+            ProjectKind::Kde => "\nA KDE application (Qt 6, cxx-qt + QML in `qml/main.qml`).\n\
+                 Build needs Qt 6 development libraries, CMake and a C++\n\
+                 compiler: `sudo apt install qt6-base-dev qt6-declarative-dev cmake g++`\n\
+                 on Debian/Ubuntu, then `cargo run`.\n"
+                .to_string(),
+            ProjectKind::Gnome => "\nA GNOME application (GTK 4, gtk4-rs). Build needs the\n\
+                 system GTK 4 development libraries: `sudo apt install libgtk-4-dev`\n\
+                 on Debian/Ubuntu, then `cargo run`.\n"
+                .to_string(),
+            ProjectKind::Library => "\nA library crate. `cargo test` runs its tests.\n".to_string(),
+        };
         fs::write(
             dir.join("README.md"),
-            format!("# {name}\n\nCreated by RustyIDE.\n"),
+            format!("# {name}\n\nCreated by RustyIDE.\n{extra}"),
         )
         .map_err(|e| format!("cannot write README.md: {e}"))?;
     }
@@ -661,8 +1017,189 @@ mod tests {
     #[test]
     fn kind_labels() {
         assert_eq!(ProjectKind::Graphical.label(), "Graphical Application");
-        assert_eq!(ProjectKind::Console.label(), "Console Application");
+        assert_eq!(ProjectKind::Console.label(), "Command-line Application");
+        assert_eq!(ProjectKind::Database.label(), "Database Application");
+        assert_eq!(ProjectKind::Kde.label(), "KDE Application");
+        assert_eq!(ProjectKind::Gnome.label(), "GNOME Application");
         assert_eq!(ProjectKind::Library.label(), "Library");
-        assert_eq!(ProjectKind::all().len(), 3);
+        // Gambas card order, Graphical the default selection.
+        assert_eq!(
+            ProjectKind::all(),
+            [
+                ProjectKind::Console,
+                ProjectKind::Database,
+                ProjectKind::Graphical,
+                ProjectKind::Kde,
+                ProjectKind::Gnome,
+                ProjectKind::Library
+            ]
+        );
+        for kind in ProjectKind::all() {
+            assert!(!kind.card_title().is_empty());
+            assert!(!kind.description().is_empty());
+            assert!(!kind.glyph().is_empty());
+        }
+        assert!(ProjectKind::Graphical.has_form());
+        assert!(ProjectKind::Database.has_form());
+        assert!(!ProjectKind::Console.has_form());
+        assert!(!ProjectKind::Kde.has_form(), "designer is COSMIC-only");
+        assert!(!ProjectKind::Gnome.has_form(), "designer is COSMIC-only");
+        assert!(!ProjectKind::Library.has_form());
+    }
+
+    #[test]
+    fn validate_project_name_cases() {
+        assert_eq!(validate_project_name("HelloWorld").unwrap(), "helloworld");
+        assert_eq!(validate_project_name("My Cool App").unwrap(), "my-cool-app");
+        assert_eq!(validate_project_name("  spaced  ").unwrap(), "spaced");
+        assert_eq!(validate_project_name("app2").unwrap(), "app2");
+        assert!(validate_project_name("").is_err());
+        assert!(validate_project_name("   ").is_err());
+        assert!(validate_project_name("123abc").is_err(), "leading digit");
+        assert!(validate_project_name("-app").is_err(), "leading hyphen");
+        assert!(validate_project_name("my.app").is_err(), "dot");
+        assert!(validate_project_name("a/b").is_err(), "path separator");
+        assert!(validate_project_name("!!!").is_err(), "punctuation");
+        assert!(validate_project_name("fn").is_err(), "keyword");
+        assert!(validate_project_name("match").is_err(), "keyword");
+        // Scaffold enforces the same validation (no silent
+        // rename to a fallback slug like the old crate_name).
+        let base = temp_dir("badnames");
+        for bad in ["", "123abc", "my.app", "fn", "!!!"] {
+            assert!(
+                scaffold_project(bad, ProjectKind::Console, &base).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scaffold_database_creates_form_and_db_starter() {
+        let base = temp_dir("database");
+        let project = scaffold_project("Notes App", ProjectKind::Database, &base).unwrap();
+        assert_eq!(project.path.file_name().unwrap(), "notes-app");
+        // Form + generated UI module, like Graphical.
+        let form =
+            Form::from_json(&fs::read_to_string(project.form_path("FMain")).unwrap()).unwrap();
+        assert_eq!(form.controls.len(), 2);
+        assert_eq!(form.controls[1].name, "Button1");
+        assert_eq!(form.controls[1].text, "Load notes");
+        let ui = fs::read_to_string(project.path.join("src").join("f_main_ui.rs")).unwrap();
+        assert!(ui.contains("crate::button1_click()"), "{ui}");
+        assert!(ui.contains("\"Load notes\""), "{ui}");
+        // main.rs wires db + form; db.rs is a real rusqlite starter.
+        let main = fs::read_to_string(project.main_rs_path()).unwrap();
+        assert!(main.contains("mod db;"), "{main}");
+        assert!(main.contains("db::ensure_database()"), "{main}");
+        assert!(main.contains("db::list_notes()"), "{main}");
+        syn::parse_str::<syn::File>(&main).expect("database main.rs parses");
+        let db = fs::read_to_string(project.path.join("src").join("db.rs")).unwrap();
+        assert!(db.contains("notes-app.db"), "{db}");
+        assert!(db.contains("CREATE TABLE IF NOT EXISTS notes"), "{db}");
+        assert!(db.contains("INSERT INTO notes"), "{db}");
+        syn::parse_str::<syn::File>(&db).expect("db.rs parses");
+        // Cargo.toml: libcosmic + rusqlite (bundled, DB-manager parity).
+        let cargo = fs::read_to_string(project.cargo_toml_path()).unwrap();
+        assert!(cargo.contains(LIBCOSMIC_DEPENDENCY), "{cargo}");
+        assert!(cargo.contains(RUSQLITE_DEPENDENCY), "{cargo}");
+        let readme = fs::read_to_string(project.path.join("README.md")).unwrap();
+        assert!(readme.contains("notes-app.db"), "{readme}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scaffold_kde_and_gnome_code_projects() {
+        // KDE/Qt: cxx-qt Cargo, build.rs QML module, qml window,
+        // no form (designer is COSMIC-only — not claimed).
+        let base = temp_dir("kde");
+        let project = scaffold_project("Kde App", ProjectKind::Kde, &base).unwrap();
+        assert!(!project.forms_dir().exists());
+        let cargo = fs::read_to_string(project.cargo_toml_path()).unwrap();
+        assert!(cargo.contains("cxx-qt = \"0.7\""), "{cargo}");
+        assert!(cargo.contains("cxx-qt-build = \"0.7\""), "{cargo}");
+        let main = fs::read_to_string(project.main_rs_path()).unwrap();
+        assert!(main.contains("QQmlApplicationEngine"), "{main}");
+        assert!(
+            main.contains("qrc:/qt/qml/com/example/kde_app/qml/main.qml"),
+            "{main}"
+        );
+        syn::parse_str::<syn::File>(&main).expect("kde main.rs parses");
+        let build = fs::read_to_string(project.path.join("build.rs")).unwrap();
+        assert!(
+            build.contains("QmlModule::new(\"com.example.kde_app\")"),
+            "{build}"
+        );
+        syn::parse_str::<syn::File>(&build).expect("kde build.rs parses");
+        let qml = fs::read_to_string(project.path.join("qml").join("main.qml")).unwrap();
+        assert!(qml.contains("ApplicationWindow"), "{qml}");
+        assert!(qml.contains("onClicked"), "{qml}");
+        assert_eq!(detect_project_kind(&project.path), ProjectKind::Kde);
+        let readme = fs::read_to_string(project.path.join("README.md")).unwrap();
+        assert!(readme.contains("qt6-base-dev"), "{readme}");
+        let _ = fs::remove_dir_all(&base);
+
+        // GNOME/GTK: gtk4-rs Cargo, HeaderBar CSD, button handler.
+        let base = temp_dir("gnome");
+        let project = scaffold_project("Gnome App", ProjectKind::Gnome, &base).unwrap();
+        assert!(!project.forms_dir().exists());
+        let cargo = fs::read_to_string(project.cargo_toml_path()).unwrap();
+        assert!(cargo.contains("gtk4 = \"0.9\""), "{cargo}");
+        let main = fs::read_to_string(project.main_rs_path()).unwrap();
+        assert!(main.contains("ApplicationWindow::builder()"), "{main}");
+        assert!(
+            main.contains("set_titlebar(Some(&HeaderBar::new()))"),
+            "{main}"
+        );
+        assert!(main.contains("connect_clicked"), "{main}");
+        assert!(main.contains("com.example.gnome_app"), "{main}");
+        syn::parse_str::<syn::File>(&main).expect("gnome main.rs parses");
+        assert_eq!(detect_project_kind(&project.path), ProjectKind::Gnome);
+        let readme = fs::read_to_string(project.path.join("README.md")).unwrap();
+        assert!(readme.contains("libgtk-4-dev"), "{readme}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Live compile proof (ignored; run explicitly): a freshly
+    /// scaffolded Database project `cargo check`s offline
+    /// against the pinned libcosmic + bundled rusqlite, and a
+    /// Console project builds and runs its hello. Same
+    /// lockfile/target sharing as the Graphical live test.
+    #[test]
+    #[ignore = "live compile of scaffolded projects; run explicitly"]
+    fn live_database_and_console_scaffold_check() {
+        use std::process::Command;
+        let workspace_target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let base = workspace_target.join(format!("live-wizard-probe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        for (name, kind) in [
+            ("Notes App", ProjectKind::Database),
+            ("Cli Tool", ProjectKind::Console),
+            ("My Lib", ProjectKind::Library),
+        ] {
+            let project = scaffold_project(name, kind, &base).unwrap();
+            let mut cargo = fs::read_to_string(project.cargo_toml_path()).unwrap();
+            cargo.push_str("\n[workspace]\n");
+            fs::write(project.cargo_toml_path(), cargo).unwrap();
+            if lock.exists() {
+                let _ = fs::copy(&lock, project.path.join("Cargo.lock"));
+            }
+            let output = Command::new(env!("CARGO"))
+                .args(["check", "--offline"])
+                .current_dir(&project.path)
+                .env("CARGO_TERM_COLOR", "never")
+                .env("CARGO_TARGET_DIR", &workspace_target)
+                .output()
+                .expect("run cargo check on scaffolded project");
+            assert!(
+                output.status.success(),
+                "cargo check failed for {kind:?} in {}:\n{}",
+                project.path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1,6 +1,6 @@
 # RustyIDE
 
-A Gambas-style **visual Rust IDE**, written in Rust with [libcosmic](https://github.com/pop-os/libcosmic) (Wayland only). v1. Opens as one window with the form designer docked in its own whole pane; clicking Undock shows it in its own separate window, and it pops back into its whole pane (Erin's interface mockup, 2026-12-13, Pluto colours).
+A Gambas-style **visual Rust IDE**, written in Rust with [libcosmic](https://github.com/pop-os/libcosmic) (Wayland + X11, forced client-side decorations). v1. Opens as one window with the form designer docked in its own whole pane; clicking Undock shows it in its own separate window, and it pops back into its whole pane (Erin's interface mockup, 2026-12-13, Pluto colours).
 
 Gambas is a visual BASIC IDE: a project browser, a form designer with a
 toolbox and properties panel, a code editor, and a bottom panel with console,
@@ -22,7 +22,7 @@ project — with a form open, its window (see the Run rule below).
 | Console | Bottom Terminal tab: `cargo check` / `cargo run` output streamed live, monospace |
 | Breakpoints | Bottom Breakpoints tab: list + "Add breakpoint at cursor line" + Remove (stored in `rustide-breakpoints.json` in the project); Debug tab runs the binary under gdb with step/continue/watches |
 | Problems | Bottom Problems tab: rust-analyzer diagnostics, click a row to jump to it; counts also in the status bar |
-| New Project dialog | In-app dialog: Graphical Application / Console Application / Library, name + location; creates a real Cargo project — Graphical ones get a HelloWorld form (FMain + Button "Hello"), a GUI `src/main.rs` whose handlers you own, the generated `src/f_main_ui.rs` module it runs, and the pinned libcosmic dependency, so plain `cargo run` opens the form window — as a **modal overlay** (libcosmic `Application::dialog`), never in-flow, so opening it cannot squeeze or overlap the IDE underneath |
+| New Project dialog | Gambas-style "Select a project" modal overlay (libcosmic `Application::dialog`, never in-flow): name field at top (focused, validated inline — Create stays disabled until the name is a valid project name and the target folder is free), 2-column grid of project-type cards in Pluto colours (accent-highlighted selection, double-click a card to create, arrow keys move selection, Escape cancels) — Command-line application, Database application (graphical + SQLite: form, `src/db.rs` rusqlite starter, `.db` file opens in the Database manager), Graphical application (COSMIC, default; HelloWorld form FMain + Button "Hello", GUI `src/main.rs` whose handlers you own, generated `src/f_main_ui.rs`, pinned libcosmic with Wayland + X11 and forced client-side decorations, plain `cargo run` opens the form window), KDE application (Qt 6 via cxx-qt + QML window/button; needs Qt 6 dev libraries + CMake), GNOME application (GTK 4 via gtk4-rs, HeaderBar client-side decorations; needs system GTK 4 dev libraries), Library — location row, Create / Cancel bottom-right; "Options…" keeps the project-space (git/README/license), toolchain-detection and summary steps. The form designer/codegen targets COSMIC today; KDE/GNOME are honest code projects, not designer projects |
 | Run with F5 | Header Run / F5 launches the project on a background thread, streaming stdout/stderr; Stop kills it. The rule, logged in the Terminal before the exact cargo command: no form open → `cargo run` (the main binary); a form open in a Graphical project → the form's generated UI module is regenerated from the current design, missing handler stubs are added to `src/main.rs`, then `cargo run` opens the window; a form open in any other project → `src/bin/<form>.rs` is regenerated and run with `cargo run --bin <form>`, the project's own `main.rs` untouched. A hand-written file at a generated path is run as-is, never overwritten. The libcosmic dependency is added to `Cargo.toml` (and logged) only when a form program needs it and it is absent |
 | Status bar | Branch (from `.git/HEAD`), error/warning counts, rust-analyzer status, Ln/Col, UTF-8, language — dark bar, live bits in Pluto blue `#3E88FF` |
 
@@ -147,7 +147,7 @@ switch — `EditorContent` is not cloneable).
 
 ## How to run (Joel's box)
 
-Wayland only (no X11). From this workspace:
+Wayland or X11 (winit picks from the session; client-side decorations are forced on both, so the header/title-bar tabs render identically). From this workspace:
 
 ```sh
 cargo run -p rustide
@@ -556,6 +556,13 @@ layout code:
 - **Palette check (2026-12-13):** flat `#2E2E2E` everywhere including header chrome, `#434343` on hover (tabs, `+` menus, header/toolbox buttons) and on the selected pill tab, white text, `#3E88FF` accent, `#A1C0EB` secondary, `#CF7DFF` highlight; no Ubuntu purple/orange.
 - **Right-panel check (v4):** Toolbox and Properties are visibly two sections with a divider between them; Properties inputs shrink with the panel, no input is clipped at the right edge.
 - **Polish check (v1.1):** open Design and Code tabs at 1024x700 and maximised — the tab row stays on one line (path truncated with …), Toolbox items look like buttons, "Form FMain — 1 control" reads right, editor text is not jammed against its border.
+- **Control resize check (2026-12-13):** place a Button — eight white
+  handles appear on selection; drag each corner/edge — it resizes live,
+  Properties X/Y/W/H track, cursor changes direction over handles;
+  with Grid snap on (status-bar toggle) the moving edge lands on the
+  20-unit grid, off it resizes freely; Ctrl+Z undoes the whole resize
+  in one step, Ctrl+Y redoes; same docked and undocked; Save, reopen —
+  size persists.
 - **Drag check (v3 fix):** drag a control across the form — it must stay under the cursor with no jump on the first move. (Was: `CursorMoved` carried window-absolute coordinates into the canvas-relative mapping, so a drag jumped by bounds.x/scale right and bounds.y/scale down.) Click-to-place a control — it must land where clicked.
 
 ## Layout

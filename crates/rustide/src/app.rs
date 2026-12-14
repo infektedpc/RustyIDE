@@ -62,7 +62,8 @@ use rustide_core::i18n::{self, Catalog};
 use rustide_core::icon::{self, IconImage, Rgba, ICON_SIZES};
 use rustide_core::layout::{
     canvas_to_form, canvas_transform, clamp_rect_to, clip_rect_to_bounds, control_rect, form_rect,
-    plural, truncate_middle, window_to_form, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
+    plural, resize_handle_at, resize_rect, snap_value, truncate_middle, window_to_form,
+    ResizeHandle, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
 };
 use rustide_core::mcp::{self, McpClient, McpServerConfig, McpTool};
 use rustide_core::outline::{fn_at_line, outline_items, OutlineItem};
@@ -71,8 +72,9 @@ use rustide_core::profile::{
     self, ProfileEvent, ProfileReport, DEFAULT_SAMPLE_INTERVAL, PROFILE_BUILD_ENV,
 };
 use rustide_core::project::{
-    ensure_libcosmic_dependency, git_branch, scaffold_project, scaffold_project_with_options,
-    LicenseChoice, Project, ProjectKind, ProjectOptions,
+    detect_project_kind, ensure_libcosmic_dependency, git_branch, scaffold_project,
+    scaffold_project_with_options, validate_project_name, LicenseChoice, Project, ProjectKind,
+    ProjectOptions,
 };
 use rustide_core::run::{plan_run, OutputLine, RunRegeneration, Running};
 use rustide_core::settings::{self, Settings};
@@ -105,6 +107,9 @@ const CONSOLE_SCROLL_ID: &str = "console-scroll";
 const CODE_EDITOR_ID: &str = "code-editor";
 /// Widget id of the Find bar input, so Ctrl+F can focus it.
 const FIND_INPUT_ID: &str = "find-input";
+/// Widget id of the New Project name field, so opening the
+/// wizard focuses it (Gambas: name first, ready to type).
+const NP_NAME_ID: &str = "new-project-name";
 /// Keep only the tail of the console (structured lines) so the
 /// bottom panel stays cheap. Panic/diagnostic rows keep their
 /// parsed file:line:col so they stay clickable.
@@ -299,12 +304,15 @@ fn cosmic_theme_for(theme: ThemeId) -> cosmic::Theme {
 /// `move_control` still wins at the edges, so a control can
 /// sit off-grid only where the form edge forces it.
 fn snap_to_grid(value: f32, snap: bool) -> f32 {
-    if snap {
-        (value / GRID_SPACING).round() * GRID_SPACING
-    } else {
-        value
-    }
+    snap_value(value, snap, GRID_SPACING)
 }
+
+/// Resize-handle size on the designer canvas, in canvas
+/// (screen) pixels — constant at any canvas scale, like the
+/// Mockup Maker's 12px handles. The grab tolerance is a
+/// little larger than the drawn square.
+const HANDLE_PX: f32 = 12.0;
+const HANDLE_GRAB_PX: f32 = 9.0;
 
 /// Which designer the designer (docked whole pane or popped
 /// window) shows. `Form(i)` is the i-th opened `.form.json`
@@ -1123,6 +1131,9 @@ pub enum Message {
     NewProjectCancel,
     NewProjectNameChanged(String),
     NewProjectKindSelected(ProjectKind),
+    /// Double-click a project-type card: select + create
+    /// (Gambas behaviour), guarded by name validation.
+    NewProjectKindDoubleClicked(ProjectKind),
     NewProjectLocationChanged(String),
     NewProjectCreate,
     OpenFolderDialog,
@@ -1509,8 +1520,21 @@ pub enum Message {
     ToolboxSelected(ControlKind),
     CanvasPlace(ControlKind, f32, f32),
     CanvasSelect(Option<String>),
+    /// Press on a control: select it and begin a move
+    /// gesture (the undo snapshot is taken on first change).
+    CanvasDragBegin(String),
     CanvasDragTo(f32, f32),
+    /// Press on a selected control's resize handle: begin a
+    /// resize gesture from its current rect.
+    CanvasResizeBegin(ResizeHandle),
+    /// Resize drag delta in form units from the gesture
+    /// start (orig-plus-delta, Mockup Maker pattern).
+    CanvasResizeTo(f32, f32),
     CanvasDragEnd,
+    /// Flat-form undo/redo (snapshot stack; the flex designer
+    /// has its own CommandHistory).
+    FormUndo,
+    FormRedo,
     CanvasDoubleClick(String),
     DeleteSelected,
     /// Generate a complete libcosmic program from the open form
@@ -1606,16 +1630,18 @@ struct FormCanvasData {
     palette: ThemePalette,
 }
 
-/// Drag state held by the canvas program.
+/// Drag state held by the canvas program: a move grab or a
+/// resize-handle grab (Mockup Maker pattern — the gesture
+/// works from the original rect plus the total delta).
 #[derive(Default)]
 struct CanvasState {
     drag: Option<DragInfo>,
     last_click: Option<(Instant, f32, f32)>,
 }
 
-struct DragInfo {
-    grab_dx: f32,
-    grab_dy: f32,
+enum DragInfo {
+    Move { grab_dx: f32, grab_dy: f32 },
+    Resize { start_fx: f32, start_fy: f32 },
 }
 
 impl FormCanvasData {
@@ -1649,6 +1675,31 @@ impl FormCanvasData {
     /// the first move.
     fn to_form_from_window(&self, bounds: Rectangle, p: Point) -> (f32, f32) {
         window_to_form(bounds.x, bounds.y, self.transform_struct(bounds), p.x, p.y)
+    }
+
+    /// The selected control's rect, when it is visible
+    /// (handles are drawn and grabbed only then).
+    fn selected_rect(&self) -> Option<(i32, i32, u32, u32)> {
+        let id = self.selected.as_ref()?;
+        let c = self
+            .form
+            .controls
+            .iter()
+            .find(|c| &c.id == id && c.visible)?;
+        Some((c.x, c.y, c.w, c.h))
+    }
+
+    /// Resize handle under a form-space point, if any. The
+    /// grab tolerance is a fixed screen-pixel size divided
+    /// by the canvas scale, so handles stay grabbable when
+    /// the form is scaled down.
+    fn handle_at(&self, bounds: Rectangle, fx: f32, fy: f32) -> Option<ResizeHandle> {
+        let rect = self.selected_rect()?;
+        let scale = self.transform_struct(bounds).scale;
+        if scale <= 0.0 {
+            return None;
+        }
+        resize_handle_at(rect, fx, fy, HANDLE_GRAB_PX / scale)
     }
 
     /// Topmost control under a form-space point, if any.
@@ -1690,6 +1741,16 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                     // Toolbox placement: click places the control.
                     return Some(canvas::Action::publish(Message::CanvasPlace(kind, fx, fy)));
                 }
+                // Resize handles on the selected control win
+                // over move/select (and over double-click: a
+                // handle grab is a resize, never a handler jump).
+                if let Some(handle) = self.handle_at(bounds, fx, fy) {
+                    state.drag = Some(DragInfo::Resize {
+                        start_fx: fx,
+                        start_fy: fy,
+                    });
+                    return Some(canvas::Action::publish(Message::CanvasResizeBegin(handle)));
+                }
                 if double {
                     if let Some(c) = self.hit_test(fx, fy) {
                         let id = c.id.clone();
@@ -1699,13 +1760,13 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 }
                 match self.hit_test(fx, fy) {
                     Some(c) => {
-                        state.drag = Some(DragInfo {
+                        state.drag = Some(DragInfo::Move {
                             grab_dx: fx - c.x as f32,
                             grab_dy: fy - c.y as f32,
                         });
-                        Some(canvas::Action::publish(Message::CanvasSelect(Some(
+                        Some(canvas::Action::publish(Message::CanvasDragBegin(
                             c.id.clone(),
-                        ))))
+                        )))
                     }
                     None => Some(canvas::Action::publish(Message::CanvasSelect(None))),
                 }
@@ -1714,13 +1775,6 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 let Some(drag) = &state.drag else {
                     return None;
                 };
-                if position.x < bounds.x
-                    || position.y < bounds.y
-                    || position.x > bounds.x + bounds.width
-                    || position.y > bounds.y + bounds.height
-                {
-                    return None;
-                }
                 // `position` is WINDOW-ABSOLUTE (winit PointerMoved),
                 // not canvas-relative: subtract the bounds origin
                 // first via to_form_from_window. Feeding it straight
@@ -1728,10 +1782,27 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 // jumped by bounds.x/scale right and bounds.y/scale
                 // down on the first move.
                 let (fx, fy) = self.to_form_from_window(bounds, *position);
-                Some(canvas::Action::publish(Message::CanvasDragTo(
-                    fx - drag.grab_dx,
-                    fy - drag.grab_dy,
-                )))
+                match drag {
+                    DragInfo::Move { grab_dx, grab_dy } => {
+                        if position.x < bounds.x
+                            || position.y < bounds.y
+                            || position.x > bounds.x + bounds.width
+                            || position.y > bounds.y + bounds.height
+                        {
+                            return None;
+                        }
+                        Some(canvas::Action::publish(Message::CanvasDragTo(
+                            fx - grab_dx,
+                            fy - grab_dy,
+                        )))
+                    }
+                    // Resize keeps tracking outside the canvas
+                    // bounds so the edge can reach the form
+                    // edge; resize_rect clamps to the form.
+                    DragInfo::Resize { start_fx, start_fy } => Some(canvas::Action::publish(
+                        Message::CanvasResizeTo(fx - start_fx, fy - start_fy),
+                    )),
+                }
             }
             mouse::Event::ButtonReleased(mouse::Button::Left) => {
                 if state.drag.take().is_some() {
@@ -2364,6 +2435,36 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 });
             }
         }
+        // Resize handles on the selected control (Mockup
+        // Maker pattern): eight white squares with a
+        // selection-colour border, centred on the corners
+        // and edge midpoints, constant screen size at any
+        // canvas scale. Drawn last, over every control;
+        // clipped to the canvas bounds like everything else.
+        if self.pending.is_none() {
+            if let Some(rect) = self.selected_rect() {
+                for handle in ResizeHandle::ALL {
+                    let (hx, hy) = handle.centre(rect);
+                    let cx = t.ox + hx * scale;
+                    let cy = t.oy + hy * scale;
+                    let half = HANDLE_PX / 2.0;
+                    if let Some((x, y, w, h)) = clip_rect_to_bounds(
+                        (cx - half, cy - half, HANDLE_PX, HANDLE_PX),
+                        bounds.width,
+                        bounds.height,
+                    ) {
+                        let square = Path::rectangle(Point::new(x, y), Size::new(w, h));
+                        frame.fill(&square, Fill::from(Color::WHITE));
+                        frame.stroke(
+                            &square,
+                            Stroke::default()
+                                .with_color(hex_color(self.palette.selection))
+                                .with_width(2.0),
+                        );
+                    }
+                }
+            }
+        }
         if self.form.controls.is_empty() {
             frame.fill_text(Text {
                 content: "Empty form — pick a control in the Toolbox, then click here to place it."
@@ -2382,9 +2483,31 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
     fn mouse_interaction(
         &self,
         _state: &Self::State,
-        _bounds: Rectangle,
-        _cursor: mouse::Cursor,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
     ) -> mouse::Interaction {
+        // Directional resize cursors over the selected
+        // control's handles (libcosmic/iced supports them:
+        // ew/ns/nesw/nwse), crosshair elsewhere as before.
+        if self.pending.is_none() {
+            if let Some(pos) = cursor.position_in(bounds) {
+                let (fx, fy) = self.to_form(bounds, pos);
+                if let Some(handle) = self.handle_at(bounds, fx, fy) {
+                    return match handle {
+                        ResizeHandle::E | ResizeHandle::W => {
+                            mouse::Interaction::ResizingHorizontally
+                        }
+                        ResizeHandle::N | ResizeHandle::S => mouse::Interaction::ResizingVertically,
+                        ResizeHandle::Ne | ResizeHandle::Sw => {
+                            mouse::Interaction::ResizingDiagonallyUp
+                        }
+                        ResizeHandle::Nw | ResizeHandle::Se => {
+                            mouse::Interaction::ResizingDiagonallyDown
+                        }
+                    };
+                }
+            }
+        }
         mouse::Interaction::Crosshair
     }
 }
@@ -2654,6 +2777,20 @@ pub struct App {
     form_dirty: bool,
     selected_control: Option<String>,
     toolbox_pending: Option<ControlKind>,
+    /// Flat-form undo/redo: whole-form snapshots (Mockup
+    /// Maker pattern, cap 80), tagged with the form path so
+    /// switching forms can never restore another form's
+    /// state. One entry per completed move/resize gesture,
+    /// pushed on the gesture's first actual change.
+    form_undo_stack: Vec<(Option<PathBuf>, Form)>,
+    form_redo_stack: Vec<(Option<PathBuf>, Form)>,
+    /// Pre-gesture form clone, held from press until the
+    /// first change pushes it onto the undo stack (a click
+    /// that changes nothing leaves no undo entry).
+    gesture_before: Option<Form>,
+    /// Resize gesture origin: handle + the control rect when
+    /// the handle was grabbed.
+    resize_orig: Option<(ResizeHandle, (i32, i32, u32, u32))>,
     // Flex-tree designer (v5 Milestone 2). Separate state from
     // the v4 form above: switching modes never loses either side.
     flex_schema: FormSchema,
@@ -5941,13 +6078,7 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "project".to_string());
-        let kind = if path.join("forms").is_dir() {
-            ProjectKind::Graphical
-        } else if path.join("src").join("lib.rs").exists() {
-            ProjectKind::Library
-        } else {
-            ProjectKind::Console
-        };
+        let kind = detect_project_kind(&path);
         let project = Project::new(name, kind, path.clone());
         self.tree = project.tree_files();
         self.breakpoints = Breakpoints::load(&path);
@@ -6204,6 +6335,37 @@ impl App {
                     }
                 }
             }
+            // New Project wizard: Escape cancels with no side
+            // effects; arrow keys move the card selection in
+            // the 2-column grid (only Ignored events reach
+            // here, so arrows still edit text while the name
+            // or location field has focus); Enter creates.
+            keyboard::Key::Named(keyboard::key::Named::Escape) if self.show_new_dialog => {
+                return self.update(Message::NewProjectCancel);
+            }
+            keyboard::Key::Named(
+                keyboard::key::Named::ArrowLeft
+                | keyboard::key::Named::ArrowRight
+                | keyboard::key::Named::ArrowUp
+                | keyboard::key::Named::ArrowDown,
+            ) if self.show_new_dialog && self.wizard_step == 0 => {
+                let kinds = ProjectKind::all();
+                let idx = kinds.iter().position(|k| *k == self.np_kind).unwrap_or(2);
+                let next = match key {
+                    keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => idx.saturating_sub(1),
+                    keyboard::Key::Named(keyboard::key::Named::ArrowRight) => {
+                        (idx + 1).min(kinds.len() - 1)
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::ArrowUp) => idx.saturating_sub(2),
+                    _ => (idx + 2).min(kinds.len() - 1),
+                };
+                self.np_kind = kinds[next];
+            }
+            keyboard::Key::Named(keyboard::key::Named::Enter)
+                if self.show_new_dialog && self.wizard_step == 0 =>
+            {
+                return self.update(Message::NewProjectCreate);
+            }
             // Escape: an open "+" add menu first (mockup:
             // Escape closes the menu), then completion panel,
             // then Find bar.
@@ -6235,8 +6397,15 @@ impl App {
                 });
             }
             keyboard::Key::Character(c) if modifiers.command() && in_designer => {
-                // Flex undo/redo in the designer.
-                if self.designer_active == DesignerActive::Flex {
+                // Undo/redo in the designer: flex history on
+                // the Flex tab, flat-form snapshots otherwise.
+                if self.designer_active != DesignerActive::Flex {
+                    if c.as_str() == "z" && !modifiers.shift() {
+                        self.form_undo_redo(true);
+                    } else if c.as_str() == "z" || c.as_str() == "y" {
+                        self.form_undo_redo(false);
+                    }
+                } else if self.designer_active == DesignerActive::Flex {
                     let changed = if c.as_str() == "z" && !modifiers.shift() {
                         self.flex_history.undo(&mut self.flex_schema.root)
                     } else if c.as_str() == "z" || c.as_str() == "y" {
@@ -6801,6 +6970,71 @@ impl App {
         }
     }
 
+    /// Begin a canvas move/resize gesture: hold a pre-gesture
+    /// form clone. It becomes the gesture's single undo entry
+    /// only if the gesture actually changes the form
+    /// (Mockup Maker snapshot-on-first-move pattern).
+    fn begin_form_gesture(&mut self) {
+        self.gesture_before = self.form.clone();
+    }
+
+    /// The gesture changed the form: push its pre-gesture
+    /// snapshot as one undo entry (cap 80, redo cleared).
+    fn commit_form_gesture_change(&mut self) {
+        if let Some(before) = self.gesture_before.take() {
+            self.form_undo_stack.push((self.form_path.clone(), before));
+            if self.form_undo_stack.len() > 80 {
+                self.form_undo_stack.remove(0);
+            }
+            self.form_redo_stack.clear();
+        }
+        self.form_dirty = true;
+    }
+
+    /// Flat-form undo/redo over whole-form snapshots. Only
+    /// entries for the currently open form path apply, so
+    /// switching forms can never restore another form.
+    fn form_undo_redo(&mut self, undo: bool) {
+        let (from, to) = if undo {
+            (&mut self.form_undo_stack, &mut self.form_redo_stack)
+        } else {
+            (&mut self.form_redo_stack, &mut self.form_undo_stack)
+        };
+        let Some(pos) = from.iter().rposition(|(path, _)| *path == self.form_path) else {
+            return;
+        };
+        let (_, snapshot) = from.remove(pos);
+        if let Some(current) = self.form.take() {
+            to.push((self.form_path.clone(), current));
+        }
+        self.form = Some(snapshot);
+        // Keep the selection when the control still exists.
+        if let Some(id) = &self.selected_control {
+            if self
+                .form
+                .as_ref()
+                .is_none_or(|form| form.control(id).is_none())
+            {
+                self.selected_control = None;
+            }
+        }
+        self.gesture_before = None;
+        self.resize_orig = None;
+        self.form_dirty = true;
+    }
+
+    fn can_form_undo(&self) -> bool {
+        self.form_undo_stack
+            .iter()
+            .any(|(path, _)| *path == self.form_path)
+    }
+
+    fn can_form_redo(&self) -> bool {
+        self.form_redo_stack
+            .iter()
+            .any(|(path, _)| *path == self.form_path)
+    }
+
     /// Double-click a control: switch to the Code tab and insert its
     /// event stub into src/main.rs if it is missing, cursor on the stub.
     fn open_event_stub(&mut self, control_id: &str) {
@@ -7235,17 +7469,133 @@ impl App {
             .into()
     }
 
-    /// New Project wizard (Joel: "set off a wizard to set up a
-    /// project space import the toolchain all that mess").
-    /// Four steps — type/name/location, project space,
-    /// toolchain (detected for real), summary — Back/Next/
-    /// Cancel, progress in the title. Every choice changes
-    /// what Create writes.
+    /// Inline name/target error for the wizard's first
+    /// screen, or `None` when Create may proceed. Empty name
+    /// is a hint, not an error, until the user types.
+    fn wizard_name_error(&self) -> Option<String> {
+        match validate_project_name(&self.np_name) {
+            Err(e) => {
+                if self.np_name.trim().is_empty() {
+                    None
+                } else {
+                    Some(e)
+                }
+            }
+            Ok(slug) => {
+                let dir = self.wizard_location().join(&slug);
+                if dir.exists()
+                    && std::fs::read_dir(&dir)
+                        .map(|mut d| d.next().is_some())
+                        .unwrap_or(false)
+                {
+                    Some(format!(
+                        "{} already exists and is not empty.",
+                        dir.display()
+                    ))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn wizard_can_create(&self) -> bool {
+        validate_project_name(&self.np_name).is_ok() && self.wizard_name_error().is_none()
+    }
+
+    /// One Gambas-style project-type card: glyph + title +
+    /// description, accent-highlighted when selected (Pluto
+    /// #3E88FF instead of Gambas green), hover #434343.
+    /// Click selects; double-click selects and creates.
+    fn wizard_card(&self, kind: ProjectKind) -> Element<'_, Message> {
+        let palette = self.palette();
+        let selected = self.np_kind == kind;
+        let style = move |bg: Option<Color>, border: &'static str, width: f32| {
+            cosmic::widget::button::Style {
+                background: bg.map(cosmic::iced::Background::Color),
+                text_color: Some(hex_color(palette.text)),
+                border_radius: 8.0.into(),
+                border_width: width,
+                border_color: hex_color(border),
+                ..Default::default()
+            }
+        };
+        let card = widget::button::custom(
+            widget::column(vec![
+                widget::row(vec![
+                    widget::text(kind.glyph())
+                        .size(20)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.accent_text)))
+                        .into(),
+                    widget::text(kind.card_title()).size(16).into(),
+                ])
+                .spacing(10)
+                .align_y(cosmic::iced::Alignment::Center)
+                .into(),
+                widget::text(kind.description())
+                    .size(13)
+                    .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                    .into(),
+            ])
+            .spacing(10),
+        )
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |focused, _theme| {
+                if selected {
+                    style(
+                        Some(hex_color_alpha(palette.accent, 0.28)),
+                        palette.accent,
+                        2.0,
+                    )
+                } else if focused {
+                    style(Some(hex_color(palette.background)), palette.accent, 1.0)
+                } else {
+                    style(Some(hex_color(palette.background)), palette.border, 1.0)
+                }
+            }),
+            hovered: Box::new(move |_focused, _theme| {
+                if selected {
+                    style(
+                        Some(hex_color_alpha(palette.accent, 0.38)),
+                        palette.accent,
+                        2.0,
+                    )
+                } else {
+                    style(Some(hex_color(palette.hover)), palette.border, 1.0)
+                }
+            }),
+            pressed: Box::new(move |_focused, _theme| {
+                style(
+                    Some(hex_color_alpha(palette.accent, 0.38)),
+                    palette.accent,
+                    2.0,
+                )
+            }),
+            disabled: Box::new(move |_theme| {
+                style(Some(hex_color(palette.background)), palette.border, 1.0)
+            }),
+        })
+        .padding([14, 16])
+        .width(Length::Fill)
+        .height(Length::Fixed(118.0))
+        .on_press(Message::NewProjectKindSelected(kind));
+        cosmic::iced::widget::mouse_area(card)
+            .on_double_click(Message::NewProjectKindDoubleClicked(kind))
+            .into()
+    }
+
+    /// New Project wizard. First screen is Gambas's "Select a
+    /// project" (Erin, 2026-12-13, gambaswiki screenshot):
+    /// name field at top, 2-column grid of project-type
+    /// cards, location row, Create / Cancel bottom-right —
+    /// in Pluto colours. Create makes the project straight
+    /// away with the current options; "Options…" keeps
+    /// Joel's project-space / toolchain / summary steps
+    /// (git, README, license, toolchain pin, first check),
+    /// every choice still changing what Create writes.
     fn wizard_dialog(&self) -> Element<'_, Message> {
         let step = self.wizard_step.min(3);
-        let titles = ["Project type", "Project space", "Toolchain", "Summary"];
-        let mut items: Vec<Element<'_, Message>> =
-            vec![widget::text(format!("Step {} of 4 — {}", step + 1, titles[step])).into()];
+        let palette = self.palette();
         let toggle = |label: &str, value: bool, message: fn(bool) -> Message| {
             widget::row(vec![
                 widget::checkbox(value).on_toggle(message).into(),
@@ -7254,218 +7604,282 @@ impl App {
             .spacing(8)
             .into()
         };
-        match step {
-            0 => {
-                items.push(widget::text("What are you building?").into());
-                for kind in ProjectKind::all() {
-                    let selected = self.np_kind == kind;
-                    let label = format!("{} {}", if selected { "✓" } else { " " }, kind.label());
-                    let button = if selected {
-                        widget::button::standard(label)
-                    } else {
-                        widget::button::text(label)
-                    };
-                    items.push(
-                        button
-                            .on_press(Message::NewProjectKindSelected(kind))
-                            .width(Length::Fill)
-                            .into(),
-                    );
-                }
-                items.push(widget::text("Project name:").into());
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        if step == 0 {
+            // Gambas: name first, focused, validated inline.
+            items.push(
+                widget::text_input("HelloWorld", self.np_name.as_str())
+                    .id(WidgetId::new(NP_NAME_ID))
+                    .on_input(Message::NewProjectNameChanged)
+                    .on_submit(|_| Message::NewProjectCreate)
+                    .width(Length::Fill)
+                    .into(),
+            );
+            if let Some(error) = self.wizard_name_error() {
                 items.push(
-                    widget::text_input("hello-world", self.np_name.as_str())
-                        .on_input(Message::NewProjectNameChanged)
-                        .width(Length::Fill)
+                    widget::text(error)
+                        .size(13)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
                         .into(),
                 );
-                items.push(widget::text("Create it inside this folder:").into());
+            } else if self.np_name.trim().is_empty() {
                 items.push(
+                    widget::text("Give the project a name, pick a type, then Create.")
+                        .size(13)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                        .into(),
+                );
+            } else if let Ok(slug) = validate_project_name(&self.np_name) {
+                items.push(
+                    widget::text(format!(
+                        "Creates {}",
+                        self.wizard_location().join(slug).display()
+                    ))
+                    .size(13)
+                    .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                    .into(),
+                );
+            }
+            // 2-column card grid, Gambas order.
+            let kinds = ProjectKind::all();
+            for pair in kinds.chunks(2) {
+                let mut row: Vec<Element<'_, Message>> =
+                    pair.iter().map(|kind| self.wizard_card(*kind)).collect();
+                if row.len() == 1 {
+                    row.push(widget::text("").width(Length::Fill).into());
+                }
+                items.push(widget::row(row).spacing(10).into());
+            }
+            items.push(
+                widget::row(vec![
+                    widget::text("Create it inside:").into(),
                     widget::text_input("~/workspace", self.np_location.as_str())
                         .on_input(Message::NewProjectLocationChanged)
                         .width(Length::Fill)
                         .into(),
-                );
-                if self.np_name.trim().is_empty() {
-                    items.push(widget::text("Give the project a name to continue.").into());
-                }
-            }
-            1 => {
-                let space = match self.np_kind {
-                    ProjectKind::Graphical => {
-                        "Creates: Cargo.toml (pinned libcosmic), src/main.rs \
-                         (your handlers), src/f_main_ui.rs (generated form \
-                         window), forms/FMain.form.json (Hello button)."
-                    }
-                    ProjectKind::Console => {
-                        "Creates: Cargo.toml, src/main.rs (hello). \
-                         Add forms later from the designer."
-                    }
-                    ProjectKind::Library => {
-                        "Creates: Cargo.toml, src/lib.rs with a starter function."
-                    }
-                };
-                items.push(widget::text(space).into());
-                items.push(toggle(
-                    "Initialise a git repository (git init)",
-                    self.wizard_options.git_init,
-                    Message::WizardGitInitToggled,
-                ));
-                items.push(toggle(
-                    "Starter README.md",
-                    self.wizard_options.readme,
-                    Message::WizardReadmeToggled,
-                ));
-                items.push(widget::text("License:").into());
-                for license in LicenseChoice::all() {
-                    let selected = self.wizard_options.license == license;
-                    let label = format!("{} {}", if selected { "✓" } else { " " }, license.label());
-                    let button = if selected {
-                        widget::button::standard(label)
-                    } else {
-                        widget::button::text(label)
-                    };
-                    items.push(
-                        button
-                            .on_press(Message::WizardLicenseSelected(license))
-                            .width(Length::Fill)
-                            .into(),
-                    );
-                }
-            }
-            2 => {
-                items.push(
-                    widget::text("Detected on this machine (the real commands were run):").into(),
-                );
-                match &self.toolchain_report {
-                    Some(report) => {
-                        for tool in [
-                            &report.rustc,
-                            &report.cargo,
-                            &report.rust_analyzer,
-                            &report.gdb,
-                        ] {
-                            items.push(widget::text(tool.summary_line()).into());
-                            items.push(widget::text(tool.hint).size(12).into());
+                ])
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center)
+                .into(),
+            );
+        } else {
+            let titles = ["Select a project", "Project space", "Toolchain", "Summary"];
+            items.push(widget::text(format!("Step {} of 4 — {}", step + 1, titles[step])).into());
+            match step {
+                1 => {
+                    let space = match self.np_kind {
+                        ProjectKind::Graphical => {
+                            "Creates: Cargo.toml (pinned libcosmic), src/main.rs \
+                             (your handlers), src/f_main_ui.rs (generated form \
+                             window), forms/FMain.form.json (Hello button)."
                         }
-                        if report.channels().is_empty() {
-                            items.push(
-                                widget::text(
-                                    "rustup toolchains: none reported (rustup not found \
-                                 or no toolchains installed) — the project will \
-                                 use whatever rustc/cargo are on PATH.",
-                                )
-                                .into(),
-                            );
+                        ProjectKind::Database => {
+                            "Creates: Cargo.toml (pinned libcosmic + rusqlite), \
+                             src/main.rs (your handlers), src/db.rs (SQLite starter), \
+                             src/f_main_ui.rs (generated form window), \
+                             forms/FMain.form.json (Load notes button)."
+                        }
+                        ProjectKind::Console => {
+                            "Creates: Cargo.toml, src/main.rs (hello). \
+                             Add forms later from the designer."
+                        }
+                        ProjectKind::Kde => {
+                            "Creates: Cargo.toml (cxx-qt), build.rs (QML module),                              src/main.rs (Qt engine), qml/main.qml (window + button).                              Code project — the form designer targets COSMIC today.                              Build needs Qt 6 dev libraries + CMake."
+                        }
+                        ProjectKind::Gnome => {
+                            "Creates: Cargo.toml (gtk4-rs), src/main.rs (GTK window,                              HeaderBar client-side decorations, button handler).                              Code project — the form designer targets COSMIC today.                              Build needs system GTK 4 dev libraries."
+                        }
+                        ProjectKind::Library => {
+                            "Creates: Cargo.toml, src/lib.rs with a starter function."
+                        }
+                    };
+                    items.push(widget::text(space).into());
+                    items.push(toggle(
+                        "Initialise a git repository (git init)",
+                        self.wizard_options.git_init,
+                        Message::WizardGitInitToggled,
+                    ));
+                    items.push(toggle(
+                        "Starter README.md",
+                        self.wizard_options.readme,
+                        Message::WizardReadmeToggled,
+                    ));
+                    items.push(widget::text("License:").into());
+                    for license in LicenseChoice::all() {
+                        let selected = self.wizard_options.license == license;
+                        let label =
+                            format!("{} {}", if selected { "✓" } else { " " }, license.label());
+                        let button = if selected {
+                            widget::button::standard(label)
                         } else {
-                            items.push(
-                                widget::text(
-                                    "Pin a toolchain channel in rust-toolchain.toml \
-                                 (imports it into the project space), or use the \
-                                 system default:",
-                                )
-                                .into(),
-                            );
-                            let none_selected = self.wizard_options.toolchain_channel.is_none();
-                            items.push(
-                                widget::button::text(format!(
-                                    "{} System default{}",
-                                    if none_selected { "✓" } else { " " },
-                                    report
-                                        .rustup_default
-                                        .as_ref()
-                                        .map(|d| format!(" ({d})"))
-                                        .unwrap_or_default()
-                                ))
-                                .on_press(Message::WizardToolchainSelected(None))
+                            widget::button::text(label)
+                        };
+                        items.push(
+                            button
+                                .on_press(Message::WizardLicenseSelected(license))
                                 .width(Length::Fill)
                                 .into(),
-                            );
-                            for channel in report.channels() {
-                                let selected = self.wizard_options.toolchain_channel.as_deref()
-                                    == Some(channel.as_str());
-                                let button = if selected {
-                                    widget::button::standard(format!("✓ {channel}"))
-                                } else {
-                                    widget::button::text(format!("  {channel}"))
-                                };
-                                items.push(
-                                    button
-                                        .on_press(Message::WizardToolchainSelected(Some(channel)))
-                                        .width(Length::Fill)
-                                        .into(),
-                                );
-                            }
-                        }
-                    }
-                    None => {
-                        items.push(widget::text("Detecting…").into());
+                        );
                     }
                 }
-            }
-            _ => {
-                let location = self.wizard_location();
-                let dir = location.join(self.np_name.trim());
-                items.push(widget::text(format!("Create {} project", self.np_kind.label())).into());
-                items.push(widget::text(format!("Folder: {}", dir.display())).into());
-                items.push(
-                    widget::text(format!(
-                        "Git init: {} · README: {} · License: {}",
-                        if self.wizard_options.git_init {
-                            "yes"
-                        } else {
-                            "no"
-                        },
-                        if self.wizard_options.readme {
-                            "yes"
-                        } else {
-                            "no"
-                        },
-                        self.wizard_options.license.label()
-                    ))
-                    .into(),
-                );
-                items.push(
-                    widget::text(format!(
-                        "Toolchain: {}",
-                        self.wizard_options
-                            .toolchain_channel
-                            .as_deref()
-                            .unwrap_or("system default")
-                    ))
-                    .into(),
-                );
-                items.push(toggle(
-                    "Run a first `cargo check` after creating",
-                    self.wizard_first_check,
-                    Message::WizardFirstCheckToggled,
-                ));
+                2 => {
+                    items.push(
+                        widget::text("Detected on this machine (the real commands were run):")
+                            .into(),
+                    );
+                    match &self.toolchain_report {
+                        Some(report) => {
+                            for tool in [
+                                &report.rustc,
+                                &report.cargo,
+                                &report.rust_analyzer,
+                                &report.gdb,
+                            ] {
+                                items.push(widget::text(tool.summary_line()).into());
+                                items.push(widget::text(tool.hint).size(12).into());
+                            }
+                            if report.channels().is_empty() {
+                                items.push(
+                                    widget::text(
+                                        "rustup toolchains: none reported (rustup not found \
+                                         or no toolchains installed) — the project will \
+                                         use whatever rustc/cargo are on PATH.",
+                                    )
+                                    .into(),
+                                );
+                            } else {
+                                items.push(
+                                    widget::text(
+                                        "Pin a toolchain channel in rust-toolchain.toml \
+                                         (imports it into the project space), or use the \
+                                         system default:",
+                                    )
+                                    .into(),
+                                );
+                                let none_selected = self.wizard_options.toolchain_channel.is_none();
+                                items.push(
+                                    widget::button::text(format!(
+                                        "{} System default{}",
+                                        if none_selected { "✓" } else { " " },
+                                        report
+                                            .rustup_default
+                                            .as_ref()
+                                            .map(|d| format!(" ({d})"))
+                                            .unwrap_or_default()
+                                    ))
+                                    .on_press(Message::WizardToolchainSelected(None))
+                                    .width(Length::Fill)
+                                    .into(),
+                                );
+                                for channel in report.channels() {
+                                    let selected = self.wizard_options.toolchain_channel.as_deref()
+                                        == Some(channel.as_str());
+                                    let button = if selected {
+                                        widget::button::standard(format!("✓ {channel}"))
+                                    } else {
+                                        widget::button::text(format!("  {channel}"))
+                                    };
+                                    items.push(
+                                        button
+                                            .on_press(Message::WizardToolchainSelected(Some(
+                                                channel,
+                                            )))
+                                            .width(Length::Fill)
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                        None => {
+                            items.push(widget::text("Detecting…").into());
+                        }
+                    }
+                }
+                _ => {
+                    let slug = validate_project_name(&self.np_name)
+                        .unwrap_or_else(|_| self.np_name.trim().to_string());
+                    let dir = self.wizard_location().join(slug);
+                    items.push(
+                        widget::text(format!("Create {} project", self.np_kind.label())).into(),
+                    );
+                    items.push(widget::text(format!("Folder: {}", dir.display())).into());
+                    items.push(
+                        widget::text(format!(
+                            "Git init: {} · README: {} · License: {}",
+                            if self.wizard_options.git_init {
+                                "yes"
+                            } else {
+                                "no"
+                            },
+                            if self.wizard_options.readme {
+                                "yes"
+                            } else {
+                                "no"
+                            },
+                            self.wizard_options.license.label()
+                        ))
+                        .into(),
+                    );
+                    items.push(
+                        widget::text(format!(
+                            "Toolchain: {}",
+                            self.wizard_options
+                                .toolchain_channel
+                                .as_deref()
+                                .unwrap_or("system default")
+                        ))
+                        .into(),
+                    );
+                    items.push(toggle(
+                        "Run a first `cargo check` after creating",
+                        self.wizard_first_check,
+                        Message::WizardFirstCheckToggled,
+                    ));
+                }
             }
         }
         if let Some(error) = &self.wizard_error {
-            items.push(widget::text(error.clone()).into());
-        }
-        let can_next = step < 3 && (step > 0 || !self.np_name.trim().is_empty());
-        let mut dialog = widget::dialog::dialog()
-            .title("New Project")
-            .control(
-                widget::scrollable(widget::column(items).spacing(8)).height(Length::Fixed(420.0)),
-            )
-            .max_width(560.0);
-        if step == 3 {
-            dialog = dialog.primary_action(
-                widget::button::suggested("Create Project").on_press(Message::NewProjectCreate),
+            items.push(
+                widget::text(error.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
+                    .into(),
             );
+        }
+        let can_create = self.wizard_can_create();
+        let title = if step == 0 {
+            "Select a project"
         } else {
-            dialog = dialog.primary_action(
-                widget::button::suggested("Next")
-                    .on_press_maybe(can_next.then_some(Message::WizardNext)),
-            );
-        }
-        if step > 0 {
-            dialog = dialog
-                .secondary_action(widget::button::standard("Back").on_press(Message::WizardBack));
-        }
+            "New Project"
+        };
+        let mut dialog = widget::dialog::dialog()
+            .title(title)
+            .control(
+                widget::scrollable(widget::column(items).spacing(10))
+                    .height(Length::Fixed(if step == 0 { 580.0 } else { 420.0 })),
+            )
+            .max_width(if step == 0 { 760.0 } else { 560.0 });
+        dialog = match step {
+            // Gambas bottom-right: Create + Cancel, with
+            // Options… keeping the extra wizard steps.
+            0 => dialog
+                .primary_action(
+                    widget::button::suggested("Create")
+                        .on_press_maybe(can_create.then_some(Message::NewProjectCreate)),
+                )
+                .secondary_action(
+                    widget::button::standard("Options…")
+                        .on_press_maybe(can_create.then_some(Message::WizardNext)),
+                ),
+            3 => dialog
+                .primary_action(
+                    widget::button::suggested("Create Project")
+                        .on_press_maybe(can_create.then_some(Message::NewProjectCreate)),
+                )
+                .secondary_action(widget::button::standard("Back").on_press(Message::WizardBack)),
+            _ => dialog
+                .primary_action(widget::button::suggested("Next").on_press(Message::WizardNext))
+                .secondary_action(widget::button::standard("Back").on_press(Message::WizardBack)),
+        };
         dialog
             .tertiary_action(widget::button::text("Cancel").on_press(Message::NewProjectCancel))
             .into()
@@ -7639,6 +8053,10 @@ impl Application for App {
             form_dirty: false,
             selected_control: None,
             toolbox_pending: None,
+            form_undo_stack: Vec::new(),
+            form_redo_stack: Vec::new(),
+            gesture_before: None,
+            resize_orig: None,
             flex_schema: FormSchema::default_empty(),
             flex_schema_choice: FlexSchemaChoice::Empty,
             flex_selected: Some("root_column".to_string()),
@@ -8014,8 +8432,13 @@ impl Application for App {
             | Message::ToolboxSelected(_)
             | Message::CanvasPlace(..)
             | Message::CanvasSelect(_)
+            | Message::CanvasDragBegin(_)
             | Message::CanvasDragTo(..)
+            | Message::CanvasResizeBegin(_)
+            | Message::CanvasResizeTo(..)
             | Message::CanvasDragEnd
+            | Message::FormUndo
+            | Message::FormRedo
             | Message::CanvasDoubleClick(_)
             | Message::DeleteSelected
             | Message::GenerateFormProgram
@@ -8190,7 +8613,7 @@ impl Application for App {
                         }
                     }
                 }
-                Task::none()
+                cosmic::iced::widget::operation::focus(WidgetId::new(NP_NAME_ID))
             }
             Message::NewProjectCancel => {
                 // Cancel creates nothing, at any step.
@@ -8207,11 +8630,29 @@ impl Application for App {
                 self.np_kind = kind;
                 Task::none()
             }
+            Message::NewProjectKindDoubleClicked(kind) => {
+                self.np_kind = kind;
+                if self.wizard_can_create() {
+                    return self.update(Message::NewProjectCreate);
+                }
+                self.wizard_error = Some(
+                    self.wizard_name_error()
+                        .unwrap_or_else(|| "Give the project a name first.".to_string()),
+                );
+                Task::none()
+            }
             Message::NewProjectLocationChanged(v) => {
                 self.np_location = v;
                 Task::none()
             }
             Message::NewProjectCreate => {
+                if !self.wizard_can_create() {
+                    self.wizard_error = Some(
+                        self.wizard_name_error()
+                            .unwrap_or_else(|| "Give the project a name first.".to_string()),
+                    );
+                    return Task::none();
+                }
                 let location = self.wizard_location();
                 match scaffold_project_with_options(
                     &self.np_name,
@@ -8502,8 +8943,11 @@ impl Application for App {
                 Task::none()
             }
             Message::WizardNext => {
-                if self.wizard_step == 0 && self.np_name.trim().is_empty() {
-                    self.wizard_error = Some("Give the project a name first.".to_string());
+                if self.wizard_step == 0 && !self.wizard_can_create() {
+                    self.wizard_error = Some(
+                        self.wizard_name_error()
+                            .unwrap_or_else(|| "Give the project a name first.".to_string()),
+                    );
                 } else {
                     self.wizard_step = (self.wizard_step + 1).min(3);
                     self.wizard_error = None;
@@ -10338,19 +10782,92 @@ impl Application for App {
                 self.selected_control = id;
                 Task::none()
             }
+            Message::CanvasDragBegin(id) => {
+                self.selected_control = Some(id);
+                self.begin_form_gesture();
+                Task::none()
+            }
             Message::CanvasDragTo(fx, fy) => {
                 let snap = self.settings.designer_grid_snap;
                 let fx = snap_to_grid(fx, snap);
                 let fy = snap_to_grid(fy, snap);
                 if let Some(id) = self.selected_control.clone() {
+                    let before = self
+                        .form
+                        .as_ref()
+                        .and_then(|form| form.control(&id))
+                        .map(|c| (c.x, c.y));
                     if let Some(form) = &mut self.form {
                         form.move_control(&id, fx as i32, fy as i32);
+                    }
+                    let after = self
+                        .form
+                        .as_ref()
+                        .and_then(|form| form.control(&id))
+                        .map(|c| (c.x, c.y));
+                    if before != after {
+                        self.commit_form_gesture_change();
+                    }
+                }
+                Task::none()
+            }
+            Message::CanvasResizeBegin(handle) => {
+                self.resize_orig = self.selected_control.clone().and_then(|id| {
+                    self.form
+                        .as_ref()
+                        .and_then(|form| form.control(&id))
+                        .map(|c| (handle, (c.x, c.y, c.w, c.h)))
+                });
+                if self.resize_orig.is_some() {
+                    self.begin_form_gesture();
+                }
+                Task::none()
+            }
+            Message::CanvasResizeTo(dx, dy) => {
+                if let (Some((handle, orig)), Some(id)) =
+                    (self.resize_orig, self.selected_control.clone())
+                {
+                    if let Some(form) = &mut self.form {
+                        // Moving edge(s) snap to the 20-unit
+                        // grid when grid snap is on, free when
+                        // off — same toggle as place/move.
+                        // Properties X/Y/W/H read the control
+                        // live, so they track the drag.
+                        let rect = resize_rect(
+                            orig,
+                            handle,
+                            dx,
+                            dy,
+                            self.settings.designer_grid_snap,
+                            GRID_SPACING,
+                            form.width,
+                            form.height,
+                        );
+                        let before = form.control(&id).map(|c| (c.x, c.y, c.w, c.h));
+                        form.resize_control(&id, rect.0, rect.1, rect.2, rect.3);
+                        let after = form.control(&id).map(|c| (c.x, c.y, c.w, c.h));
+                        if before != after {
+                            self.commit_form_gesture_change();
+                        }
                     }
                 }
                 Task::none()
             }
             Message::CanvasDragEnd => {
-                self.form_dirty = true;
+                // Release commits the gesture: form_dirty was
+                // set on its first change; Save / Run writes
+                // the .form.json and regenerates code from it,
+                // exactly as after a drag-move.
+                self.gesture_before = None;
+                self.resize_orig = None;
+                Task::none()
+            }
+            Message::FormUndo => {
+                self.form_undo_redo(true);
+                Task::none()
+            }
+            Message::FormRedo => {
+                self.form_undo_redo(false);
                 Task::none()
             }
             Message::CanvasDoubleClick(id) => {
@@ -15544,11 +16061,18 @@ impl App {
         let palette = self.palette();
         let mut status_items: Vec<Element<'_, Message>> = vec![
             widget::text(count_label).into(),
-            widget::text(if self.settings.designer_grid_snap {
+            // Grid snap toggle where the state already showed
+            // (Mockup Maker has it as a toggle button; the
+            // same setting the View menu and Settings flip).
+            widget::button::standard(if self.settings.designer_grid_snap {
                 "Grid snap on"
             } else {
                 "Grid snap off"
             })
+            .padding([2, 8])
+            .on_press(Message::SettingsGridSnapToggled(
+                !self.settings.designer_grid_snap,
+            ))
             .into(),
         ];
         // Flex undo/redo (Milestone 3) lives in the status
@@ -15557,28 +16081,36 @@ impl App {
         // to undo/redo, via on_press_maybe — never a button
         // that looks real but does nothing. Ctrl+Z/Y still
         // works when the status bar is hidden in Settings.
-        if flex_active {
-            status_items.push(
-                widget::button::standard("Undo")
-                    .padding([2, 8])
-                    .on_press_maybe(if self.flex_history.can_undo() {
-                        Some(Message::FlexUndo)
-                    } else {
-                        None
-                    })
-                    .into(),
-            );
-            status_items.push(
-                widget::button::standard("Redo")
-                    .padding([2, 8])
-                    .on_press_maybe(if self.flex_history.can_redo() {
-                        Some(Message::FlexRedo)
-                    } else {
-                        None
-                    })
-                    .into(),
-            );
-        }
+        // Undo/redo for whichever designer is showing: flex
+        // CommandHistory, or flat-form snapshots (one entry
+        // per move/resize gesture).
+        let (can_undo, can_redo, undo_msg, redo_msg) = if flex_active {
+            (
+                self.flex_history.can_undo(),
+                self.flex_history.can_redo(),
+                Message::FlexUndo,
+                Message::FlexRedo,
+            )
+        } else {
+            (
+                self.can_form_undo(),
+                self.can_form_redo(),
+                Message::FormUndo,
+                Message::FormRedo,
+            )
+        };
+        status_items.push(
+            widget::button::standard("Undo")
+                .padding([2, 8])
+                .on_press_maybe(can_undo.then_some(undo_msg))
+                .into(),
+        );
+        status_items.push(
+            widget::button::standard("Redo")
+                .padding([2, 8])
+                .on_press_maybe(can_redo.then_some(redo_msg))
+                .into(),
+        );
         status_items.push(widget::text("").width(Length::Fill).into());
         status_items.push(
             widget::text(sync_label)
@@ -17348,6 +17880,10 @@ mod tests {
             form_dirty: false,
             selected_control: None,
             toolbox_pending: None,
+            form_undo_stack: Vec::new(),
+            form_redo_stack: Vec::new(),
+            gesture_before: None,
+            resize_orig: None,
             flex_schema: FormSchema::default_empty(),
             flex_schema_choice: FlexSchemaChoice::Empty,
             flex_selected: Some("root_column".to_string()),
@@ -18923,6 +19459,64 @@ mod tests {
     }
 
     #[test]
+    fn designer_resize_handles_snap_and_undo_as_one_gesture() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.settings.designer_grid_snap = false;
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 80.0));
+        let placed = app.form.as_ref().unwrap().controls[0].clone();
+        assert_eq!((placed.x, placed.y), (100, 80));
+
+        // Free resize from the SE handle: W/H grow, X/Y stay.
+        let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::Se));
+        let _ = app.update(Message::CanvasResizeTo(30.0, 20.0));
+        let _ = app.update(Message::CanvasResizeTo(40.0, 24.0));
+        let _ = app.update(Message::CanvasDragEnd);
+        let c = &app.form.as_ref().unwrap().controls[0];
+        assert_eq!(
+            (c.x, c.y, c.w, c.h),
+            (100, 80, placed.w + 40, placed.h + 24)
+        );
+        assert!(app.form_dirty);
+        // The whole gesture is ONE undo entry.
+        assert_eq!(app.form_undo_stack.len(), 1);
+        let _ = app.update(Message::FormUndo);
+        let c = &app.form.as_ref().unwrap().controls[0];
+        assert_eq!((c.x, c.y, c.w, c.h), (100, 80, placed.w, placed.h));
+        let _ = app.update(Message::FormRedo);
+        let c = &app.form.as_ref().unwrap().controls[0];
+        assert_eq!((c.w, c.h), (placed.w + 40, placed.h + 24));
+
+        // Snap on: the moving (right) edge lands on the
+        // 20-unit grid; the anchored left edge does not move.
+        app.settings.designer_grid_snap = true;
+        let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::E));
+        let _ = app.update(Message::CanvasResizeTo(13.0, 0.0));
+        let _ = app.update(Message::CanvasDragEnd);
+        let c = &app.form.as_ref().unwrap().controls[0];
+        assert_eq!(c.x, 100);
+        assert_eq!((c.x + c.w as i32) % 20, 0, "right edge on grid");
+
+        // NW handle with snap: left/top edges snap, the
+        // right/bottom edges stay anchored.
+        let before = app.form.as_ref().unwrap().controls[0].clone();
+        let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::Nw));
+        let _ = app.update(Message::CanvasResizeTo(-33.0, -27.0));
+        let _ = app.update(Message::CanvasDragEnd);
+        let c = &app.form.as_ref().unwrap().controls[0];
+        assert_eq!(c.x % 20, 0, "left edge on grid");
+        assert_eq!(c.y % 20, 0, "top edge on grid");
+        assert_eq!(c.x + c.w as i32, before.x + before.w as i32);
+        assert_eq!(c.y + c.h as i32, before.y + before.h as i32);
+
+        // A handle click with no drag leaves no undo entry.
+        let entries = app.form_undo_stack.len();
+        let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::Se));
+        let _ = app.update(Message::CanvasDragEnd);
+        assert_eq!(app.form_undo_stack.len(), entries);
+    }
+
+    #[test]
     fn ai_options_live_in_settings_not_panel_or_icon_editor() {
         // Generation + chat read App::settings (the gear
         // dialog's struct); unconfigured refusals point at
@@ -19056,6 +19650,74 @@ mod tests {
         let cargo = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
         assert!(cargo.contains("license = \"MIT\""));
         assert_eq!(app.project.as_ref().map(|p| p.path.clone()), Some(dir));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wizard_gambas_cards_validation_and_double_click_create() {
+        let base =
+            std::env::temp_dir().join(format!("rustide-wizard-cards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut app = test_app();
+        app.np_location = base.display().to_string();
+        app.wizard_first_check = false;
+        let _ = app.update(Message::NewProjectDialog);
+        // Gambas default: Graphical selected, name empty,
+        // Create gated off.
+        assert_eq!(app.np_kind, ProjectKind::Graphical);
+        assert!(!app.wizard_can_create());
+        assert!(app.wizard_name_error().is_none(), "empty name is a hint");
+        // Invalid names show inline and block Create/Options.
+        let _ = app.update(Message::NewProjectNameChanged("123abc".to_string()));
+        assert!(app.wizard_name_error().is_some());
+        assert!(!app.wizard_can_create());
+        let _ = app.update(Message::NewProjectCreate);
+        assert!(app.show_new_dialog, "invalid create stays open");
+        assert!(!base.join("123abc").exists());
+        let _ = app.update(Message::WizardNext);
+        assert_eq!(app.wizard_step, 0, "invalid name cannot advance");
+        // Arrow keys move card selection in the 2-column grid:
+        // Graphical (idx 2) -> Right KDE, Up Database,
+        // Left Command-line, Down Graphical.
+        let key = |app: &mut App, named| {
+            let _ = app.handle_key(
+                window::Id::unique(),
+                keyboard::Key::Named(named),
+                keyboard::Modifiers::default(),
+            );
+        };
+        key(&mut app, keyboard::key::Named::ArrowRight);
+        assert_eq!(app.np_kind, ProjectKind::Kde);
+        key(&mut app, keyboard::key::Named::ArrowUp);
+        assert_eq!(app.np_kind, ProjectKind::Database);
+        key(&mut app, keyboard::key::Named::ArrowLeft);
+        assert_eq!(app.np_kind, ProjectKind::Console);
+        key(&mut app, keyboard::key::Named::ArrowDown);
+        assert_eq!(app.np_kind, ProjectKind::Graphical);
+        // Escape cancels with no side effects.
+        key(&mut app, keyboard::key::Named::Escape);
+        assert!(!app.show_new_dialog);
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+        // Double-click the Database card creates it directly.
+        let _ = app.update(Message::NewProjectDialog);
+        let _ = app.update(Message::NewProjectNameChanged("Notes App".to_string()));
+        assert!(app.wizard_can_create());
+        let _ = app.update(Message::NewProjectKindDoubleClicked(ProjectKind::Database));
+        let dir = base.join("notes-app");
+        assert!(dir.join("src/db.rs").exists());
+        assert!(dir.join("forms/FMain.form.json").exists());
+        assert!(!app.show_new_dialog);
+        assert_eq!(
+            app.project.as_ref().map(|p| p.kind),
+            Some(ProjectKind::Database),
+            "opened project recognised as Database"
+        );
+        // Existing non-empty target is refused inline.
+        let _ = app.update(Message::NewProjectDialog);
+        let _ = app.update(Message::NewProjectNameChanged("Notes App".to_string()));
+        assert!(app.wizard_name_error().is_some());
+        assert!(!app.wizard_can_create());
         let _ = std::fs::remove_dir_all(&base);
     }
 

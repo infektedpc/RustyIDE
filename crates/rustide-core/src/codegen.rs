@@ -427,6 +427,7 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
     out.push_str(&format!(
         "{entry} -> cosmic::iced::Result {{\n    \
          let settings = Settings::default()\n        \
+         .client_decorations(true)\n        \
          .size(cosmic::iced::Size::new({}.0, {}.0));\n    \
          cosmic::app::run::<{struct_name}>(settings, ())\n}}\n\n",
         form.width, form.height

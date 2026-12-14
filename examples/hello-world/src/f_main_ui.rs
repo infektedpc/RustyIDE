@@ -12,6 +12,7 @@ use cosmic::{executor, Application, Element};
 
 pub fn run() -> cosmic::iced::Result {
     let settings = Settings::default()
+        .client_decorations(true)
         .size(cosmic::iced::Size::new(640.0, 480.0));
     cosmic::app::run::<FMain>(settings, ())
 }

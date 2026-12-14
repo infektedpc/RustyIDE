@@ -234,6 +234,169 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> String {
     format!("{head}…{tail}")
 }
 
+/// Smallest size a resize drag can shrink a control to, in
+/// form units (the Mockup Maker's minima — Erin's reference
+/// for designer interaction, 2026-12-13). A control typed
+/// smaller in Properties keeps its size until a resize drag
+/// touches that axis; the drag never inverts or zeroes it.
+pub const MIN_CONTROL_W: u32 = 16;
+pub const MIN_CONTROL_H: u32 = 12;
+
+/// One of the eight resize handles on a selected control:
+/// four corners, four edges (Mockup Maker pattern). The
+/// compass name says which edge(s) the handle moves; the
+/// opposite edge stays anchored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeHandle {
+    Nw,
+    N,
+    Ne,
+    E,
+    Se,
+    S,
+    Sw,
+    W,
+}
+
+impl ResizeHandle {
+    /// All eight, corners first so hit-testing a small
+    /// control prefers a corner over a nearby edge midpoint.
+    pub const ALL: [ResizeHandle; 8] = [
+        ResizeHandle::Nw,
+        ResizeHandle::Ne,
+        ResizeHandle::Se,
+        ResizeHandle::Sw,
+        ResizeHandle::N,
+        ResizeHandle::E,
+        ResizeHandle::S,
+        ResizeHandle::W,
+    ];
+
+    pub fn moves_left(self) -> bool {
+        matches!(self, ResizeHandle::Nw | ResizeHandle::W | ResizeHandle::Sw)
+    }
+    pub fn moves_right(self) -> bool {
+        matches!(self, ResizeHandle::Ne | ResizeHandle::E | ResizeHandle::Se)
+    }
+    pub fn moves_top(self) -> bool {
+        matches!(self, ResizeHandle::Nw | ResizeHandle::N | ResizeHandle::Ne)
+    }
+    pub fn moves_bottom(self) -> bool {
+        matches!(self, ResizeHandle::Sw | ResizeHandle::S | ResizeHandle::Se)
+    }
+
+    /// Handle centre in form coordinates for a control rect
+    /// `(x, y, w, h)`: corners on the corners, edges on the
+    /// edge midpoints.
+    pub fn centre(self, rect: (i32, i32, u32, u32)) -> (f32, f32) {
+        let (x, y, w, h) = (rect.0 as f32, rect.1 as f32, rect.2 as f32, rect.3 as f32);
+        let cx = if self.moves_left() {
+            x
+        } else if self.moves_right() {
+            x + w
+        } else {
+            x + w / 2.0
+        };
+        let cy = if self.moves_top() {
+            y
+        } else if self.moves_bottom() {
+            y + h
+        } else {
+            y + h / 2.0
+        };
+        (cx, cy)
+    }
+}
+
+/// The handle under a form-space point, if any. `tol` is the
+/// grab half-size in form units (the canvas passes a fixed
+/// screen-pixel tolerance divided by the canvas scale, so
+/// handles stay grabbable at any zoom).
+pub fn resize_handle_at(
+    rect: (i32, i32, u32, u32),
+    fx: f32,
+    fy: f32,
+    tol: f32,
+) -> Option<ResizeHandle> {
+    ResizeHandle::ALL.into_iter().find(|handle| {
+        let (cx, cy) = handle.centre(rect);
+        (fx - cx).abs() <= tol && (fy - cy).abs() <= tol
+    })
+}
+
+/// Snap a form coordinate to the grid when snap is on;
+/// identity when off. One definition for place / move /
+/// resize so the three gestures cannot drift.
+pub fn snap_value(value: f32, snap: bool, grid: f32) -> f32 {
+    if snap && grid > 0.0 {
+        (value / grid).round() * grid
+    } else {
+        value
+    }
+}
+
+/// Resize `orig` by dragging `handle` by `(dx, dy)` form
+/// units from where the gesture started (the Mockup Maker's
+/// orig-plus-delta model: no accumulated rounding, dragging
+/// back to the start restores the exact original rect).
+///
+/// The moving edge(s) snap to the grid when `snap` is on —
+/// the edge position itself lands on a grid multiple, the
+/// anchored edge does not move. Size clamps to
+/// [`MIN_CONTROL_W`]×[`MIN_CONTROL_H`] (never zero, never
+/// inverted) and the whole control stays inside the form,
+/// matching `move_control` / `add_control`. Form-edge and
+/// minimum clamps win over the grid, so a control can sit
+/// off-grid only where an edge forces it.
+#[allow(clippy::too_many_arguments)]
+pub fn resize_rect(
+    orig: (i32, i32, u32, u32),
+    handle: ResizeHandle,
+    dx: f32,
+    dy: f32,
+    snap: bool,
+    grid: f32,
+    form_w: u32,
+    form_h: u32,
+) -> (i32, i32, u32, u32) {
+    let (mut left, mut top) = (orig.0 as f32, orig.1 as f32);
+    let (mut right, mut bottom) = (left + orig.2 as f32, top + orig.3 as f32);
+    // Manual min/max, not .clamp(): a hand-edited form can
+    // hold a control partly outside the form, and clamp()
+    // panics when its bounds cross. Degenerate input must
+    // degrade to a sane rect, never panic mid-drag.
+    if handle.moves_right() {
+        let min_right = left + (MIN_CONTROL_W as f32).min((form_w as f32 - left).max(1.0));
+        right = snap_value(right + dx, snap, grid)
+            .max(min_right)
+            .min((form_w as f32).max(min_right));
+    }
+    if handle.moves_left() {
+        let max_left = right - (MIN_CONTROL_W as f32).min(right.max(1.0));
+        left = snap_value(left + dx, snap, grid)
+            .min(max_left)
+            .max(0.0_f32.min(max_left));
+    }
+    if handle.moves_bottom() {
+        let min_bottom = top + (MIN_CONTROL_H as f32).min((form_h as f32 - top).max(1.0));
+        bottom = snap_value(bottom + dy, snap, grid)
+            .max(min_bottom)
+            .min((form_h as f32).max(min_bottom));
+    }
+    if handle.moves_top() {
+        let max_top = bottom - (MIN_CONTROL_H as f32).min(bottom.max(1.0));
+        top = snap_value(top + dy, snap, grid)
+            .min(max_top)
+            .max(0.0_f32.min(max_top));
+    }
+    (
+        left.round() as i32,
+        top.round() as i32,
+        (right - left).round().max(1.0) as u32,
+        (bottom - top).round().max(1.0) as u32,
+    )
+}
+
 /// "1 control" / "N controls" (and the same for any singular/plural
 /// pair) — the Properties panel used to say "1 controls".
 pub fn plural(count: usize, singular: &str, plural: &str) -> String {
@@ -623,5 +786,137 @@ mod tests {
             let panel = avail;
             assert!(panel >= l + c + r - 0.01);
         }
+    }
+
+    #[test]
+    fn resize_each_handle_moves_only_its_edges() {
+        // Button at (100, 80) 120x36 on a 640x480 form, free
+        // drag (+30, +20): right/bottom grow, left/top move
+        // the origin and shrink, anchored edges never move.
+        let orig = (100, 80, 120, 36);
+        let r = |h| resize_rect(orig, h, 30.0, 20.0, false, 20.0, 640, 480);
+        assert_eq!(r(ResizeHandle::E), (100, 80, 150, 36));
+        assert_eq!(r(ResizeHandle::S), (100, 80, 120, 56));
+        assert_eq!(r(ResizeHandle::Se), (100, 80, 150, 56));
+        assert_eq!(r(ResizeHandle::W), (130, 80, 90, 36));
+        assert_eq!(r(ResizeHandle::N), (100, 100, 120, 16));
+        assert_eq!(r(ResizeHandle::Nw), (130, 100, 90, 16));
+        assert_eq!(r(ResizeHandle::Ne), (100, 100, 150, 16));
+        assert_eq!(r(ResizeHandle::Sw), (130, 80, 90, 56));
+        // Dragging back to the start restores the exact rect.
+        assert_eq!(
+            resize_rect(orig, ResizeHandle::Se, 0.0, 0.0, false, 20.0, 640, 480),
+            orig
+        );
+    }
+
+    #[test]
+    fn resize_snap_lands_moving_edges_on_grid() {
+        // Off-grid origin: the moving edge itself snaps to a
+        // grid multiple (20), the anchored edge stays put.
+        let orig = (103, 87, 120, 36); // right 223, bottom 123
+        assert_eq!(
+            resize_rect(orig, ResizeHandle::E, 10.0, 0.0, true, 20.0, 640, 480),
+            (103, 87, 137, 36) // right 223+10=233 -> 240
+        );
+        assert_eq!(
+            resize_rect(orig, ResizeHandle::S, 0.0, 10.0, true, 20.0, 640, 480),
+            (103, 87, 120, 53) // bottom 123+10=133 -> 140
+        );
+        assert_eq!(
+            resize_rect(orig, ResizeHandle::W, 10.0, 0.0, true, 20.0, 640, 480),
+            (120, 87, 103, 36) // left 103+10=113 -> 120, right fixed 223
+        );
+        assert_eq!(
+            resize_rect(orig, ResizeHandle::N, 0.0, -10.0, true, 20.0, 640, 480),
+            (103, 80, 120, 43) // top 87-10=77 -> 80, bottom fixed 123
+        );
+        assert_eq!(
+            resize_rect(orig, ResizeHandle::Nw, 10.0, -10.0, true, 20.0, 640, 480),
+            (120, 80, 103, 43)
+        );
+        // Snap off: exact free resize, no rounding to grid.
+        assert_eq!(
+            resize_rect(orig, ResizeHandle::Se, 10.0, 10.0, false, 20.0, 640, 480),
+            (103, 87, 130, 46)
+        );
+        assert_eq!(snap_value(23.0, true, 20.0), 20.0);
+        assert_eq!(snap_value(23.0, false, 20.0), 23.0);
+    }
+
+    #[test]
+    fn resize_clamps_minimum_and_form_bounds() {
+        let orig = (100, 80, 120, 36);
+        // Dragging far past the anchored edge stops at the
+        // minimum size, never inverts.
+        assert_eq!(
+            resize_rect(orig, ResizeHandle::E, -500.0, 0.0, false, 20.0, 640, 480),
+            (100, 80, MIN_CONTROL_W, 36)
+        );
+        assert_eq!(
+            resize_rect(orig, ResizeHandle::W, 500.0, 0.0, false, 20.0, 640, 480),
+            (220 - MIN_CONTROL_W as i32, 80, MIN_CONTROL_W, 36)
+        );
+        assert_eq!(
+            resize_rect(orig, ResizeHandle::N, 0.0, 500.0, false, 20.0, 640, 480),
+            (100, 116 - MIN_CONTROL_H as i32, 120, MIN_CONTROL_H)
+        );
+        // Dragging past the form edge stops at the edge,
+        // matching move/place clamping.
+        assert_eq!(
+            resize_rect(
+                orig,
+                ResizeHandle::Se,
+                5000.0,
+                5000.0,
+                false,
+                20.0,
+                640,
+                480
+            ),
+            (100, 80, 540, 400)
+        );
+        assert_eq!(
+            resize_rect(
+                orig,
+                ResizeHandle::Nw,
+                -5000.0,
+                -5000.0,
+                true,
+                20.0,
+                640,
+                480
+            ),
+            (0, 0, 220, 116)
+        );
+    }
+
+    #[test]
+    fn resize_handle_hit_test_corners_edges_and_miss() {
+        let rect = (100, 80, 120, 36);
+        assert_eq!(
+            resize_handle_at(rect, 100.0, 80.0, 8.0),
+            Some(ResizeHandle::Nw)
+        );
+        assert_eq!(
+            resize_handle_at(rect, 220.0, 116.0, 8.0),
+            Some(ResizeHandle::Se)
+        );
+        assert_eq!(
+            resize_handle_at(rect, 160.0, 80.0, 8.0),
+            Some(ResizeHandle::N)
+        );
+        assert_eq!(
+            resize_handle_at(rect, 220.0, 98.0, 8.0),
+            Some(ResizeHandle::E)
+        );
+        assert_eq!(
+            resize_handle_at(rect, 100.0, 98.0, 8.0),
+            Some(ResizeHandle::W)
+        );
+        // Centre of the control is a move grab, not a handle.
+        assert_eq!(resize_handle_at(rect, 160.0, 98.0, 8.0), None);
+        // Just outside tolerance misses.
+        assert_eq!(resize_handle_at(rect, 100.0, 60.0, 8.0), None);
     }
 }

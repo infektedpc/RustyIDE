@@ -3,7 +3,7 @@ name = "rustide"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "RustyIDE — a Gambas-style visual Rust IDE (libcosmic, Wayland only)"
+description = "RustyIDE — a Gambas-style visual Rust IDE (libcosmic, Wayland + X11)"
 
 [[bin]]
 name = "rustide"
@@ -11,10 +11,14 @@ path = "src/main.rs"
 
 [dependencies]
 rustide-core = { path = "../rustide-core" }
-# libcosmic pinned exactly like rv64-emu-gui / Pluto (rev ecc5fe4),
-# WITHOUT the "x11" feature: Wayland only. "xdg-portal" enables
-# libcosmic's own file chooser for Open Folder.
-libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "ecc5fe4164e1c9024b932382d24ea41f24147e75", default-features = false, features = ["wgpu", "tokio", "wayland", "xdg-portal", "multi-window"] }
+# libcosmic pinned exactly like rv64-emu-gui / Pluto (rev ecc5fe4).
+# "wayland" + "x11" (Erin, 2026-12-13: X11 support with forced
+# client-side decorations — main.rs sets client_decorations(true)
+# and the designer window decorations:false, so the header/tabs
+# render identically on both; winit picks the backend from the
+# session). "xdg-portal" enables libcosmic's own file chooser
+# for Open Folder.
+libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "ecc5fe4164e1c9024b932382d24ea41f24147e75", default-features = false, features = ["wgpu", "tokio", "wayland", "x11", "xdg-portal", "multi-window"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Milestone 4: tokio process/stdio for the rust-analyzer LSP
