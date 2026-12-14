@@ -103,9 +103,29 @@ File/Edit/View menus are real); minimap (the
 pinned text editor exposes no minimap); icon-rail Search / Extensions
 buttons (no search or extensions yet); an Output tab (no separate output
 channel — Terminal is the output). Keyboard shortcuts are
-routed per window: Delete and Ctrl+Z/Y only fire while the designer
+routed per window: designer keys only fire while the designer
 is focused (the event listener carries the window id); F5/F10/F11
 stay global.
+
+**Designer Tier 1 essentials (2026-12-13, Gambas parity):**
+arrow keys nudge 1 unit (Shift = 20-unit grid step), Ctrl+arrows
+resize, Ctrl+A select all (nudge/delete/duplicate/copy/cut act on
+the set; Properties edits the primary), Esc deselects/cancels
+placement, Ctrl+D duplicate, Ctrl+C/X/V copy/cut/paste (internal
+clipboard, +16 offset, fresh unique names, handler stubs not
+copied), PageUp/PageDown z-order forward/backward and
+Ctrl+PageUp/PageDown front/back, Ctrl+L lock (locked controls
+cannot move/resize/delete, padlock shown), undo covers place,
+delete and Properties edits (typing coalesced into one entry),
+alignment guides + snap-to-other-controls while dragging/resizing
+(grid snap first, guide within 6 units wins), form properties
+(W/H/title/bg) when nothing is selected, Fg field + colour
+swatches for Bg/Fg/form bg, Events list in Properties (per-kind
+events, checkmark when the handler exists, click inserts/jumps to
+the stub; non-default events are stub-only until codegen wires
+them), hierarchy/control list in z-order (click selects hidden or
+overlapped controls), Ctrl+S saves from the designer, F4 toggles
+Properties, F6 toggles Toolbox, F12 switches form/code.
 File tabs keep unsaved text when switching (undo history does not survive a
 switch — `EditorContent` is not cloneable).
 
@@ -563,6 +583,24 @@ layout code:
   20-unit grid, off it resizes freely; Ctrl+Z undoes the whole resize
   in one step, Ctrl+Y redoes; same docked and undocked; Save, reopen —
   size persists.
+- **Tier 1 designer check (2026-12-13):** place two controls;
+  arrows nudge 1, Shift+arrows 20, Ctrl+arrows resize; Ctrl+A
+  selects both (borders on both), Esc clears; Ctrl+D duplicates
+  offset with a fresh name; Ctrl+C/V pastes, Ctrl+X cuts;
+  PageUp/PageDown + Ctrl+PageUp/PageDown change overlap order;
+  Ctrl+L locks (padlock shows, drag/resize/Delete/nudge blocked),
+  Ctrl+L again unlocks; delete then Ctrl+Z restores; type in a
+  Properties field then one Ctrl+Z undoes the typing run; drag a
+  control near another's edge/centre — guide line shows and it
+  snaps (grid snap on and off); resize an edge toward another
+  control — snaps with guide; Esc, then edit form Title/W/H/Bg in
+  Properties (canvas title strip + background follow, controls
+  stay inside a shrunk form); Bg/Fg swatches + hex fields work;
+  Events list shows checkmarks for existing handlers and inserts
+  missing stubs; hierarchy list selects a hidden/overlapped
+  control; Ctrl+S saves while designer focused; F4/F6 hide/show
+  Properties/Toolbox; F12 flips designer/code. Same docked and
+  undocked.
 - **Drag check (v3 fix):** drag a control across the form — it must stay under the cursor with no jump on the first move. (Was: `CursorMoved` carried window-absolute coordinates into the canvas-relative mapping, so a drag jumped by bounds.x/scale right and bounds.y/scale down.) Click-to-place a control — it must land where clicked.
 
 ## Layout

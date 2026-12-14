@@ -211,6 +211,34 @@ impl ControlKind {
             ControlKind::Frame => "Frame",
         }
     }
+
+    /// Events the Properties Events list offers for this kind
+    /// (Tier 1, 2026-12-13), Gambas-style names. The first is
+    /// the default event (double-click target, wired by
+    /// codegen for kinds that emit a message); the rest
+    /// insert a handler stub named `<control>_<event>` —
+    /// generated code does not call those yet, same honesty
+    /// rule as the KDE/GNOME templates.
+    pub fn events(self) -> &'static [&'static str] {
+        match self {
+            ControlKind::Button => &["Click", "MouseEnter", "MouseLeave"],
+            ControlKind::Label => &["Click", "MouseEnter", "MouseLeave"],
+            ControlKind::TextBox | ControlKind::SearchBox => {
+                &["Change", "Activate", "KeyPress", "GotFocus", "LostFocus"]
+            }
+            ControlKind::CheckBox | ControlKind::Toggler => &["Toggle", "Click"],
+            ControlKind::Slider | ControlKind::SpinBox => &["Change", "Click"],
+            ControlKind::Dropdown | ControlKind::RadioGroup | ControlKind::ListBox => {
+                &["Change", "Click", "Activate"]
+            }
+            ControlKind::Tabs => &["Change", "Click"],
+            ControlKind::Panel | ControlKind::Frame | ControlKind::ScrollArea => {
+                &["Click", "MouseEnter", "MouseLeave"]
+            }
+            ControlKind::ProgressBar | ControlKind::Spinner | ControlKind::Divider => &["Click"],
+            ControlKind::Image => &["Click", "MouseEnter", "MouseLeave"],
+        }
+    }
 }
 
 /// One control placed on a form.
@@ -265,6 +293,12 @@ pub struct Control {
     /// or absolute. Empty means no image chosen yet.
     #[serde(default)]
     pub path: String,
+    /// Designer lock (Tier 1, 2026-12-13): a locked control
+    /// cannot be moved, resized or deleted in the designer
+    /// until unlocked. Designer-only state — generated code
+    /// ignores it. `serde(default)` so older forms load.
+    #[serde(default)]
+    pub locked: bool,
 }
 
 fn default_max() -> f64 {
@@ -314,6 +348,7 @@ impl Control {
             selected: 0,
             checked: false,
             path: String::new(),
+            locked: false,
         }
     }
 
@@ -389,6 +424,13 @@ pub struct Form {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    /// Window title shown in the designer title strip and
+    /// generated program header. Empty = fall back to `name`.
+    #[serde(default)]
+    pub title: String,
+    /// Form background `#RRGGBB`. Empty = theme canvas colour.
+    #[serde(default)]
+    pub bg: String,
     pub controls: Vec<Control>,
     /// Next control number, so names stay unique even after deletes.
     #[serde(default)]
@@ -401,6 +443,8 @@ impl Form {
             name: name.into(),
             width,
             height,
+            title: String::new(),
+            bg: String::new(),
             controls: Vec::new(),
             next_id: 1,
         }
@@ -488,6 +532,125 @@ impl Form {
         } else {
             false
         }
+    }
+
+    /// Title to display: authored title, else the form name.
+    pub fn display_title(&self) -> &str {
+        if self.title.trim().is_empty() {
+            &self.name
+        } else {
+            &self.title
+        }
+    }
+
+    /// A name based on `base` that no control uses yet:
+    /// `Button1` -> `Button2`, `Save` -> `Save2`, then 3, 4…
+    /// (duplicate/paste naming, Tier 1). The trailing number
+    /// of `base` is incremented when present so copies of
+    /// `Button1` do not become `Button12`.
+    pub fn unique_name_like(&self, base: &str) -> String {
+        let stem_end = base.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let stem = if stem_end == 0 {
+            base
+        } else {
+            &base[..stem_end]
+        };
+        let mut n: u32 = base[stem_end..].parse().unwrap_or(1);
+        loop {
+            n += 1;
+            let candidate = format!("{stem}{n}");
+            if !self.controls.iter().any(|c| c.name == candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    /// Duplicate a control (Ctrl+D): copy offset by
+    /// (+16, +16) clamped inside the form, fresh id and
+    /// unique name, unlocked (a copy you cannot move would
+    /// be a trap). Handler stubs are NOT duplicated — the
+    /// copy's name differs, so its handler is its own
+    /// `<copy>_click`, created on double-click/Events.
+    /// Returns the new control's id.
+    pub fn duplicate_control(&mut self, id: &str) -> Option<String> {
+        let source = self.control(id)?.clone();
+        Some(self.insert_copy(source, 16, 16))
+    }
+
+    /// Paste copies of `sources` (internal clipboard),
+    /// offset by (+16, +16) from their copied positions,
+    /// fresh ids/names, unlocked. Returns the new ids in
+    /// source order (z-order preserved: later sources land
+    /// on top, as copied).
+    pub fn paste_controls(&mut self, sources: &[Control]) -> Vec<String> {
+        sources
+            .iter()
+            .map(|source| self.insert_copy(source.clone(), 16, 16))
+            .collect()
+    }
+
+    fn insert_copy(&mut self, mut copy: Control, dx: i32, dy: i32) -> String {
+        copy.name = self.unique_name_like(&copy.name.clone());
+        copy.id = format!("c{}", self.next_id);
+        self.next_id += 1;
+        copy.locked = false;
+        copy.x = (copy.x + dx).clamp(0, self.width.saturating_sub(copy.w.min(self.width)) as i32);
+        copy.y = (copy.y + dy).clamp(
+            0,
+            self.height.saturating_sub(copy.h.min(self.height)) as i32,
+        );
+        let id = copy.id.clone();
+        self.controls.push(copy);
+        id
+    }
+
+    /// Z-order operations (Tier 1). Controls paint in Vec
+    /// order, so later = on top. Each returns whether the
+    /// order actually changed.
+    pub fn bring_to_front(&mut self, id: &str) -> bool {
+        let Some(pos) = self.controls.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        if pos + 1 == self.controls.len() {
+            return false;
+        }
+        let control = self.controls.remove(pos);
+        self.controls.push(control);
+        true
+    }
+
+    pub fn send_to_back(&mut self, id: &str) -> bool {
+        let Some(pos) = self.controls.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        if pos == 0 {
+            return false;
+        }
+        let control = self.controls.remove(pos);
+        self.controls.insert(0, control);
+        true
+    }
+
+    pub fn bring_forward(&mut self, id: &str) -> bool {
+        let Some(pos) = self.controls.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        if pos + 1 >= self.controls.len() {
+            return false;
+        }
+        self.controls.swap(pos, pos + 1);
+        true
+    }
+
+    pub fn send_backward(&mut self, id: &str) -> bool {
+        let Some(pos) = self.controls.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        if pos == 0 {
+            return false;
+        }
+        self.controls.swap(pos, pos - 1);
+        true
     }
 
     /// Rename a control; fails when the name is taken or empty.
@@ -758,6 +921,68 @@ mod tests {
         let c = &f.controls[0];
         assert_eq!((c.min, c.max, c.step, c.value), (0.0, 100.0, 1.0, 0.0));
         assert!(c.items.is_empty() && !c.checked && c.path.is_empty());
+    }
+
+    #[test]
+    fn duplicate_and_paste_get_unique_names_offset_and_unlocked() {
+        let mut f = Form::new("FMain", 640, 480);
+        let id = f.add_control(ControlKind::Button, 100, 100).id.clone();
+        f.control_mut(&id).unwrap().locked = true;
+        let copy_id = f.duplicate_control(&id).unwrap();
+        let copy = f.control(&copy_id).unwrap();
+        assert_eq!(copy.name, "Button2");
+        assert_eq!((copy.x, copy.y), (116, 116));
+        assert!(!copy.locked, "copies are unlocked");
+        assert_ne!(copy.id, id);
+        // Duplicate again: next free number, no collision.
+        let copy2 = f.duplicate_control(&id).unwrap();
+        assert_eq!(f.control(&copy2).unwrap().name, "Button3");
+        // Paste preserves order and renames custom names.
+        f.rename_control(&id, "Save").unwrap();
+        let sources = vec![
+            f.control(&id).unwrap().clone(),
+            f.control(&copy_id).unwrap().clone(),
+        ];
+        let pasted = f.paste_controls(&sources);
+        assert_eq!(f.control(&pasted[0]).unwrap().name, "Save2");
+        assert_eq!(f.control(&pasted[1]).unwrap().name, "Button4");
+        assert!(f.validate().is_ok());
+        assert!(f.duplicate_control("nope").is_none());
+    }
+
+    #[test]
+    fn z_order_operations_move_in_vec_order() {
+        let mut f = Form::new("FMain", 640, 480);
+        let a = f.add_control(ControlKind::Button, 0, 0).id.clone();
+        let b = f.add_control(ControlKind::Label, 0, 40).id.clone();
+        let c = f.add_control(ControlKind::TextBox, 0, 80).id.clone();
+        let order = |f: &Form| f.controls.iter().map(|x| x.id.clone()).collect::<Vec<_>>();
+        assert!(f.bring_forward(&a));
+        assert_eq!(order(&f), vec![b.clone(), a.clone(), c.clone()]);
+        assert!(f.bring_to_front(&b));
+        assert_eq!(order(&f), vec![a.clone(), c.clone(), b.clone()]);
+        assert!(!f.bring_to_front(&b), "already front");
+        assert!(!f.bring_forward(&b));
+        assert!(f.send_backward(&b));
+        assert_eq!(order(&f), vec![a.clone(), b.clone(), c.clone()]);
+        assert!(f.send_to_back(&c));
+        assert_eq!(order(&f), vec![c, a.clone(), b]);
+        assert!(!f.send_to_back(&order(&f)[0].clone()));
+        assert!(!f.bring_to_front("nope"));
+    }
+
+    #[test]
+    fn form_title_bg_and_locked_default_in_old_json() {
+        let json = r##"{"name":"FMain","width":640,"height":480,"controls":[],"next_id":1}"##;
+        let f = Form::from_json(json).unwrap();
+        assert_eq!(f.display_title(), "FMain");
+        assert!(f.bg.is_empty());
+        let mut f = f;
+        f.title = "Hello".into();
+        assert_eq!(f.display_title(), "Hello");
+        for kind in ControlKind::ALL {
+            assert!(!kind.events().is_empty(), "{kind:?} has events");
+        }
     }
 
     #[test]

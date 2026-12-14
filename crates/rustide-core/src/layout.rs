@@ -397,6 +397,210 @@ pub fn resize_rect(
     )
 }
 
+/// Arrow-key nudge (Tier 1, Gambas bindings): move a rect
+/// by `(dx, dy)`, clamped whole-inside the form like
+/// drag-move. Returns the new top-left.
+pub fn nudge_rect(
+    rect: (i32, i32, u32, u32),
+    dx: i32,
+    dy: i32,
+    form_w: u32,
+    form_h: u32,
+) -> (i32, i32) {
+    (
+        (rect.0 + dx).clamp(0, form_w.saturating_sub(rect.2.min(form_w)) as i32),
+        (rect.1 + dy).clamp(0, form_h.saturating_sub(rect.3.min(form_h)) as i32),
+    )
+}
+
+/// Ctrl+arrow resize (Tier 1, Gambas bindings): Right/Down
+/// grow width/height, Left/Up shrink, by `(dw, dh)` signed
+/// deltas. Minimum size and form bounds match
+/// [`resize_rect`]; origin never moves.
+pub fn resize_by_key(
+    rect: (i32, i32, u32, u32),
+    dw: i32,
+    dh: i32,
+    form_w: u32,
+    form_h: u32,
+) -> (i32, i32, u32, u32) {
+    let max_w = form_w.saturating_sub(rect.0.max(0) as u32).max(1);
+    let max_h = form_h.saturating_sub(rect.1.max(0) as u32).max(1);
+    let w = (rect.2 as i32 + dw).clamp(MIN_CONTROL_W.min(max_w) as i32, max_w as i32);
+    let h = (rect.3 as i32 + dh).clamp(MIN_CONTROL_H.min(max_h) as i32, max_h as i32);
+    (rect.0, rect.1, w as u32, h as u32)
+}
+
+/// One alignment guide line (Tier 1, Mockup Maker
+/// pattern): vertical guides sit at a form-space x,
+/// horizontal at a y. Drawn across the form while a
+/// drag/resize is snapped to it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Guide {
+    pub vertical: bool,
+    pub position: f32,
+}
+
+/// Snap targets on each axis: every other control's
+/// left/centre/right (top/centre/bottom) plus the form's
+/// edges and centre.
+fn guide_targets(
+    others: &[(i32, i32, u32, u32)],
+    form_w: u32,
+    form_h: u32,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut xs = vec![0.0, form_w as f32 / 2.0, form_w as f32];
+    let mut ys = vec![0.0, form_h as f32 / 2.0, form_h as f32];
+    for &(x, y, w, h) in others {
+        xs.extend([x as f32, x as f32 + w as f32 / 2.0, (x + w as i32) as f32]);
+        ys.extend([y as f32, y as f32 + h as f32 / 2.0, (y + h as i32) as f32]);
+    }
+    (xs, ys)
+}
+
+/// Best snap delta for a set of moving anchor positions
+/// against targets: smallest |delta| within `threshold`,
+/// with the target it lands on.
+fn best_snap(anchors: &[f32], targets: &[f32], threshold: f32) -> Option<(f32, f32)> {
+    let mut best: Option<(f32, f32)> = None;
+    for &anchor in anchors {
+        for &target in targets {
+            let delta = target - anchor;
+            if delta.abs() <= threshold
+                && best.is_none_or(|(best_delta, _)| delta.abs() < best_delta.abs())
+            {
+                best = Some((delta, target));
+            }
+        }
+    }
+    best
+}
+
+/// Snap a proposed move position to other controls /
+/// form centre+edges (Tier 1). The moving control's
+/// left/centre/right (top/centre/bottom) are anchors.
+/// Returns the adjusted top-left and the guides to draw.
+/// Grid snap runs first in the app; a guide within
+/// threshold wins over the grid position.
+pub fn snap_move_to_guides(
+    proposed: (f32, f32),
+    size: (u32, u32),
+    others: &[(i32, i32, u32, u32)],
+    form_w: u32,
+    form_h: u32,
+    threshold: f32,
+) -> ((f32, f32), Vec<Guide>) {
+    let (xs, ys) = guide_targets(others, form_w, form_h);
+    let (mut x, mut y) = proposed;
+    let mut guides = Vec::new();
+    let anchors_x = [x, x + size.0 as f32 / 2.0, x + size.0 as f32];
+    if let Some((delta, target)) = best_snap(&anchors_x, &xs, threshold) {
+        x += delta;
+        guides.push(Guide {
+            vertical: true,
+            position: target,
+        });
+    }
+    let anchors_y = [y, y + size.1 as f32 / 2.0, y + size.1 as f32];
+    if let Some((delta, target)) = best_snap(&anchors_y, &ys, threshold) {
+        y += delta;
+        guides.push(Guide {
+            vertical: false,
+            position: target,
+        });
+    }
+    ((x, y), guides)
+}
+
+/// Snap a resize's moving edge(s) to other controls /
+/// form centre+edges (Tier 1). `rect` is the proposed
+/// rect from [`resize_rect`]; only edges the handle moves
+/// snap, anchored edges never move, minimum size and form
+/// bounds still win. Returns the adjusted rect + guides.
+#[allow(clippy::too_many_arguments)]
+pub fn snap_resize_to_guides(
+    rect: (i32, i32, u32, u32),
+    handle: ResizeHandle,
+    others: &[(i32, i32, u32, u32)],
+    form_w: u32,
+    form_h: u32,
+    threshold: f32,
+) -> ((i32, i32, u32, u32), Vec<Guide>) {
+    let (xs, ys) = guide_targets(others, form_w, form_h);
+    let (mut left, mut top) = (rect.0 as f32, rect.1 as f32);
+    let (mut right, mut bottom) = (left + rect.2 as f32, top + rect.3 as f32);
+    let mut guides = Vec::new();
+    if handle.moves_right() {
+        if let Some((delta, target)) = best_snap(&[right], &xs, threshold) {
+            let snapped = (right + delta).clamp(
+                left + MIN_CONTROL_W as f32,
+                (form_w as f32).max(left + MIN_CONTROL_W as f32),
+            );
+            if (snapped - target).abs() < 0.01 {
+                guides.push(Guide {
+                    vertical: true,
+                    position: target,
+                });
+            }
+            right = snapped;
+        }
+    }
+    if handle.moves_left() {
+        if let Some((delta, target)) = best_snap(&[left], &xs, threshold) {
+            let snapped = (left + delta).clamp(
+                0.0_f32.min(right - MIN_CONTROL_W as f32),
+                right - MIN_CONTROL_W as f32,
+            );
+            if (snapped - target).abs() < 0.01 {
+                guides.push(Guide {
+                    vertical: true,
+                    position: target,
+                });
+            }
+            left = snapped;
+        }
+    }
+    if handle.moves_bottom() {
+        if let Some((delta, target)) = best_snap(&[bottom], &ys, threshold) {
+            let snapped = (bottom + delta).clamp(
+                top + MIN_CONTROL_H as f32,
+                (form_h as f32).max(top + MIN_CONTROL_H as f32),
+            );
+            if (snapped - target).abs() < 0.01 {
+                guides.push(Guide {
+                    vertical: false,
+                    position: target,
+                });
+            }
+            bottom = snapped;
+        }
+    }
+    if handle.moves_top() {
+        if let Some((delta, target)) = best_snap(&[top], &ys, threshold) {
+            let snapped = (top + delta).clamp(
+                0.0_f32.min(bottom - MIN_CONTROL_H as f32),
+                bottom - MIN_CONTROL_H as f32,
+            );
+            if (snapped - target).abs() < 0.01 {
+                guides.push(Guide {
+                    vertical: false,
+                    position: target,
+                });
+            }
+            top = snapped;
+        }
+    }
+    (
+        (
+            left.round() as i32,
+            top.round() as i32,
+            (right - left).round().max(1.0) as u32,
+            (bottom - top).round().max(1.0) as u32,
+        ),
+        guides,
+    )
+}
+
 /// "1 control" / "N controls" (and the same for any singular/plural
 /// pair) — the Properties panel used to say "1 controls".
 pub fn plural(count: usize, singular: &str, plural: &str) -> String {
@@ -889,6 +1093,85 @@ mod tests {
             ),
             (0, 0, 220, 116)
         );
+    }
+
+    #[test]
+    fn nudge_and_resize_by_key_clamp() {
+        let rect = (100, 80, 120, 36);
+        assert_eq!(nudge_rect(rect, 1, 0, 640, 480), (101, 80));
+        assert_eq!(nudge_rect(rect, 0, -20, 640, 480), (100, 60));
+        assert_eq!(nudge_rect(rect, 9999, 9999, 640, 480), (520, 444));
+        assert_eq!(nudge_rect(rect, -9999, -9999, 640, 480), (0, 0));
+        assert_eq!(resize_by_key(rect, 20, 0, 640, 480), (100, 80, 140, 36));
+        assert_eq!(resize_by_key(rect, -20, -20, 640, 480), (100, 80, 100, 16));
+        assert_eq!(
+            resize_by_key(rect, -9999, -9999, 640, 480),
+            (100, 80, MIN_CONTROL_W, MIN_CONTROL_H)
+        );
+        assert_eq!(
+            resize_by_key(rect, 9999, 9999, 640, 480),
+            (100, 80, 540, 400)
+        );
+    }
+
+    #[test]
+    fn guide_snap_move_edges_centres_and_form_centre() {
+        let others = [(100, 80, 120, 36)]; // x 100/160/220, y 80/98/116
+                                           // Left edge 3 units from other's left: snaps, guide at 100.
+        let ((x, y), guides) =
+            snap_move_to_guides((103.0, 300.0), (120, 36), &others, 640, 480, 6.0);
+        assert_eq!((x, y), (100.0, 300.0));
+        assert_eq!(
+            guides,
+            vec![Guide {
+                vertical: true,
+                position: 100.0
+            }]
+        );
+        // Centre-to-centre: proposed centre 163 vs target 160.
+        let ((x, _), guides) = snap_move_to_guides((103.0, 300.0), (120, 36), &[], 640, 480, 6.0);
+        assert_eq!(x, 103.0, "no target in range without others");
+        assert!(guides.is_empty());
+        // Form centre: control centre near 320 snaps.
+        let ((x, y), guides) = snap_move_to_guides((263.0, 224.0), (120, 36), &[], 640, 480, 6.0);
+        assert_eq!((x, y), (260.0, 222.0));
+        assert_eq!(guides.len(), 2);
+        // Beyond threshold: untouched.
+        let ((x, y), guides) =
+            snap_move_to_guides((120.0, 300.0), (120, 36), &others, 640, 480, 6.0);
+        assert_eq!((x, y), (120.0, 300.0));
+        assert!(guides.is_empty());
+    }
+
+    #[test]
+    fn guide_snap_resize_moving_edge_only() {
+        let others = [(300, 80, 120, 36)]; // left edge 300
+                                           // Right edge proposed 296 snaps to 300.
+        let (rect, guides) =
+            snap_resize_to_guides((100, 80, 196, 36), ResizeHandle::E, &others, 640, 480, 6.0);
+        assert_eq!(rect, (100, 80, 200, 36));
+        assert_eq!(guides.len(), 1);
+        // Anchored left edge never snaps/moves on E resize.
+        let (rect, _) = snap_resize_to_guides(
+            (103, 80, 120, 36),
+            ResizeHandle::E,
+            &[(100, 200, 50, 50)],
+            640,
+            480,
+            6.0,
+        );
+        assert_eq!(rect.0, 103);
+        // W handle: left edge snaps, right anchored.
+        let (rect, guides) = snap_resize_to_guides(
+            (224, 80, 96, 36),
+            ResizeHandle::W,
+            &[(100, 80, 120, 36)],
+            640,
+            480,
+            6.0,
+        );
+        assert_eq!(rect, (220, 80, 100, 36));
+        assert_eq!(guides[0].position, 220.0);
     }
 
     #[test]

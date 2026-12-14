@@ -62,8 +62,9 @@ use rustide_core::i18n::{self, Catalog};
 use rustide_core::icon::{self, IconImage, Rgba, ICON_SIZES};
 use rustide_core::layout::{
     canvas_to_form, canvas_transform, clamp_rect_to, clip_rect_to_bounds, control_rect, form_rect,
-    plural, resize_handle_at, resize_rect, snap_value, truncate_middle, window_to_form,
-    ResizeHandle, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
+    nudge_rect, plural, resize_by_key, resize_handle_at, resize_rect, snap_move_to_guides,
+    snap_resize_to_guides, snap_value, truncate_middle, window_to_form, Guide, ResizeHandle,
+    SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
 };
 use rustide_core::mcp::{self, McpClient, McpServerConfig, McpTool};
 use rustide_core::outline::{fn_at_line, outline_items, OutlineItem};
@@ -1122,6 +1123,15 @@ struct EditorSnapshot {
     column: usize,
 }
 
+/// Z-order operation for the selected control(s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZOrder {
+    Front,
+    Back,
+    Forward,
+    Backward,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Poll,
@@ -1537,6 +1547,15 @@ pub enum Message {
     FormRedo,
     CanvasDoubleClick(String),
     DeleteSelected,
+    // Tier 1 designer essentials (2026-12-13): duplicate /
+    // clipboard / z-order / lock, also on Ctrl+D/C/X/V,
+    // PageUp/PageDown and Ctrl+L in the designer.
+    DuplicateSelected,
+    CopySelected,
+    CutSelected,
+    PasteControls,
+    ZOrderSelected(ZOrder),
+    ToggleLockSelected,
     /// Generate a complete libcosmic program from the open form
     /// into `src/bin/<form>.rs` in the open project.
     GenerateFormProgram,
@@ -1562,6 +1581,17 @@ pub enum Message {
     PropSelectedChanged(String),
     PropCheckedToggled(bool),
     PropPathChanged(String),
+    // Tier 1 stage 3: Fg + colour swatches, form
+    // properties (nothing selected), Events list.
+    PropFgChanged(String),
+    PropSwatchBg(String),
+    PropSwatchFg(String),
+    FormTitleChanged(String),
+    FormWChanged(String),
+    FormHChanged(String),
+    FormBgChanged(String),
+    FormSwatchBg(String),
+    PropEventClicked(String),
     // Flex canvas (v5 Milestone 2): click-to-select and live
     // inspector edits on the in-memory FormSchema. Milestone 3
     // routes those edits through CommandHistory and debounced
@@ -1623,6 +1653,12 @@ pub enum Message {
 struct FormCanvasData {
     form: Form,
     selected: Option<String>,
+    /// Multi-selection set (Tier 1 Ctrl+A); borders draw
+    /// for every member, resize handles only for a single
+    /// unlocked primary.
+    selected_set: Vec<String>,
+    /// Active alignment guides while dragging/resizing.
+    guides: Vec<Guide>,
     pending: Option<ControlKind>,
     /// Active theme palette: canvas chrome (form bg, grid,
     /// title strip, borders) follows it; authored control
@@ -1680,12 +1716,15 @@ impl FormCanvasData {
     /// The selected control's rect, when it is visible
     /// (handles are drawn and grabbed only then).
     fn selected_rect(&self) -> Option<(i32, i32, u32, u32)> {
+        if self.selected_set.len() > 1 {
+            return None;
+        }
         let id = self.selected.as_ref()?;
         let c = self
             .form
             .controls
             .iter()
-            .find(|c| &c.id == id && c.visible)?;
+            .find(|c| &c.id == id && c.visible && !c.locked)?;
         Some((c.x, c.y, c.w, c.h))
     }
 
@@ -1868,7 +1907,11 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
         // dark grid/name tags, never white-on-off-white).
         frame.fill(
             &Path::rectangle(Point::new(fx, fy), Size::new(fw, fh)),
-            Fill::from(hex_color(self.palette.canvas_background)),
+            Fill::from(hex_color(if self.form.bg.trim().is_empty() {
+                self.palette.canvas_background
+            } else {
+                self.form.bg.as_str()
+            })),
         );
         // Dotted grid (UI restyle round): the mockup's designer
         // canvas has a dotted grid. Dots every 20 form units,
@@ -1902,7 +1945,7 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 Fill::from(hex_color(self.palette.canvas_title_background)),
             );
             frame.fill_text(Text {
-                content: self.form.name.clone(),
+                content: self.form.display_title().to_string(),
                 position: Point::new(fx + 8.0 * scale, fy + bar_h / 2.0),
                 color: hex_color(self.palette.canvas_title_text),
                 size: (12.0 * scale).max(7.0).into(),
@@ -2376,7 +2419,7 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                     frame.fill(&rect, Fill::from(hex_color(&c.bg)));
                 }
             }
-            let border = if Some(&c.id) == self.selected.as_ref() {
+            let border = if self.selected_set.contains(&c.id) {
                 Stroke::default()
                     .with_color(hex_color(self.palette.selection))
                     .with_width(2.5)
@@ -2433,6 +2476,39 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                     align_y: alignment::Vertical::Bottom,
                     ..Default::default()
                 });
+            }
+        }
+        // Alignment guides (Tier 1): accent lines across
+        // the form at the snapped edge/centre.
+        for guide in &self.guides {
+            let colour = hex_color(self.palette.highlight);
+            if guide.vertical {
+                let gx = t.ox + guide.position * scale;
+                canvas_line(&mut frame, gx, fy, gx, fy + fh, colour, 1.5);
+            } else {
+                let gy = t.oy + guide.position * scale;
+                canvas_line(&mut frame, fx, gy, fx + fw, gy, colour, 1.5);
+            }
+        }
+        // Lock indicators (Tier 1): padlock at the top-right
+        // of every locked visible control.
+        for c in &self.form.controls {
+            if !c.visible || !c.locked {
+                continue;
+            }
+            if let Some((x, y, w, _h)) = clamp_rect_to(
+                control_rect(t, c.x as f32, c.y as f32, c.w as f32, c.h as f32),
+                (fx, fy, fw, fh),
+            ) {
+                canvas_text(
+                    &mut frame,
+                    "🔒".to_string(),
+                    x + w - 10.0,
+                    y + 10.0,
+                    12.0,
+                    hex_color(self.palette.highlight),
+                    alignment::Horizontal::Center,
+                );
             }
         }
         // Resize handles on the selected control (Mockup
@@ -2776,6 +2852,24 @@ pub struct App {
     form_path: Option<PathBuf>,
     form_dirty: bool,
     selected_control: Option<String>,
+    /// Minimal multi-selection (Tier 1): Ctrl+A selects
+    /// every control for nudge/delete/duplicate/copy/cut;
+    /// `selected_control` stays the primary (Properties,
+    /// resize handles). Clicking one control resets to
+    /// single-select. Full multi-select align/distribute
+    /// is Tier 2.
+    selected_controls: Vec<String>,
+    /// Internal control clipboard (Ctrl+C/X/V): copies of
+    /// controls, pasted with fresh ids/names. Not the
+    /// system clipboard — controls are form data, not text.
+    control_clipboard: Vec<Control>,
+    /// Properties-edit undo coalescing: (field key, when
+    /// the undo snapshot was taken). Edits to the same
+    /// field within 1.2 s share one undo entry (Mockup
+    /// Maker snapshotOnce pattern), not one per keystroke.
+    prop_coalesce: Option<(String, Instant)>,
+    /// Alignment guides shown during drag/resize (Tier 1).
+    designer_guides: Vec<Guide>,
     toolbox_pending: Option<ControlKind>,
     /// Flat-form undo/redo: whole-form snapshots (Mockup
     /// Maker pattern, cap 80), tagged with the form path so
@@ -6098,7 +6192,7 @@ impl App {
         self.form = None;
         self.form_path = None;
         self.form_dirty = false;
-        self.selected_control = None;
+        self.clear_selection();
         // Open the first form, if any.
         let form_file = self
             .tree
@@ -6162,7 +6256,7 @@ impl App {
                     self.form = Some(form);
                     self.form_path = Some(path.clone());
                     self.form_dirty = false;
-                    self.selected_control = None;
+                    self.clear_selection();
                     // Register the designer tab (once) and show
                     // it: the tab row lists every form opened
                     // this session, in order.
@@ -6300,6 +6394,26 @@ impl App {
             || self.import_error.is_some()
             || self.show_save_as_fallback;
         match key {
+            // Tier 1 designer shortcuts: F4 Properties panel,
+            // F6 Toolbox panel (same Settings fields as the
+            // View menu), F12 form <-> code switch.
+            keyboard::Key::Named(keyboard::key::Named::F4) if in_designer => {
+                return self.update(Message::SettingsShowPropertiesToggled(
+                    !self.settings.show_properties,
+                ));
+            }
+            keyboard::Key::Named(keyboard::key::Named::F6) if in_designer => {
+                return self.update(Message::SettingsShowToolboxToggled(
+                    !self.settings.show_toolbox,
+                ));
+            }
+            keyboard::Key::Named(keyboard::key::Named::F12) if !dialog_open => {
+                if in_designer || self.designer_pane_visible() {
+                    self.show_code_pane();
+                } else {
+                    return self.update(Message::ToggleDesignerPane);
+                }
+            }
             // F5 toggles Run/Stop like the button (Joel),
             // except paused at a breakpoint, where F5 is
             // Continue (debugger convention, kept).
@@ -6327,13 +6441,56 @@ impl App {
                 }
             }
             keyboard::Key::Named(keyboard::key::Named::Delete) if in_designer => {
-                if let Some(id) = self.selected_control.take() {
-                    if let Some(form) = &mut self.form {
-                        form.remove_control(&id);
-                        self.form_dirty = true;
-                        self.log(format!("Deleted control {id}."));
-                    }
+                if self.designer_active != DesignerActive::Flex {
+                    self.designer_delete_selected();
                 }
+            }
+            // Tier 1: arrow-key nudge (1 unit, Shift = grid
+            // step), Ctrl+arrows resize (Gambas bindings).
+            // Only Ignored events reach here, so arrows in a
+            // focused Properties field still edit text.
+            keyboard::Key::Named(
+                keyboard::key::Named::ArrowLeft
+                | keyboard::key::Named::ArrowRight
+                | keyboard::key::Named::ArrowUp
+                | keyboard::key::Named::ArrowDown,
+            ) if in_designer
+                && !dialog_open
+                && !self.show_new_dialog
+                && self.designer_active != DesignerActive::Flex =>
+            {
+                let step = if modifiers.shift() {
+                    GRID_SPACING as i32
+                } else {
+                    1
+                };
+                let (dx, dy) = match key {
+                    keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => (-step, 0),
+                    keyboard::Key::Named(keyboard::key::Named::ArrowRight) => (step, 0),
+                    keyboard::Key::Named(keyboard::key::Named::ArrowUp) => (0, -step),
+                    _ => (0, step),
+                };
+                self.designer_nudge(dx, dy, modifiers.command());
+            }
+            // Tier 1 z-order: PageUp/PageDown forward/back,
+            // Ctrl+PageUp/PageDown front/back.
+            keyboard::Key::Named(keyboard::key::Named::PageUp)
+                if in_designer && self.designer_active != DesignerActive::Flex =>
+            {
+                self.designer_z_order(if modifiers.command() {
+                    ZOrder::Front
+                } else {
+                    ZOrder::Forward
+                });
+            }
+            keyboard::Key::Named(keyboard::key::Named::PageDown)
+                if in_designer && self.designer_active != DesignerActive::Flex =>
+            {
+                self.designer_z_order(if modifiers.command() {
+                    ZOrder::Back
+                } else {
+                    ZOrder::Backward
+                });
             }
             // New Project wizard: Escape cancels with no side
             // effects; arrow keys move the card selection in
@@ -6383,6 +6540,14 @@ impl App {
             {
                 return self.update(Message::FindClose);
             }
+            // Tier 1: Escape deselects (and cancels a pending
+            // toolbox placement) in the designer.
+            keyboard::Key::Named(keyboard::key::Named::Escape)
+                if in_designer && self.designer_active != DesignerActive::Flex =>
+            {
+                self.toolbox_pending = None;
+                self.clear_selection();
+            }
             // Find bar: Enter next, Shift+Enter previous. The
             // find input has no on_submit, so Enter arrives
             // here Ignored; Enter in the editor is Captured
@@ -6397,13 +6562,40 @@ impl App {
                 });
             }
             keyboard::Key::Character(c) if modifiers.command() && in_designer => {
+                // Ctrl+S saves from the designer too (Tier 1;
+                // it was dead while the designer was focused).
+                if c.as_str() == "s" && !modifiers.shift() {
+                    return self.update(Message::Save);
+                }
                 // Undo/redo in the designer: flex history on
                 // the Flex tab, flat-form snapshots otherwise.
                 if self.designer_active != DesignerActive::Flex {
-                    if c.as_str() == "z" && !modifiers.shift() {
-                        self.form_undo_redo(true);
-                    } else if c.as_str() == "z" || c.as_str() == "y" {
-                        self.form_undo_redo(false);
+                    match (c.as_str(), modifiers.shift()) {
+                        ("z", false) => self.form_undo_redo(true),
+                        ("z", true) | ("y", false) => self.form_undo_redo(false),
+                        // Tier 1: select-all / duplicate /
+                        // clipboard / lock. Only Ignored
+                        // events reach here, so Ctrl+A/C/X/V
+                        // inside a Properties field still
+                        // edit that field's text.
+                        ("a", false) => {
+                            if let Some(form) = &self.form {
+                                self.selected_controls =
+                                    form.controls.iter().map(|c| c.id.clone()).collect();
+                                self.selected_control = self.selected_controls.last().cloned();
+                                self.prop_coalesce = None;
+                                self.log(format!(
+                                    "Selected all {} controls.",
+                                    self.selected_controls.len()
+                                ));
+                            }
+                        }
+                        ("d", false) => self.designer_duplicate_selected(),
+                        ("c", false) => self.designer_copy_selected(false),
+                        ("x", false) => self.designer_copy_selected(true),
+                        ("v", false) => self.designer_paste_controls(),
+                        ("l", false) => self.designer_toggle_lock(),
+                        _ => {}
                     }
                 } else if self.designer_active == DesignerActive::Flex {
                     let changed = if c.as_str() == "z" && !modifiers.shift() {
@@ -6970,6 +7162,275 @@ impl App {
         }
     }
 
+    // --- Tier 1 designer essentials (2026-12-13) ---
+
+    /// Single-select: primary + set both become `id`.
+    fn set_selection(&mut self, id: Option<String>) {
+        self.selected_controls = id.iter().cloned().collect();
+        self.selected_control = id;
+        self.prop_coalesce = None;
+    }
+
+    fn clear_selection(&mut self) {
+        self.set_selection(None);
+    }
+
+    /// Ids the group operations (nudge/delete/duplicate/
+    /// copy/cut) act on: the multi-selection set, falling
+    /// back to the primary for older single-select paths.
+    fn selection_ids(&self) -> Vec<String> {
+        if !self.selected_controls.is_empty() {
+            self.selected_controls.clone()
+        } else {
+            self.selected_control.iter().cloned().collect()
+        }
+    }
+
+    /// Push a pre-change form snapshot as one undo entry.
+    fn push_form_undo(&mut self, before: Form) {
+        self.form_undo_stack.push((self.form_path.clone(), before));
+        if self.form_undo_stack.len() > 80 {
+            self.form_undo_stack.remove(0);
+        }
+        self.form_redo_stack.clear();
+        self.form_dirty = true;
+    }
+
+    /// Snapshot before a Properties edit, coalesced: same
+    /// field (key includes the control id) edited again
+    /// within 1.2 s shares the entry already pushed, so
+    /// typing a name is one undo step, not one per key.
+    fn prop_edit_begin(&mut self, field: &str) {
+        let key = format!(
+            "{field}:{}:{}",
+            self.form_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            self.selected_control.as_deref().unwrap_or("-")
+        );
+        if let Some((last_key, when)) = &self.prop_coalesce {
+            if *last_key == key && when.elapsed() < Duration::from_millis(1200) {
+                return;
+            }
+        }
+        if let Some(form) = self.form.clone() {
+            self.push_form_undo(form);
+        }
+        self.prop_coalesce = Some((key, Instant::now()));
+    }
+
+    /// Snapshot before a discrete edit (toggle, swatch):
+    /// always its own undo entry.
+    fn discrete_edit_begin(&mut self) {
+        self.prop_coalesce = None;
+        if let Some(form) = self.form.clone() {
+            self.push_form_undo(form);
+        }
+    }
+
+    /// Delete the selection (Delete key / button). Locked
+    /// controls survive and stay selected; one undo entry
+    /// for the whole delete (the scariest Tier 1 gap).
+    fn designer_delete_selected(&mut self) {
+        let ids = self.selection_ids();
+        let Some(before) = self.form.clone() else {
+            return;
+        };
+        let mut deleted = 0;
+        let mut kept_locked: Vec<String> = Vec::new();
+        if let Some(form) = &mut self.form {
+            for id in &ids {
+                match form.control(id) {
+                    Some(c) if c.locked => kept_locked.push(id.clone()),
+                    Some(_) => {
+                        form.remove_control(id);
+                        deleted += 1;
+                    }
+                    None => {}
+                }
+            }
+        }
+        if deleted > 0 {
+            self.push_form_undo(before);
+            self.log(format!(
+                "Deleted {} {}.",
+                deleted,
+                plural(deleted, "control", "controls")
+            ));
+        }
+        if !kept_locked.is_empty() {
+            self.log("Locked controls were not deleted — unlock first (Ctrl+L).");
+        }
+        self.selected_controls = kept_locked;
+        self.selected_control = self.selected_controls.first().cloned();
+        self.prop_coalesce = None;
+    }
+
+    fn designer_duplicate_selected(&mut self) {
+        let ids = self.selection_ids();
+        let Some(before) = self.form.clone() else {
+            return;
+        };
+        let mut new_ids = Vec::new();
+        if let Some(form) = &mut self.form {
+            for id in &ids {
+                if let Some(new_id) = form.duplicate_control(id) {
+                    new_ids.push(new_id);
+                }
+            }
+        }
+        if new_ids.is_empty() {
+            return;
+        }
+        self.push_form_undo(before);
+        self.selected_control = new_ids.last().cloned();
+        self.selected_controls = new_ids;
+        self.log("Duplicated selection (offset +16,+16, fresh names; handler stubs not copied).");
+    }
+
+    fn designer_copy_selected(&mut self, cut: bool) {
+        let ids = self.selection_ids();
+        let Some(form) = &self.form else { return };
+        let copies: Vec<Control> = ids
+            .iter()
+            .filter_map(|id| form.control(id).cloned())
+            .collect();
+        if copies.is_empty() {
+            return;
+        }
+        let n = copies.len();
+        self.control_clipboard = copies;
+        if cut {
+            // Cut = copy + delete, locked controls stay
+            // (but are still copied).
+            self.designer_delete_selected();
+            self.log(format!("Cut {} {}.", n, plural(n, "control", "controls")));
+        } else {
+            self.log(format!(
+                "Copied {} {} — Ctrl+V pastes.",
+                n,
+                plural(n, "control", "controls")
+            ));
+        }
+    }
+
+    fn designer_paste_controls(&mut self) {
+        if self.control_clipboard.is_empty() {
+            self.log("Nothing to paste — copy a control first (Ctrl+C).");
+            return;
+        }
+        let Some(before) = self.form.clone() else {
+            return;
+        };
+        let sources = self.control_clipboard.clone();
+        let new_ids = match &mut self.form {
+            Some(form) => form.paste_controls(&sources),
+            None => Vec::new(),
+        };
+        if new_ids.is_empty() {
+            return;
+        }
+        self.push_form_undo(before);
+        self.selected_control = new_ids.last().cloned();
+        self.selected_controls = new_ids;
+        self.log("Pasted (offset +16,+16, fresh names, unlocked).");
+    }
+
+    fn designer_z_order(&mut self, op: ZOrder) {
+        // Primary only: z-order of a group is Tier 2
+        // multi-select territory; report says so plainly.
+        let Some(id) = self.selected_control.clone() else {
+            return;
+        };
+        let Some(before) = self.form.clone() else {
+            return;
+        };
+        let changed = match &mut self.form {
+            Some(form) => match op {
+                ZOrder::Front => form.bring_to_front(&id),
+                ZOrder::Back => form.send_to_back(&id),
+                ZOrder::Forward => form.bring_forward(&id),
+                ZOrder::Backward => form.send_backward(&id),
+            },
+            None => false,
+        };
+        if changed {
+            self.push_form_undo(before);
+        }
+    }
+
+    fn designer_toggle_lock(&mut self) {
+        let ids = self.selection_ids();
+        let Some(before) = self.form.clone() else {
+            return;
+        };
+        // Lock all if any is unlocked, else unlock all.
+        let target = ids
+            .iter()
+            .any(|id| before.control(id).is_some_and(|c| !c.locked));
+        let mut changed = false;
+        if let Some(form) = &mut self.form {
+            for id in &ids {
+                if let Some(c) = form.control_mut(id) {
+                    if c.locked != target {
+                        c.locked = target;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.push_form_undo(before);
+            self.log(if target {
+                "Locked selection — move/resize/delete blocked until unlocked."
+            } else {
+                "Unlocked selection."
+            });
+        }
+    }
+
+    /// Arrow-key nudge / Ctrl+arrow resize for the whole
+    /// selection (locked controls skip). Repeated presses
+    /// within 1.2 s coalesce into one undo entry.
+    fn designer_nudge(&mut self, dx: i32, dy: i32, resize: bool) {
+        let ids = self.selection_ids();
+        let Some(before) = self.form.clone() else {
+            return;
+        };
+        if let Some(form) = &mut self.form {
+            let (fw, fh) = (form.width, form.height);
+            for id in &ids {
+                let Some(c) = form.control(id) else { continue };
+                if c.locked {
+                    continue;
+                }
+                let rect = (c.x, c.y, c.w, c.h);
+                if resize {
+                    let r = resize_by_key(rect, dx, dy, fw, fh);
+                    form.resize_control(id, r.0, r.1, r.2, r.3);
+                } else {
+                    let (x, y) = nudge_rect(rect, dx, dy, fw, fh);
+                    form.move_control(id, x, y);
+                }
+            }
+        }
+        if self.form.as_ref() != Some(&before) {
+            // Coalesce a run of nudges into one undo entry.
+            let key = format!("nudge:{}", ids.join(","));
+            let coalesce = self
+                .prop_coalesce
+                .as_ref()
+                .is_some_and(|(k, when)| *k == key && when.elapsed() < Duration::from_millis(1200));
+            if coalesce {
+                self.form_dirty = true;
+            } else {
+                self.push_form_undo(before);
+            }
+            self.prop_coalesce = Some((key, Instant::now()));
+        }
+    }
+
     /// Begin a canvas move/resize gesture: hold a pre-gesture
     /// form clone. It becomes the gesture's single undo entry
     /// only if the gesture actually changes the form
@@ -7008,16 +7469,21 @@ impl App {
             to.push((self.form_path.clone(), current));
         }
         self.form = Some(snapshot);
-        // Keep the selection when the control still exists.
-        if let Some(id) = &self.selected_control {
-            if self
-                .form
-                .as_ref()
-                .is_none_or(|form| form.control(id).is_none())
-            {
-                self.selected_control = None;
-            }
+        // Keep the selection when the controls still exist.
+        if let Some(form) = &self.form {
+            self.selected_controls
+                .retain(|id| form.control(id).is_some());
+        } else {
+            self.selected_controls.clear();
         }
+        if self
+            .selected_control
+            .as_ref()
+            .is_none_or(|id| !self.selected_controls.contains(id))
+        {
+            self.selected_control = self.selected_controls.last().cloned();
+        }
+        self.prop_coalesce = None;
         self.gesture_before = None;
         self.resize_orig = None;
         self.form_dirty = true;
@@ -7038,6 +7504,19 @@ impl App {
     /// Double-click a control: switch to the Code tab and insert its
     /// event stub into src/main.rs if it is missing, cursor on the stub.
     fn open_event_stub(&mut self, control_id: &str) {
+        let event = self
+            .form
+            .as_ref()
+            .and_then(|f| f.control(control_id))
+            .map(|c| codegen::default_event_name(c.kind).to_string());
+        if let Some(event) = event {
+            self.open_event_stub_for(control_id, &event);
+        }
+    }
+
+    /// Events-list click (Tier 1): insert the named
+    /// event's handler stub if missing, jump to it.
+    fn open_event_stub_for(&mut self, control_id: &str, event: &str) {
         let Some(form) = &self.form else { return };
         let Some(control) = form.control(control_id).cloned() else {
             return;
@@ -7052,8 +7531,8 @@ impl App {
                 return;
             }
         }
-        let stub = codegen::event_stub(&control);
-        let fn_name = codegen::stub_fn_name(&control);
+        let stub = codegen::event_stub_for(&control, event);
+        let fn_name = codegen::stub_fn_name_for(&control, event);
         let (text, inserted) =
             codegen::insert_stub_if_missing(&self.editor.text(), &stub, &fn_name);
         if inserted {
@@ -7072,6 +7551,23 @@ impl App {
                 selection: None,
             });
         }
+    }
+
+    /// Whether `fn_name` already exists in src/main.rs
+    /// (editor buffer when that file is open, else disk),
+    /// for the Events list checkmarks.
+    fn handler_exists(&self, fn_name: &str) -> bool {
+        let needle = format!("fn {fn_name}(");
+        if let Some(project) = &self.project {
+            let main_path = project.main_rs_path();
+            if self.editor_path.as_deref() == Some(main_path.as_path()) {
+                return self.editor.text().contains(&needle);
+            }
+            if let Ok(text) = fs::read_to_string(&main_path) {
+                return text.contains(&needle);
+            }
+        }
+        self.editor.text().contains(&needle)
     }
 
     /// Generate a complete libcosmic program from the open form
@@ -8052,6 +8548,10 @@ impl Application for App {
             form_path: None,
             form_dirty: false,
             selected_control: None,
+            selected_controls: Vec::new(),
+            control_clipboard: Vec::new(),
+            prop_coalesce: None,
+            designer_guides: Vec::new(),
             toolbox_pending: None,
             form_undo_stack: Vec::new(),
             form_redo_stack: Vec::new(),
@@ -8460,6 +8960,21 @@ impl Application for App {
             | Message::PropSelectedChanged(_)
             | Message::PropCheckedToggled(_)
             | Message::PropPathChanged(_)
+            | Message::PropFgChanged(_)
+            | Message::PropSwatchBg(_)
+            | Message::PropSwatchFg(_)
+            | Message::FormTitleChanged(_)
+            | Message::FormWChanged(_)
+            | Message::FormHChanged(_)
+            | Message::FormBgChanged(_)
+            | Message::FormSwatchBg(_)
+            | Message::PropEventClicked(_)
+            | Message::DuplicateSelected
+            | Message::CopySelected
+            | Message::CutSelected
+            | Message::PasteControls
+            | Message::ZOrderSelected(_)
+            | Message::ToggleLockSelected
             | Message::FlexSchemaSelected(_)
             | Message::FlexSelect(_)
             | Message::FlexLabelChanged(_)
@@ -10765,12 +11280,13 @@ impl Application for App {
                 let snap = self.settings.designer_grid_snap;
                 let fx = snap_to_grid(fx, snap);
                 let fy = snap_to_grid(fy, snap);
-                if let Some(form) = &mut self.form {
+                if let Some(before) = self.form.clone() {
+                    let form = self.form.as_mut().unwrap();
                     let control = form.add_control(kind, fx as i32, fy as i32);
                     let id = control.id.clone();
                     let name = control.name.clone();
-                    self.selected_control = Some(id);
-                    self.form_dirty = true;
+                    self.set_selection(Some(id));
+                    self.push_form_undo(before);
                     self.toolbox_pending = None;
                     self.log(format!("Placed {name} ({}) on the form.", kind.label()));
                 } else {
@@ -10779,18 +11295,55 @@ impl Application for App {
                 Task::none()
             }
             Message::CanvasSelect(id) => {
-                self.selected_control = id;
+                self.designer_guides.clear();
+                self.set_selection(id);
                 Task::none()
             }
             Message::CanvasDragBegin(id) => {
-                self.selected_control = Some(id);
+                // Grabbing a control outside the multi-
+                // selection resets to single-select; grabbing
+                // inside it keeps the set (drag moves the
+                // grabbed control; nudge moves the set).
+                if self.selected_controls.contains(&id) {
+                    self.selected_control = Some(id);
+                } else {
+                    self.set_selection(Some(id));
+                }
                 self.begin_form_gesture();
                 Task::none()
             }
             Message::CanvasDragTo(fx, fy) => {
+                if self.selected_control().is_some_and(|c| c.locked) {
+                    return Task::none();
+                }
                 let snap = self.settings.designer_grid_snap;
                 let fx = snap_to_grid(fx, snap);
                 let fy = snap_to_grid(fy, snap);
+                // Alignment guides (Tier 1): grid snap first,
+                // then snap-to-other-controls/form centre
+                // within 6 units wins and draws guide lines.
+                let (fx, fy) = match (&self.form, &self.selected_control) {
+                    (Some(form), Some(id)) => {
+                        let others: Vec<(i32, i32, u32, u32)> = form
+                            .controls
+                            .iter()
+                            .filter(|c| &c.id != id)
+                            .map(|c| (c.x, c.y, c.w, c.h))
+                            .collect();
+                        let size = form.control(id).map(|c| (c.w, c.h)).unwrap_or((0, 0));
+                        let (pos, guides) = snap_move_to_guides(
+                            (fx, fy),
+                            size,
+                            &others,
+                            form.width,
+                            form.height,
+                            6.0,
+                        );
+                        self.designer_guides = guides;
+                        pos
+                    }
+                    _ => (fx, fy),
+                };
                 if let Some(id) = self.selected_control.clone() {
                     let before = self
                         .form
@@ -10812,6 +11365,10 @@ impl Application for App {
                 Task::none()
             }
             Message::CanvasResizeBegin(handle) => {
+                if self.selected_control().is_some_and(|c| c.locked) {
+                    self.resize_orig = None;
+                    return Task::none();
+                }
                 self.resize_orig = self.selected_control.clone().and_then(|id| {
                     self.form
                         .as_ref()
@@ -10843,6 +11400,23 @@ impl Application for App {
                             form.width,
                             form.height,
                         );
+                        // Guide snap on the moving edge(s),
+                        // after grid snap (guide wins in range).
+                        let others: Vec<(i32, i32, u32, u32)> = form
+                            .controls
+                            .iter()
+                            .filter(|c| c.id != id)
+                            .map(|c| (c.x, c.y, c.w, c.h))
+                            .collect();
+                        let (rect, guides) = snap_resize_to_guides(
+                            rect,
+                            handle,
+                            &others,
+                            form.width,
+                            form.height,
+                            6.0,
+                        );
+                        self.designer_guides = guides;
                         let before = form.control(&id).map(|c| (c.x, c.y, c.w, c.h));
                         form.resize_control(&id, rect.0, rect.1, rect.2, rect.3);
                         let after = form.control(&id).map(|c| (c.x, c.y, c.w, c.h));
@@ -10854,6 +11428,7 @@ impl Application for App {
                 Task::none()
             }
             Message::CanvasDragEnd => {
+                self.designer_guides.clear();
                 // Release commits the gesture: form_dirty was
                 // set on its first change; Save / Run writes
                 // the .form.json and regenerates code from it,
@@ -10879,13 +11454,31 @@ impl Application for App {
                 Task::none()
             }
             Message::DeleteSelected => {
-                if let Some(id) = self.selected_control.take() {
-                    if let Some(form) = &mut self.form {
-                        form.remove_control(&id);
-                        self.form_dirty = true;
-                        self.log(format!("Deleted control {id}."));
-                    }
-                }
+                self.designer_delete_selected();
+                Task::none()
+            }
+            Message::DuplicateSelected => {
+                self.designer_duplicate_selected();
+                Task::none()
+            }
+            Message::CopySelected => {
+                self.designer_copy_selected(false);
+                Task::none()
+            }
+            Message::CutSelected => {
+                self.designer_copy_selected(true);
+                Task::none()
+            }
+            Message::PasteControls => {
+                self.designer_paste_controls();
+                Task::none()
+            }
+            Message::ZOrderSelected(op) => {
+                self.designer_z_order(op);
+                Task::none()
+            }
+            Message::ToggleLockSelected => {
+                self.designer_toggle_lock();
                 Task::none()
             }
             Message::FlexSchemaSelected(choice) => {
@@ -10942,6 +11535,7 @@ impl Application for App {
             }
             Message::FlexNumberChanged(v) => {
                 if let Ok(value) = v.trim().parse::<f64>() {
+                    self.prop_edit_begin("value");
                     if let Some(id) = self.flex_selected.clone() {
                         self.flex_edit_property(&id, PropertyValue::Number(value));
                     }
@@ -10970,16 +11564,32 @@ impl Application for App {
             }
             Message::PropNameChanged(v) => {
                 if let Some(id) = self.selected_control.clone() {
-                    if let Some(form) = &mut self.form {
-                        match form.rename_control(&id, &v) {
-                            Ok(()) => self.form_dirty = true,
-                            Err(e) => self.log(format!("Rename failed: {e}")),
+                    // Validate first so a failed rename leaves
+                    // no undo entry; coalesced per typing run.
+                    let valid = self.form.as_ref().is_some_and(|form| {
+                        !v.trim().is_empty()
+                            && form.control(&id).is_some_and(|c| c.name != v.trim())
+                            && !form
+                                .controls
+                                .iter()
+                                .any(|c| c.id != id && c.name == v.trim())
+                    });
+                    if valid {
+                        self.prop_edit_begin("name");
+                        if let Some(form) = &mut self.form {
+                            match form.rename_control(&id, &v) {
+                                Ok(()) => self.form_dirty = true,
+                                Err(e) => self.log(format!("Rename failed: {e}")),
+                            }
                         }
                     }
                 }
                 Task::none()
             }
             Message::PropTextChanged(v) => {
+                if self.selected_control.is_some() {
+                    self.prop_edit_begin("text");
+                }
                 if let Some(c) = self.selected_control_mut() {
                     c.text = v;
                     self.form_dirty = true;
@@ -10987,7 +11597,13 @@ impl Application for App {
                 Task::none()
             }
             Message::PropXChanged(v) => {
+                // Locked controls cannot move/resize, typed
+                // geometry included.
+                if self.selected_control().is_some_and(|c| c.locked) {
+                    return Task::none();
+                }
                 if let Ok(x) = v.trim().parse::<i32>() {
+                    self.prop_edit_begin("x");
                     if let Some(c) = self.selected_control_mut() {
                         c.x = x;
                         self.form_dirty = true;
@@ -10996,7 +11612,13 @@ impl Application for App {
                 Task::none()
             }
             Message::PropYChanged(v) => {
+                // Locked controls cannot move/resize, typed
+                // geometry included.
+                if self.selected_control().is_some_and(|c| c.locked) {
+                    return Task::none();
+                }
                 if let Ok(y) = v.trim().parse::<i32>() {
+                    self.prop_edit_begin("y");
                     if let Some(c) = self.selected_control_mut() {
                         c.y = y;
                         self.form_dirty = true;
@@ -11005,7 +11627,13 @@ impl Application for App {
                 Task::none()
             }
             Message::PropWChanged(v) => {
+                // Locked controls cannot move/resize, typed
+                // geometry included.
+                if self.selected_control().is_some_and(|c| c.locked) {
+                    return Task::none();
+                }
                 if let Ok(w) = v.trim().parse::<u32>() {
+                    self.prop_edit_begin("w");
                     if let Some(c) = self.selected_control_mut() {
                         c.w = w.max(1);
                         self.form_dirty = true;
@@ -11014,7 +11642,13 @@ impl Application for App {
                 Task::none()
             }
             Message::PropHChanged(v) => {
+                // Locked controls cannot move/resize, typed
+                // geometry included.
+                if self.selected_control().is_some_and(|c| c.locked) {
+                    return Task::none();
+                }
                 if let Ok(h) = v.trim().parse::<u32>() {
+                    self.prop_edit_begin("h");
                     if let Some(c) = self.selected_control_mut() {
                         c.h = h.max(1);
                         self.form_dirty = true;
@@ -11028,6 +11662,7 @@ impl Application for App {
                     && v.starts_with('#')
                     && v[1..].chars().all(|c| c.is_ascii_hexdigit())
                 {
+                    self.prop_edit_begin("bg");
                     if let Some(c) = self.selected_control_mut() {
                         c.bg = v;
                         self.form_dirty = true;
@@ -11036,6 +11671,9 @@ impl Application for App {
                 Task::none()
             }
             Message::PropVisibleToggled(v) => {
+                if self.selected_control.is_some() {
+                    self.discrete_edit_begin();
+                }
                 if let Some(c) = self.selected_control_mut() {
                     c.visible = v;
                     self.form_dirty = true;
@@ -11043,6 +11681,9 @@ impl Application for App {
                 Task::none()
             }
             Message::PropEnabledToggled(v) => {
+                if self.selected_control.is_some() {
+                    self.discrete_edit_begin();
+                }
                 if let Some(c) = self.selected_control_mut() {
                     c.enabled = v;
                     self.form_dirty = true;
@@ -11050,6 +11691,9 @@ impl Application for App {
                 Task::none()
             }
             Message::PropItemsChanged(v) => {
+                if self.selected_control.is_some() {
+                    self.prop_edit_begin("items");
+                }
                 if let Some(c) = self.selected_control_mut() {
                     c.items = parse_items(&v);
                     // Keep the selection inside the new list.
@@ -11065,6 +11709,9 @@ impl Application for App {
                 Task::none()
             }
             Message::PropPageTextsChanged(v) => {
+                if self.selected_control.is_some() {
+                    self.prop_edit_begin("page_texts");
+                }
                 if let Some(c) = self.selected_control_mut() {
                     c.page_texts = parse_items(&v);
                     c.page_texts.resize(c.items.len(), String::new());
@@ -11083,6 +11730,7 @@ impl Application for App {
             }
             Message::PropMinChanged(v) => {
                 if let Ok(min) = v.trim().parse::<f64>() {
+                    self.prop_edit_begin("min");
                     if let Some(c) = self.selected_control_mut() {
                         c.min = min;
                         self.form_dirty = true;
@@ -11092,6 +11740,7 @@ impl Application for App {
             }
             Message::PropMaxChanged(v) => {
                 if let Ok(max) = v.trim().parse::<f64>() {
+                    self.prop_edit_begin("max");
                     if let Some(c) = self.selected_control_mut() {
                         c.max = max;
                         self.form_dirty = true;
@@ -11101,6 +11750,7 @@ impl Application for App {
             }
             Message::PropStepChanged(v) => {
                 if let Ok(step) = v.trim().parse::<f64>() {
+                    self.prop_edit_begin("step");
                     if let Some(c) = self.selected_control_mut() {
                         c.step = step;
                         self.form_dirty = true;
@@ -11110,6 +11760,7 @@ impl Application for App {
             }
             Message::PropSelectedChanged(v) => {
                 if let Ok(selected) = v.trim().parse::<i32>() {
+                    self.prop_edit_begin("selected");
                     if let Some(c) = self.selected_control_mut() {
                         // -1 means no selection; anything past the
                         // end clamps to the last item.
@@ -11120,6 +11771,9 @@ impl Application for App {
                 Task::none()
             }
             Message::PropCheckedToggled(v) => {
+                if self.selected_control.is_some() {
+                    self.discrete_edit_begin();
+                }
                 if let Some(c) = self.selected_control_mut() {
                     c.checked = v;
                     self.form_dirty = true;
@@ -11127,9 +11781,122 @@ impl Application for App {
                 Task::none()
             }
             Message::PropPathChanged(v) => {
+                if self.selected_control.is_some() {
+                    self.prop_edit_begin("path");
+                }
                 if let Some(c) = self.selected_control_mut() {
                     c.path = v.trim().to_string();
                     self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropFgChanged(v) => {
+                let v = v.trim().to_string();
+                if v.len() == 7
+                    && v.starts_with('#')
+                    && v[1..].chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    self.prop_edit_begin("fg");
+                    if let Some(c) = self.selected_control_mut() {
+                        c.fg = v;
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::PropSwatchBg(hex) => {
+                if self.selected_control.is_some() {
+                    self.discrete_edit_begin();
+                    if let Some(c) = self.selected_control_mut() {
+                        c.bg = hex;
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::PropSwatchFg(hex) => {
+                if self.selected_control.is_some() {
+                    self.discrete_edit_begin();
+                    if let Some(c) = self.selected_control_mut() {
+                        c.fg = hex;
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::FormTitleChanged(v) => {
+                if self.form.is_some() {
+                    self.prop_edit_begin("form-title");
+                    if let Some(form) = &mut self.form {
+                        form.title = v;
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::FormWChanged(v) => {
+                if let Ok(w) = v.trim().parse::<u32>() {
+                    self.prop_edit_begin("form-w");
+                    if let Some(form) = &mut self.form {
+                        form.width = w.clamp(100, 4000);
+                        // Keep controls inside a shrunk form.
+                        let ids: Vec<String> = form.controls.iter().map(|c| c.id.clone()).collect();
+                        for id in ids {
+                            if let Some(c) = form.control(&id) {
+                                let (x, y) = (c.x, c.y);
+                                form.move_control(&id, x, y);
+                            }
+                        }
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::FormHChanged(v) => {
+                if let Ok(h) = v.trim().parse::<u32>() {
+                    self.prop_edit_begin("form-h");
+                    if let Some(form) = &mut self.form {
+                        form.height = h.clamp(100, 4000);
+                        let ids: Vec<String> = form.controls.iter().map(|c| c.id.clone()).collect();
+                        for id in ids {
+                            if let Some(c) = form.control(&id) {
+                                let (x, y) = (c.x, c.y);
+                                form.move_control(&id, x, y);
+                            }
+                        }
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::FormBgChanged(v) => {
+                let v = v.trim().to_string();
+                if v.is_empty()
+                    || (v.len() == 7
+                        && v.starts_with('#')
+                        && v[1..].chars().all(|c| c.is_ascii_hexdigit()))
+                {
+                    self.prop_edit_begin("form-bg");
+                    if let Some(form) = &mut self.form {
+                        form.bg = v;
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::FormSwatchBg(hex) => {
+                if self.form.is_some() {
+                    self.discrete_edit_begin();
+                    if let Some(form) = &mut self.form {
+                        form.bg = hex;
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::PropEventClicked(event) => {
+                if let Some(id) = self.selected_control.clone() {
+                    self.open_event_stub_for(&id, &event);
                 }
                 Task::none()
             }
@@ -15829,6 +16596,8 @@ impl App {
             Some(form) => widget::Canvas::new(FormCanvasData {
                 form: form.clone(),
                 selected: self.selected_control.clone(),
+                selected_set: self.selection_ids(),
+                guides: self.designer_guides.clone(),
                 pending: self.toolbox_pending,
                 palette: self.palette(),
             })
@@ -15845,11 +16614,53 @@ impl App {
             // a resize, overlapping the right panel.
             items.push(
                 widget::row(vec![
-                    widget::button::standard("Delete selected")
+                    widget::button::standard("Delete")
                         .on_press(Message::DeleteSelected)
                         .into(),
+                    widget::button::standard("Duplicate")
+                        .on_press(Message::DuplicateSelected)
+                        .into(),
+                    widget::button::standard("Copy")
+                        .on_press(Message::CopySelected)
+                        .into(),
+                    widget::button::standard("Cut")
+                        .on_press(Message::CutSelected)
+                        .into(),
+                    widget::button::standard("Paste")
+                        .on_press(Message::PasteControls)
+                        .into(),
+                    widget::button::standard(
+                        if self.selected_control().is_some_and(|c| c.locked) {
+                            "Unlock"
+                        } else {
+                            "Lock"
+                        },
+                    )
+                    .on_press(Message::ToggleLockSelected)
+                    .into(),
                     widget::button::standard("Generate program → src/bin")
                         .on_press(Message::GenerateFormProgram)
+                        .into(),
+                ])
+                .spacing(8)
+                .into(),
+            );
+            // Z-order row (Tier 1): PageUp/PageDown and
+            // Ctrl+PageUp/PageDown do the same from keys.
+            items.push(
+                widget::row(vec![
+                    widget::text("Z-order:").into(),
+                    widget::button::standard("Front")
+                        .on_press(Message::ZOrderSelected(ZOrder::Front))
+                        .into(),
+                    widget::button::standard("Forward")
+                        .on_press(Message::ZOrderSelected(ZOrder::Forward))
+                        .into(),
+                    widget::button::standard("Backward")
+                        .on_press(Message::ZOrderSelected(ZOrder::Backward))
+                        .into(),
+                    widget::button::standard("Back")
+                        .on_press(Message::ZOrderSelected(ZOrder::Back))
                         .into(),
                 ])
                 .spacing(8)
@@ -16519,6 +17330,107 @@ impl App {
         .into()
     }
 
+    /// Colour swatch row (Tier 1): Pluto palette first,
+    /// then basics. Clicking sets the colour (hex field
+    /// beside it stays for exact values); the current
+    /// colour gets a white border.
+    fn swatch_row<'a>(
+        &'a self,
+        label: &'a str,
+        current: &str,
+        on_pick: fn(String) -> Message,
+    ) -> Element<'a, Message> {
+        const SWATCHES: [&str; 12] = [
+            "#2E2E2E", "#434343", "#FFFFFF", "#000000", "#3E88FF", "#A1C0EB", "#CF7DFF", "#4A4A4A",
+            "#E5484D", "#30A46C", "#F5D90A", "#FF8A3D",
+        ];
+        let mut rows: Vec<Element<'_, Message>> = vec![widget::text(label).into()];
+        let mut row: Vec<Element<'_, Message>> = Vec::new();
+        for (i, hex) in SWATCHES.iter().enumerate() {
+            let hex = *hex;
+            if i == 6 {
+                rows.push(widget::row(std::mem::take(&mut row)).spacing(3).into());
+            }
+            let selected = current.eq_ignore_ascii_case(hex);
+            row.push(
+                widget::button::custom(widget::text(""))
+                    .class(cosmic::theme::Button::Custom {
+                        active: Box::new(move |_f, _t| cosmic::widget::button::Style {
+                            background: Some(cosmic::iced::Background::Color(hex_color(hex))),
+                            border_color: hex_color(if selected { "#FFFFFF" } else { "#434343" }),
+                            border_width: if selected { 2.0 } else { 1.0 },
+                            border_radius: 4.0.into(),
+                            ..Default::default()
+                        }),
+                        hovered: Box::new(move |_f, _t| cosmic::widget::button::Style {
+                            background: Some(cosmic::iced::Background::Color(hex_color(hex))),
+                            border_color: hex_color("#FFFFFF"),
+                            border_width: 2.0,
+                            border_radius: 4.0.into(),
+                            ..Default::default()
+                        }),
+                        pressed: Box::new(move |_f, _t| cosmic::widget::button::Style {
+                            background: Some(cosmic::iced::Background::Color(hex_color(hex))),
+                            border_radius: 4.0.into(),
+                            ..Default::default()
+                        }),
+                        disabled: Box::new(move |_t| cosmic::widget::button::Style {
+                            background: Some(cosmic::iced::Background::Color(hex_color(hex))),
+                            border_radius: 4.0.into(),
+                            ..Default::default()
+                        }),
+                    })
+                    .width(Length::Fixed(18.0))
+                    .height(Length::Fixed(18.0))
+                    .padding(0)
+                    .on_press(on_pick(hex.to_string()))
+                    .into(),
+            );
+        }
+        rows.push(widget::row(row).spacing(3).into());
+        widget::column(rows).spacing(3).into()
+    }
+
+    /// Hierarchy/control list (Tier 1): every control in
+    /// z-order (1 = back, last = front), click selects —
+    /// including hidden/overlapped controls the canvas
+    /// cannot reach. 🔒 locked, ◌ hidden.
+    fn hierarchy_items(&self) -> Vec<Element<'_, Message>> {
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        let Some(form) = &self.form else {
+            return items;
+        };
+        items.push(self.caps_head("Controls (z-order)"));
+        if form.controls.is_empty() {
+            items.push(widget::text("No controls yet — place one from the Toolbox.").into());
+            return items;
+        }
+        let selected = self.selection_ids();
+        for (i, c) in form.controls.iter().enumerate() {
+            let label = format!(
+                "{}. {} · {}{}{}",
+                i + 1,
+                c.name,
+                c.kind.label(),
+                if c.locked { " 🔒" } else { "" },
+                if c.visible { "" } else { " ◌ hidden" }
+            );
+            let button: Element<'_, Message> = if selected.contains(&c.id) {
+                widget::button::standard(label)
+                    .on_press(Message::CanvasSelect(Some(c.id.clone())))
+                    .width(Length::Fill)
+                    .into()
+            } else {
+                widget::button::text(label)
+                    .on_press(Message::CanvasSelect(Some(c.id.clone())))
+                    .width(Length::Fill)
+                    .into()
+            };
+            items.push(button);
+        }
+        items
+    }
+
     /// Properties column for the designer (UI restyle
     /// round): the right panel in the mockup. The v4 Toolbox used
     /// to share this panel above the divider; it is the left
@@ -16535,6 +17447,16 @@ impl App {
                 .into()];
         match self.selected_control() {
             Some(control) => {
+                if self.selected_controls.len() > 1 {
+                    items.push(
+                        widget::text(format!(
+                            "{} selected — Properties edits the primary ({}); nudge/delete/duplicate act on all.",
+                            self.selected_controls.len(),
+                            control.name
+                        ))
+                        .into(),
+                    );
+                }
                 let defaults = Control::new("default", control.kind, "x", 0, 0);
                 let changed_text = control.text != defaults.text;
                 let changed_bg = control.bg != defaults.bg;
@@ -16691,6 +17613,15 @@ impl App {
                     c.bg.clone(),
                     Message::PropBgChanged,
                 ));
+                items.push(self.swatch_row("Bg swatches", &c.bg, Message::PropSwatchBg));
+                items.push(self.prop_field(
+                    "Fg #",
+                    c.fg != defaults.fg,
+                    "#FFFFFF",
+                    c.fg.clone(),
+                    Message::PropFgChanged,
+                ));
+                items.push(self.swatch_row("Fg swatches", &c.fg, Message::PropSwatchFg));
                 items.push(
                     widget::row(vec![
                         widget::text("Visible").into(),
@@ -16701,6 +17632,10 @@ impl App {
                         widget::checkbox(c.enabled)
                             .on_toggle(Message::PropEnabledToggled)
                             .into(),
+                        widget::text("Locked 🔒").into(),
+                        widget::checkbox(c.locked)
+                            .on_toggle(|_| Message::ToggleLockSelected)
+                            .into(),
                     ])
                     .spacing(6)
                     .into(),
@@ -16710,23 +17645,85 @@ impl App {
                 // was ~600px of unwrapped text in a 260px panel,
                 // so its tail was cut off.
                 items.push(widget::text(format!("{} · {}", c.kind.label(), c.id)).into());
-                items.push(widget::text("Double-click a control").into());
-                items.push(widget::text("to add its event stub.").into());
+                // Events list (Tier 1): per-kind events,
+                // ✓ when the handler already exists in
+                // src/main.rs, click inserts/jumps to stub.
+                items.push(self.caps_head("Events"));
+                for event in c.kind.events() {
+                    let fn_name = codegen::stub_fn_name_for(&c, event);
+                    let exists = self.handler_exists(&fn_name);
+                    items.push(
+                        widget::button::text(format!(
+                            "{} {} — {}",
+                            if exists { "✓" } else { "+" },
+                            event,
+                            if exists { "handler" } else { "add handler" }
+                        ))
+                        .on_press(Message::PropEventClicked(event.to_string()))
+                        .width(Length::Fill)
+                        .into(),
+                    );
+                }
+                items.push(widget::text("Double-click = default event.").into());
             }
             None => {
-                items.push(widget::text("No control selected — click one on the canvas.").into());
+                // Form properties (Tier 1): nothing selected
+                // edits the form itself — W/H/title/bg were
+                // uneditable in the IDE before.
                 if let Some(form) = &self.form {
+                    let form = form.clone();
+                    items.push(self.caps_head("Form"));
                     items.push(
                         widget::text(format!(
-                            "Form {} — {}",
+                            "{} — {}",
                             form.name,
                             plural(form.controls.len(), "control", "controls")
                         ))
                         .into(),
                     );
+                    items.push(self.prop_field(
+                        "Title",
+                        !form.title.is_empty(),
+                        "Window title",
+                        form.title.clone(),
+                        Message::FormTitleChanged,
+                    ));
+                    items.push(self.prop_field(
+                        "Form W",
+                        false,
+                        "640",
+                        form.width.to_string(),
+                        Message::FormWChanged,
+                    ));
+                    items.push(self.prop_field(
+                        "Form H",
+                        false,
+                        "480",
+                        form.height.to_string(),
+                        Message::FormHChanged,
+                    ));
+                    items.push(self.prop_field(
+                        "Form Bg # (empty = theme)",
+                        !form.bg.is_empty(),
+                        "#2E2E2E",
+                        form.bg.clone(),
+                        Message::FormBgChanged,
+                    ));
+                    items.push(self.swatch_row(
+                        "Form Bg swatches",
+                        &form.bg,
+                        Message::FormSwatchBg,
+                    ));
+                    items
+                        .push(widget::text("Click a control to edit it; Esc returns here.").into());
+                } else {
+                    items.push(
+                        widget::text("No control selected — click one on the canvas.").into(),
+                    );
                 }
             }
         }
+        items.extend(self.hierarchy_items());
         // Right panel: fixed 260px (see `middle_row_widths`),
         // scrolling vertically only. The scrollable and its column
         // are Fill width so every field is exactly panel width —
@@ -17724,6 +18721,8 @@ mod tests {
         FormCanvasData {
             form: sample_form(),
             selected: None,
+            selected_set: Vec::new(),
+            guides: Vec::new(),
             pending: None,
             palette: ThemeId::PlutoDark.palette(),
         }
@@ -17879,6 +18878,10 @@ mod tests {
             form_path: None,
             form_dirty: false,
             selected_control: None,
+            selected_controls: Vec::new(),
+            control_clipboard: Vec::new(),
+            prop_coalesce: None,
+            designer_guides: Vec::new(),
             toolbox_pending: None,
             form_undo_stack: Vec::new(),
             form_redo_stack: Vec::new(),
@@ -19478,8 +20481,9 @@ mod tests {
             (100, 80, placed.w + 40, placed.h + 24)
         );
         assert!(app.form_dirty);
-        // The whole gesture is ONE undo entry.
-        assert_eq!(app.form_undo_stack.len(), 1);
+        // The whole gesture is ONE undo entry (plus the
+        // Tier 1 place entry underneath it).
+        assert_eq!(app.form_undo_stack.len(), 2);
         let _ = app.update(Message::FormUndo);
         let c = &app.form.as_ref().unwrap().controls[0];
         assert_eq!((c.x, c.y, c.w, c.h), (100, 80, placed.w, placed.h));
@@ -19514,6 +20518,166 @@ mod tests {
         let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::Se));
         let _ = app.update(Message::CanvasDragEnd);
         assert_eq!(app.form_undo_stack.len(), entries);
+    }
+
+    #[test]
+    fn tier1_nudge_select_all_delete_duplicate_paste_lock_undo() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 80.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::Label, 100.0, 140.0));
+        assert_eq!(app.form_undo_stack.len(), 2, "place is undoable");
+        // Nudge primary (Label) 1 unit, then grid step.
+        app.designer_nudge(1, 0, false);
+        app.designer_nudge(20, 0, false);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.controls[1].x, 121);
+        assert_eq!(app.form_undo_stack.len(), 3, "nudge run coalesces");
+        // Ctrl+arrow resize.
+        app.designer_nudge(20, 0, true);
+        assert_eq!(app.form.as_ref().unwrap().controls[1].w, 140);
+        // Select-all via keyboard path state, delete both,
+        // one undo restores both.
+        app.selected_controls = app
+            .form
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        app.selected_control = app.selected_controls.last().cloned();
+        let entries = app.form_undo_stack.len();
+        app.designer_delete_selected();
+        assert!(app.form.as_ref().unwrap().controls.is_empty());
+        assert_eq!(app.form_undo_stack.len(), entries + 1);
+        let _ = app.update(Message::FormUndo);
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 2);
+        // Duplicate + copy/paste with unique names.
+        app.set_selection(Some(app.form.as_ref().unwrap().controls[0].id.clone()));
+        let _ = app.update(Message::DuplicateSelected);
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 3);
+        assert_eq!(app.form.as_ref().unwrap().controls[2].name, "Button2");
+        let _ = app.update(Message::CopySelected);
+        let _ = app.update(Message::PasteControls);
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 4);
+        assert_eq!(app.form.as_ref().unwrap().controls[3].name, "Button3");
+        // Lock blocks delete/nudge; unlock restores.
+        let _ = app.update(Message::ToggleLockSelected);
+        let locked_id = app.selected_control.clone().unwrap();
+        app.designer_nudge(10, 0, false);
+        let before_x = app.form.as_ref().unwrap().control(&locked_id).unwrap().x;
+        app.designer_delete_selected();
+        assert!(app.form.as_ref().unwrap().control(&locked_id).is_some());
+        assert_eq!(
+            app.form.as_ref().unwrap().control(&locked_id).unwrap().x,
+            before_x
+        );
+        // Properties typing coalesces into one undo entry.
+        app.set_selection(Some(locked_id));
+        let entries = app.form_undo_stack.len();
+        let _ = app.update(Message::PropTextChanged("H".into()));
+        let _ = app.update(Message::PropTextChanged("He".into()));
+        let _ = app.update(Message::PropTextChanged("Hello".into()));
+        assert_eq!(app.form_undo_stack.len(), entries + 1);
+        let _ = app.update(Message::FormUndo);
+        assert_ne!(
+            app.selected_control().map(|c| c.text.as_str()),
+            Some("Hello")
+        );
+    }
+
+    #[test]
+    fn tier1_drag_snaps_to_other_control_with_guide() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        app.settings.designer_grid_snap = false;
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 80.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::Label, 300.0, 80.0));
+        // Drag Label left edge to 223: snaps to Button's
+        // right edge (220) and shows a vertical guide.
+        let _ = app.update(Message::CanvasDragTo(223.0, 84.0));
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.controls[1].x, 220);
+        assert!(app
+            .designer_guides
+            .iter()
+            .any(|g| g.vertical && g.position == 220.0));
+        let _ = app.update(Message::CanvasDragEnd);
+        assert!(app.designer_guides.is_empty());
+    }
+
+    #[test]
+    fn tier1_form_properties_fg_swatches_and_hierarchy_select() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 500.0, 400.0));
+        // Form properties with nothing selected.
+        app.clear_selection();
+        let _ = app.update(Message::FormTitleChanged("Hello Window".into()));
+        let _ = app.update(Message::FormWChanged("320".into()));
+        let _ = app.update(Message::FormSwatchBg("#434343".into()));
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.display_title(), "Hello Window");
+        assert_eq!(form.width, 320);
+        assert_eq!(form.bg, "#434343");
+        // Shrinking the form kept the control inside it.
+        assert!(form.controls[0].x + form.controls[0].w as i32 <= 320);
+        // Fg field + swatches on the control.
+        let id = form.controls[0].id.clone();
+        app.set_selection(Some(id.clone()));
+        let _ = app.update(Message::PropFgChanged("#CF7DFF".into()));
+        let _ = app.update(Message::PropSwatchBg("#3E88FF".into()));
+        let c = app.selected_control().unwrap();
+        assert_eq!(c.fg, "#CF7DFF");
+        assert_eq!(c.bg, "#3E88FF");
+        // Hierarchy click selects even a hidden control.
+        let _ = app.update(Message::PropVisibleToggled(false));
+        app.clear_selection();
+        let _ = app.update(Message::CanvasSelect(Some(id.clone())));
+        assert_eq!(app.selected_control.as_deref(), Some(id.as_str()));
+        // Events list data: Button offers Click first.
+        assert_eq!(ControlKind::Button.events()[0], "Click");
+        assert!(!app.handler_exists("button1_click"));
+    }
+
+    #[test]
+    fn tier1_designer_shortcuts_f4_f6_f12_and_ctrl_s() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        app.designer_focused = true;
+        let id = window::Id::unique();
+        let none = keyboard::Modifiers::empty();
+        let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::F4), none);
+        assert!(!app.settings.show_properties);
+        let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::F4), none);
+        assert!(app.settings.show_properties);
+        let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::F6), none);
+        assert!(!app.settings.show_toolbox);
+        // F12 designer -> code -> designer.
+        assert!(app.designer_pane_visible());
+        let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::F12), none);
+        assert!(!app.designer_pane_visible());
+        let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::F12), none);
+        assert!(app.designer_pane_visible());
+        // Arrow nudge + Ctrl+A + Esc through the key path.
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 80.0));
+        app.designer_focused = true;
+        let _ = app.handle_key(
+            id,
+            keyboard::Key::Named(keyboard::key::Named::ArrowRight),
+            none,
+        );
+        assert_eq!(app.form.as_ref().unwrap().controls[0].x, 101);
+        let ctrl = keyboard::Modifiers::CTRL;
+        let _ = app.handle_key(id, keyboard::Key::Character("a".into()), ctrl);
+        assert_eq!(app.selected_controls.len(), 1);
+        let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::Escape), none);
+        assert!(app.selected_control.is_none());
     }
 
     #[test]
