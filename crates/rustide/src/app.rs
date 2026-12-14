@@ -164,6 +164,36 @@ fn pascal_case(id: &str) -> String {
     out
 }
 
+/// One-line label that never wraps (2026-12-14): tab and
+/// status-bar labels such as `Breakpoints (0)` used to wrap
+/// the count onto a second line when their row was squeezed,
+/// and the fixed-height text button clipped that second line
+/// — the count was unreadable. `Wrapping::None` + shrink
+/// width keeps the whole label on one line at its natural
+/// width; the rows that host these scroll horizontally
+/// instead of squeezing (see `bottom_view` /
+/// `status_bar_view`), so nothing is clipped either.
+fn nowrap_text<'a>(
+    label: impl Into<std::borrow::Cow<'a, str>> + 'a,
+) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+    widget::text(label)
+        .wrapping(cosmic::iced::core::text::Wrapping::None)
+        .width(Length::Shrink)
+}
+
+/// Thin horizontal scrollbar for the tab / status rows: it
+/// only appears when the row actually overflows, floats over
+/// the row's bottom edge (no layout space, so placement and
+/// height never change), and is slimmer than libcosmic's
+/// 8px default so it does not cover the tab underline.
+fn thin_h_scrollbar() -> cosmic::iced::widget::scrollable::Direction {
+    cosmic::iced::widget::scrollable::Direction::Horizontal(
+        cosmic::iced::widget::scrollable::Scrollbar::new()
+            .width(4)
+            .scroller_width(4),
+    )
+}
+
 /// Parse `#RRGGBB` (or `#RGB`) into an iced colour; falls back to white.
 fn hex_color(hex: &str) -> Color {
     let hex = hex.trim_start_matches('#');
@@ -12990,8 +13020,20 @@ impl App {
                     cosmic::iced::widget::container::Style::default()
                 }
             }));
+        // NOT `button::text`: that builder gives the button a
+        // fixed height and a wrapping label, so a squeezed
+        // row wrapped e.g. `Problems (0)` and clipped the
+        // count on line two. Same Text class / colours, but
+        // a no-wrap label at natural width, tighter padding
+        // ([6, 6] vs the builder's [0, space_s=16]; the 6px
+        // vertical keeps the old space_l=32 button height)
+        // so seven tabs fit narrower windows before scrolling.
         widget::column(vec![
-            widget::button::text(label).on_press(msg).into(),
+            widget::button::custom(nowrap_text(label))
+                .class(cosmic::theme::Button::Text)
+                .padding([6, 6])
+                .on_press(msg)
+                .into(),
             bar.into(),
         ])
         .spacing(2)
@@ -16522,7 +16564,7 @@ impl App {
                     }
                 }
                 left.push(
-                    widget::text(label)
+                    nowrap_text(label)
                         .class(cosmic::theme::Text::Color(hex_color(
                             self.palette().on_accent,
                         )))
@@ -16531,7 +16573,7 @@ impl App {
             }
         }
         left.push(
-            widget::text(format!("⊘ {errors}  ⚠ {warnings}",))
+            nowrap_text(format!("⊘ {errors}  ⚠ {warnings}",))
                 .class(cosmic::theme::Text::Color(hex_color(
                     self.palette().on_accent,
                 )))
@@ -16545,7 +16587,7 @@ impl App {
             LspStatus::Failed(_) => ("rust-analyzer failed", false),
         };
         left.push(
-            widget::text(lsp_label)
+            nowrap_text(lsp_label)
                 .class(cosmic::theme::Text::Color(hex_color(
                     self.palette().on_accent,
                 )))
@@ -16566,23 +16608,39 @@ impl App {
             Some(other) => other.to_string(),
             None => "—".to_string(),
         };
-        let mut row_items = left;
-        row_items.push(widget::text("").width(Length::Fill).into());
-        row_items.push(
-            widget::text(format!("Ln {}, Col {}", cursor.line + 1, cursor.column + 1)).into(),
-        );
+        // Same no-wrap / scroll treatment as the bottom tab
+        // row (2026-12-14): left group scrolls horizontally
+        // in the Fill space, right group (Ln/Col, Spaces,
+        // UTF-8, language) stays pinned at the right edge in
+        // the same order — placement unchanged, but a narrow
+        // window scrolls instead of wrapping/clipping the
+        // edge items. Spacing 16 -> 12 so it fits sooner.
+        let left_scroll = widget::scrollable(
+            widget::row(left)
+                .spacing(12)
+                .align_y(cosmic::iced::Alignment::Center),
+        )
+        .direction(thin_h_scrollbar())
+        .width(Length::Fill);
+        let mut row_items: Vec<Element<'_, Message>> = vec![left_scroll.into()];
+        row_items
+            .push(nowrap_text(format!("Ln {}, Col {}", cursor.line + 1, cursor.column + 1)).into());
         // Honest now (Settings round): the tab-width setting
         // exists and Tab really inserts this many spaces.
-        row_items.push(widget::text(format!("Spaces: {}", self.settings.tab_width)).into());
-        row_items.push(widget::text("UTF-8").into());
-        row_items.push(widget::text(lang).into());
-        widget::container(widget::row(row_items).spacing(16))
-            .padding(6)
-            .width(Length::Fill)
-            .class(cosmic::theme::Container::custom(move |_theme| {
-                status_bar_style(palette)
-            }))
-            .into()
+        row_items.push(nowrap_text(format!("Spaces: {}", self.settings.tab_width)).into());
+        row_items.push(nowrap_text("UTF-8").into());
+        row_items.push(nowrap_text(lang).into());
+        widget::container(
+            widget::row(row_items)
+                .spacing(12)
+                .align_y(cosmic::iced::Alignment::Center),
+        )
+        .padding([6, 8])
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            status_bar_style(palette)
+        }))
+        .into()
     }
 
     /// The v4 absolute canvas, as the designer shows it
@@ -17753,7 +17811,17 @@ impl App {
         let tab = |label: String, t: BottomTab| {
             self.underline_tab(label, self.bottom_tab == t, Message::BottomTabSelected(t))
         };
-        let tabs = widget::container(
+        // Tab row (2026-12-14, placement exactly as Erin
+        // affirmed it): the seven tabs keep their order on
+        // the left inside a horizontal scroll area that takes
+        // the Fill space, Clear terminal / Errors only stay
+        // pinned at the right in the same order. Labels never
+        // wrap (`underline_tab`), spacing 14 -> 8 and the
+        // buttons' padding is tighter, so the counts stay
+        // readable at ~880px; narrower than that the tabs
+        // scroll (thin scrollbar / Shift+wheel) instead of
+        // squeezing, wrapping or clipping.
+        let tab_scroll = widget::scrollable(
             widget::row(vec![
                 tab("Terminal".to_string(), BottomTab::Console),
                 tab(format!("Tasks ({})", self.tasks.len()), BottomTab::Tasks),
@@ -17788,21 +17856,31 @@ impl App {
                     ),
                     BottomTab::Translations,
                 ),
-                widget::text("").width(Length::Fill).into(),
-                widget::button::text("Clear terminal")
-                    .padding([4, 8])
+            ])
+            .spacing(8)
+            .align_y(cosmic::iced::Alignment::Center),
+        )
+        .direction(thin_h_scrollbar())
+        .width(Length::Fill);
+        let tabs = widget::container(
+            widget::row(vec![
+                tab_scroll.into(),
+                widget::button::custom(nowrap_text("Clear terminal"))
+                    .class(cosmic::theme::Button::Text)
+                    .padding([6, 6])
                     .on_press(Message::ClearConsole)
                     .into(),
-                widget::button::text(if self.console_errors_only {
+                widget::button::custom(nowrap_text(if self.console_errors_only {
                     "Errors only ✓"
                 } else {
                     "Errors only"
-                })
-                .padding([4, 8])
+                }))
+                .class(cosmic::theme::Button::Text)
+                .padding([6, 6])
                 .on_press(Message::ConsoleErrorsOnlyToggled(!self.console_errors_only))
                 .into(),
             ])
-            .spacing(14)
+            .spacing(8)
             .align_y(cosmic::iced::Alignment::Center),
         )
         .padding([6, 12, 0, 12])
