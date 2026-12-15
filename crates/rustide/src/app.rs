@@ -26947,20 +26947,31 @@ fn centred_row<'a>(
     est_width: f32,
     build: impl Fn() -> widget::Row<'a, Message, cosmic::Theme> + 'a,
 ) -> Element<'a, Message> {
+    // Height MUST be Shrink: Responsive defaults to
+    // Fill x Fill, and with only the width set each row
+    // claimed an equal share of the designer column's
+    // height — canvas shrunk to a third, rows floating
+    // far apart in empty space, form tiny at Fit zoom
+    // (Erin photo, 2026-12-15). Shrink height keeps the
+    // row compact directly under the canvas, which
+    // keeps the Fill height.
     widget::responsive(move |size| {
         if centred_row_fits(est_width, size.width) {
             widget::container(build().width(Length::Shrink))
                 .width(Length::Fill)
+                .height(Length::Shrink)
                 .align_x(cosmic::iced::alignment::Horizontal::Center)
                 .into()
         } else {
             widget::scrollable(build())
                 .direction(thin_h_scrollbar())
                 .width(Length::Fill)
+                .height(Length::Shrink)
                 .into()
         }
     })
     .width(Length::Fill)
+    .height(Length::Shrink)
     .into()
 }
 
@@ -27329,6 +27340,14 @@ mod tests {
             widget::row(vec![widget::text("Delete").into()])
         });
         assert_eq!(row.as_widget().size().width, Length::Fill);
+        // Regression guard (Erin photo, 2026-12-15):
+        // Responsive defaults Fill x Fill — a Fill-height
+        // centred row steals an equal share of the
+        // designer column, shrinking the canvas and
+        // floating the rows apart. Height must Shrink so
+        // the canvas keeps the Fill height and rows hug
+        // its bottom compactly.
+        assert_eq!(row.as_widget().size().height, Length::Shrink);
     }
 
     #[test]
