@@ -17,10 +17,10 @@ project — with a form open, its window (see the Run rule below).
 | Form designer + Toolbox | **Designer** (docked in its own whole pane at launch — the full content area, never squeezed beside the code; the pane header's Undock button shows it in its own separate window, and popping back in / closing that window returns it to its whole pane, never quits the IDE; the Designer header button / Design rail icon switches between designer and code panes): form tabs as pill tabs (in the designer pane's header row while docked, in the title bar while popped out; one per opened form, Flex tab last), `+` after the last tab opening a New window form / New dialog form menu, Toolbox on the left (19 controls, grouped: Basic / Input / Choice / Numeric / Status / Display / Containers — Button, Label, TextBox, SearchBox, CheckBox, Toggler, RadioGroup, Dropdown, ListBox, Slider, SpinBox, ProgressBar, Spinner, Image, Divider, Panel, Frame, ScrollArea, Tabs), dotted-grid canvas in the centre, Properties on the right; Flex tab shows the v5 tree-schema preview with its own inspector |
 | Properties panel (changed = bold) | Designer pane/window, right panel: Name, Text/Label/Placeholder/Title/Content, Items / page titles + page texts (`|` separated), Value/Min/Max/Step, Selected index, Checked, Image path, X, Y, W, H, Bg colour, Visible, Enabled — only the fields the selected control actually has — edits apply live; properties that differ from a fresh control's default are shown **bold** |
 | Double-click a control → its event | Double-click a control on the canvas → opens the code file and inserts the handler stub if missing, cursor on the stub |
-| Code editor + syntax highlighting | Main window: multiline editor (libcosmic `TextEditor`) with breadcrumbs (`src > main.rs > fn main`), line count + cursor line shown, Save writes the file, tasks rescanned on save; autocomplete panel under the editor (`.` / `::` trigger, Enter/click accepts) |
+| Code editor + syntax highlighting | Main window: multiline editor (libcosmic `TextEditor`) with breadcrumbs (`src > main.rs > fn main`), marker gutter (breakpoint dot / bookmark flag / line number, cursor-centred), line count + cursor line shown, Save writes the file, tasks rescanned on save; autocomplete panel under the editor (`.` / `::` trigger, Enter/click accepts); Find/Replace bar (Ctrl+F/Ctrl+H), project Search + Bookmarks bottom tabs, rust-analyzer definition (F12 in code) / hover / rename / format — see Tier 2 Stage 8 below |
 | Tasks (TODO/FIXME) | Bottom Tasks tab: TODO / FIXME / NOTE from the open file, with file + line |
 | Console | Bottom Terminal tab: `cargo check` / `cargo run` output streamed live, monospace |
-| Breakpoints | Bottom Breakpoints tab: list + "Add breakpoint at cursor line" + Remove (stored in `rustide-breakpoints.json` in the project); Debug tab runs the binary under gdb with step/continue/watches |
+| Breakpoints | Bottom Breakpoints tab: list + Jump + Remove (stored in `rustide-breakpoints.json` in the project); F9 / gutter dot / "Breakpoint (F9)" button toggles at a line; Debug tab runs the binary under gdb with step/continue/watches |
 | Problems | Bottom Problems tab: rust-analyzer diagnostics, click a row to jump to it; counts also in the status bar |
 | New Project dialog | Gambas-style "Select a project" modal overlay (libcosmic `Application::dialog`, never in-flow): name field at top (focused, validated inline — Create stays disabled until the name is a valid project name and the target folder is free), 2-column grid of project-type cards in Pluto colours (accent-highlighted selection, double-click a card to create, arrow keys move selection, Escape cancels) — Command-line application, Database application (graphical + SQLite: form, `src/db.rs` rusqlite starter, `.db` file opens in the Database manager), Graphical application (COSMIC, default; HelloWorld form FMain + Button "Hello", GUI `src/main.rs` whose handlers you own, generated `src/f_main_ui.rs`, pinned libcosmic with Wayland + X11 and forced client-side decorations, plain `cargo run` opens the form window), KDE application (Qt 6 via cxx-qt + QML window/button; needs Qt 6 dev libraries + CMake), GNOME application (GTK 4 via gtk4-rs, HeaderBar client-side decorations; needs system GTK 4 dev libraries), Library — location row, Create / Cancel bottom-right; "Options…" keeps the project-space (git/README/license), toolchain-detection and summary steps. The form designer/codegen targets COSMIC today; KDE/GNOME are honest code projects, not designer projects |
 | Run with F5 | Header Run / F5 launches the project on a background thread, streaming stdout/stderr; Stop kills it. The rule, logged in the Terminal before the exact cargo command: no form open → `cargo run` (the main binary); a form open in a Graphical project → the form's generated UI module is regenerated from the current design, missing handler stubs are added to `src/main.rs`, then `cargo run` opens the window; a form open in any other project → `src/bin/<form>.rs` is regenerated and run with `cargo run --bin <form>`, the project's own `main.rs` untouched. A hand-written file at a generated path is run as-is, never overwritten. The libcosmic dependency is added to `Cargo.toml` (and logged) only when a form program needs it and it is absent |
@@ -73,7 +73,8 @@ showing; collapsing the panel from the rail returns that pane.
   directory with the Outline below (rail buttons swap the centre
   for the Git manager / DB manager / icon editor / AI panel),
   breadcrumbs above the editor, bottom panel Terminal | Tasks |
-  Breakpoints | Problems | Debug | Profile | Translations, status
+  Breakpoints | Problems | Debug | Profile | Translations | Search |
+  Bookmarks, status
   bar (branch + change count, diagnostics, rust-analyzer, Ln/Col,
   Spaces: N, UTF-8, language).
 - Designer (docked whole pane or popped window, same view, same
@@ -227,6 +228,80 @@ directory (`--manifest-path` added when it is not the project
 root). Build/Debug/Package do not use these settings; the
 dialog says so.
 
+**Code editor depth (Tier 2 Stage 8, final, 2026-12-15):**
+the Find bar (Ctrl+F) gains a Replace row (Ctrl+H focuses
+it): literal-text replacement (no regex/`$1`), Replace one /
+Replace All with the count shown in the bar, Case and
+whole-Word toggles, Replace All as one undo entry. A
+Project… button / Ctrl+Shift+F opens the bottom panel's new
+**Search** tab (appended after the existing seven tabs,
+whose order is unchanged): plain-text search across the
+project's text files — hidden files and `target/` excluded
+like the Explorer, symlinked folders never followed,
+binary/oversize (>1 MiB) files skipped and counted, hits
+capped and truncation reported — as `file:line:col` preview
+rows that open the file at the line. Replace-in-project is
+two-step: preview counts, an explicit Confirm, then files
+are rewritten on disk — except unsaved open files, which
+are skipped untouched and named (save, then search again);
+results are from disk and the tab says when unsaved files
+may differ. **rust-analyzer navigation:** F12 in the code
+pane is go-to-definition (F12 in the designer still
+switches form→code; code→designer stays on the Designer
+button/rail), Hover (button / Ctrl+Alt+H / Edit menu) shows
+the hover text in a panel under the editor, Rename Symbol
+(Ctrl+Alt+R) opens a dialog and applies the workspace edit
+across files — preflighted all-or-nothing, open buffers
+edited in place and left unsaved (named in the result),
+closed files written, edits outside the project or file
+create/rename/delete operations refused with the reason —
+and Format Document (Shift+Alt+F) formats via
+rust-analyzer, falling back to `rustfmt` on stdin when the
+server is unavailable or errors; either way one undo entry.
+Every one of these shows a visible reason when
+rust-analyzer is missing/starting/failed (including a
+rustup shim without the component, probed with
+`--version`), the file is not Rust, or the server finds
+nothing — never a silent nothing; unanswered requests
+expire visibly after 20 s. **Bookmarks:** Ctrl+F2 toggles
+at the cursor line, F2/Shift+F2 step through them
+(wrapping), the bottom **Bookmarks** tab lists them
+(click jumps, Remove deletes), stored per project in
+`rustide-bookmarks.json` with the line's text so a bookmark
+follows its line when the file shifts (and says so when
+its line is gone — stale). **Breakpoints:** F9 toggles at
+the cursor line. A narrow **gutter** strip sits left of the
+editor — breakpoint dot (●/○, click toggles), bookmark
+flag (⚑/·, click toggles), line number (click jumps,
+cursor line in Pluto blue) — showing a window of lines
+centred on the cursor, because the pinned TextEditor
+exposes no line numbers or scroll offset to align with;
+it follows the cursor rather than pretending pixel
+alignment. Breakpoint changes during a debug session
+apply at the next Debug launch (the log says so);
+conditional breakpoints are Tier 3 (the DAP model carries
+lines only today).
+
+**Tier 2 summary (2026-12-15, Gambas parity, layout
+locked throughout):** Stage 1 multi-select completion
+(Ctrl-click, lasso, group drag/resize, align/distribute/
+same-size); Stage 2 menu editor (form menus, native menu
+bar + shortcuts in generated programs); Stage 3 real flat
+containers (Panel/Frame/Tabs parenting, embed/un-embed,
+clipping, nested codegen); Stage 4 property editors
+(colour picker, font editor, items rows, Image Browse,
+grouped Properties); Stage 5 toolbox batch 1 (TextArea,
+Timer, DateBox, ColorButton, FileChooser, MenuButton,
+Toolbar, StatusBar, PasswordBox); Stage 6 canvas
+zoom/pan/rulers, drag-rect creation, toolbox double-click
+insert, tab-order editor, control context menu; Stage 7
+Explorer depth (recursive tree, filter, file operations)
++ Project Properties (startup form, run args/env/working
+directory); Stage 8 code editor (replace, project
+search/replace, rust-analyzer definition/hover/rename/
+format, bookmarks, F9+gutter breakpoints). Flex designer
+work follows Tier 2, as Erin queued it.
+
 File tabs keep unsaved text when switching (undo history does not survive a
 switch — `EditorContent` is not cloneable).
 
@@ -234,8 +309,11 @@ switch — `EditorContent` is not cloneable).
 
 - **File**: New Project… (wizard), Import Project…, Open Folder…,
   Save, Save As…, Project Properties…, Quit RustyIDE. **Edit**: Undo, Redo, Cut, Copy,
-  Paste, Select All, Find… — all with working shortcuts (Ctrl+N/O/S/
-  Shift+S/Q, Ctrl+Z/Shift+Z, Ctrl+X/C/V/A/F). **View**: Explorer /
+  Paste, Select All, Find…, Find and Replace…, Search in Project…,
+  Go to Definition (F12), Hover, Rename Symbol…, Format Document,
+  Toggle Breakpoint (F9), Toggle/Next Bookmark — all with working
+  shortcuts (Ctrl+N/O/S/Shift+S/Q, Ctrl+Z/Shift+Z, Ctrl+X/C/V/A/F,
+  Ctrl+H, Ctrl+Shift+F). **View**: Explorer /
   Source Control / Database / Icon Editor / AI Assistant panels,
   Designer Window (undock / pop back in), Designer Toolbox,
   Designer Properties, Grid Snap, Terminal (bottom panel), Status Bar, Outline,
@@ -255,8 +333,10 @@ switch — `EditorContent` is not cloneable).
   refuses non-Cargo folders plainly, shows toolchain detection, and
   only adds what is ticked (forms/ dir, git init) before opening.
 - **Find bar** (Ctrl+F): query, n of m, previous/next (Enter/
-  Shift+Enter), case-sensitive toggle, Esc closes. The pinned editor
+  Shift+Enter), Case + whole-Word toggles, Replace row (Ctrl+H),
+  Project… opens the Search tab, Esc closes. The pinned editor
   has no match-highlight API, so the current match is selected.
+  (Tier 2 Stage 8; see the editor-depth section above.)
 - **Editor undo/redo**: snapshot history (the pinned editor has
   none), typing coalesces, cleared on file switch. AI Apply and
   completion accept are undoable too.
@@ -308,8 +388,10 @@ Every visible button is wired — there are no decorative controls:
   did not generate, and adds the pinned libcosmic dependency to
   `Cargo.toml` (logged) when the project lacks one. Hidden controls (Visible off) do not paint on the canvas
   and are omitted from the generated program.
-- Code tab: "Add breakpoint at cursor line" toggles a breakpoint at the
-  cursor; Breakpoints tab Remove buttons remove them.
+- Code tab: "Breakpoint (F9)" / F9 / gutter dot toggles a breakpoint;
+  Breakpoints tab Remove buttons remove them. Definition/Hover/
+  Rename…/Format/Bookmark buttons under the editor do what they
+  say, with the result or refusal shown under the editor.
 - Bottom: Console / Tasks / Breakpoints / Diagnostics tabs switch panels;
   Clear console clears the console; "Errors only" hides plain
   stdout/system lines and shows only stderr/panic rows. Console rows

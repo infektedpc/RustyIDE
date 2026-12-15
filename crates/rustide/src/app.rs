@@ -11,7 +11,8 @@
 //!   Undock; Toolbox left, canvas centre, Properties right).
 //!   The Designer header button / Design rail icon switches
 //!   panes; bottom Terminal | Tasks | Breakpoints | Problems |
-//!   Debug panel and status bar stay below either pane.
+//!   Debug | Profile | Translations | Search | Bookmarks panel
+//!   and status bar stay below either pane.
 //! * designer undocked — its own client-decorated window
 //!   (libcosmic multi-window): the form tabs + "+" live in
 //!   its title bar row itself, same row as the "Designer"
@@ -46,6 +47,7 @@ use cosmic::widget::{self, Id as WidgetId};
 use cosmic::{Application, Element};
 
 use rustide_core::ai::{self, ChatMessage, ContextPiece, ToolDef, ToolOutcome, TurnEvent};
+use rustide_core::bookmarks::{Bookmark, Bookmarks, Relocated};
 use rustide_core::breakpoints::Breakpoints;
 use rustide_core::codegen;
 use rustide_core::console::{classify_stderr_line, classify_stdout_line, ConsoleLine, LogLevel};
@@ -86,9 +88,10 @@ use rustide_core::project::{
 };
 use rustide_core::project_config::{self, EnvVar, ProjectConfig, ResolvedRunConfig};
 use rustide_core::run::{plan_run, OutputLine, RunRegeneration, Running};
+use rustide_core::search::{self, ReplaceOutcome, SearchReport};
 use rustide_core::settings::{self, Settings};
 use rustide_core::setup::{
-    apply_import, detect_toolchain, find_matches, inspect_import, ImportOptions, ImportReport,
+    apply_import, detect_toolchain, find_matches_opts, inspect_import, ImportOptions, ImportReport,
     ToolchainReport,
 };
 use rustide_core::sync_form_to_disk;
@@ -102,7 +105,7 @@ use crate::dap::{
     DapEvent, DapFrame, DapScope, DapStatus, DapVariable, DAP_ID_BASE,
 };
 use crate::flex::{flex_design_view, flex_inspector_view, login_demo_schema, FlexSchemaChoice};
-use crate::lsp::{CompletionItem, LspDiagnostic, LspEvent, LspStatus};
+use crate::lsp::{CompletionItem, LspDiagnostic, LspEvent, LspLocation, LspStatus};
 
 // Colours come from the selected theme's palette
 // (`rustide_core::theme`): Pluto Dark is Joel's exact palette
@@ -116,6 +119,12 @@ const CONSOLE_SCROLL_ID: &str = "console-scroll";
 const CODE_EDITOR_ID: &str = "code-editor";
 /// Widget id of the Find bar input, so Ctrl+F can focus it.
 const FIND_INPUT_ID: &str = "find-input";
+/// Widget id of the Find bar's Replace input (Ctrl+H focus).
+const REPLACE_INPUT_ID: &str = "replace-input";
+/// Widget id of the Search tab's query input (Ctrl+Shift+F).
+const SEARCH_INPUT_ID: &str = "search-input";
+/// Widget id of the Rename dialog's name input.
+const RENAME_INPUT_ID: &str = "rename-input";
 /// Widget id of the New Project name field, so opening the
 /// wizard focuses it (Gambas: name first, ready to type).
 const NP_NAME_ID: &str = "new-project-name";
@@ -534,6 +543,12 @@ pub enum BottomTab {
     /// from forms + `tr!`/`t!` literals, one editable column
     /// per language, saved to `i18n/translations.ron`.
     Translations,
+    /// Project-wide search + replace (Tier 2 Stage 8).
+    /// Appended after the existing seven tabs — their order
+    /// and placement are unchanged (layout lock).
+    Search,
+    /// Bookmarks list (Tier 2 Stage 8), appended likewise.
+    Bookmarks,
 }
 
 /// Which panel the code window's left column shows. The icon
@@ -1165,6 +1180,15 @@ enum MenuAction {
     Paste,
     SelectAll,
     Find,
+    FindReplace,
+    ProjectSearch,
+    GoToDefinition,
+    Hover,
+    RenameSymbol,
+    FormatDocument,
+    ToggleBreakpoint,
+    ToggleBookmark,
+    NextBookmark,
     ViewExplorer,
     ViewGit,
     ViewDatabase,
@@ -1204,6 +1228,15 @@ impl cosmic::widget::menu::action::MenuAction for MenuAction {
             MenuAction::Paste => Message::EditPaste,
             MenuAction::SelectAll => Message::EditSelectAll,
             MenuAction::Find => Message::FindOpen,
+            MenuAction::FindReplace => Message::FindReplaceOpen,
+            MenuAction::ProjectSearch => Message::SearchOpen,
+            MenuAction::GoToDefinition => Message::LspDefinition,
+            MenuAction::Hover => Message::LspHover,
+            MenuAction::RenameSymbol => Message::RenameOpen,
+            MenuAction::FormatDocument => Message::FormatDocument,
+            MenuAction::ToggleBreakpoint => Message::AddBreakpoint,
+            MenuAction::ToggleBookmark => Message::BookmarkToggle,
+            MenuAction::NextBookmark => Message::BookmarkNext,
             MenuAction::ViewExplorer => Message::RailFiles,
             MenuAction::ViewGit => Message::RailGit,
             MenuAction::ViewDatabase => Message::RailDatabase,
@@ -1457,6 +1490,50 @@ pub enum Message {
     FindPrevious,
     FindClose,
     FindCaseToggled(bool),
+    // Editor depth (Tier 2 Stage 8): replace in file, project
+    // search/replace, rust-analyzer definition/hover/rename/
+    // format, bookmarks, F9 + gutter breakpoints.
+    /// Ctrl+H / Edit > Find and Replace: open the Find bar
+    /// with the Replace input focused.
+    FindReplaceOpen,
+    FindReplaceChanged(String),
+    FindWholeWordToggled(bool),
+    FindReplaceOne,
+    FindReplaceAll,
+    /// Find bar "Project…" / Ctrl+Shift+F: the Search tab,
+    /// carrying the Find query over.
+    SearchOpen,
+    SearchQueryChanged(String),
+    SearchReplaceChanged(String),
+    SearchCaseToggled(bool),
+    SearchWholeWordToggled(bool),
+    SearchRun,
+    /// Arm the replace-in-project confirm (preview counts
+    /// shown); Confirm applies, Cancel disarms. Two steps,
+    /// never one click rewriting the project.
+    SearchReplaceArm,
+    SearchReplaceConfirm,
+    SearchReplaceCancel,
+    BookmarkToggle,
+    BookmarkNext,
+    BookmarkPrevious,
+    BookmarkJump(usize),
+    BookmarkRemove(usize),
+    /// Gutter clicks (1-based line): toggle breakpoint /
+    /// bookmark, or jump the cursor to the line.
+    GutterBreakpoint(usize),
+    GutterBookmark(usize),
+    GutterJump(usize),
+    LspDefinition,
+    LspHover,
+    LspHoverClose,
+    DefinitionJump(usize),
+    DefinitionClose,
+    RenameOpen,
+    RenameChanged(String),
+    RenameConfirm,
+    RenameCancel,
+    FormatDocument,
     // View menu (menu round): zoom + maximise; panel toggles
     // reuse the Settings toggle messages.
     ViewZoomIn,
@@ -4321,6 +4398,34 @@ enum DapPending {
     Threads,
 }
 
+/// What a pending rust-analyzer editor request means (Tier 2
+/// Stage 8), keyed by request id in `App::lsp_pending` like
+/// `DapPending`. `Formatting` remembers the buffer it was
+/// asked against so a reply landing after further typing is
+/// refused visibly instead of splicing stale edits.
+#[derive(Debug, Clone)]
+enum LspPending {
+    Definition,
+    Hover,
+    Rename {
+        new_name: String,
+    },
+    Formatting {
+        path: PathBuf,
+        original_text: String,
+    },
+}
+
+/// The Rename Symbol dialog draft: the symbol under the
+/// cursor when it opened, the typed new name, and the
+/// visible refusal reason when a confirm is rejected.
+#[derive(Debug, Clone)]
+struct RenameState {
+    old_name: String,
+    new_name: String,
+    error: Option<String>,
+}
+
 pub struct App {
     core: Core,
     project: Option<Project>,
@@ -4692,6 +4797,38 @@ pub struct App {
     /// Index of the current match within `find_matches` of
     /// the live buffer; clamped whenever matches recompute.
     find_index: usize,
+    // Editor depth (Tier 2 Stage 8).
+    find_replace: String,
+    find_whole_word: bool,
+    /// Last replace result / refusal, shown in the Find bar.
+    find_notice: Option<String>,
+    /// Project bookmarks (`rustide-bookmarks.json` sidecar,
+    /// loaded on project open like breakpoints).
+    bookmarks: Bookmarks,
+    /// Search tab state: query/replace/options, the last
+    /// report (preview for replace), the visible notice, and
+    /// whether the replace confirm is armed.
+    search_query: String,
+    search_replace: String,
+    search_case_sensitive: bool,
+    search_whole_word: bool,
+    search_report: Option<SearchReport>,
+    search_notice: Option<String>,
+    search_replace_armed: bool,
+    /// Hover panel text under the editor (`None` = closed).
+    hover_text: Option<String>,
+    /// Multiple definition targets, listed under the editor
+    /// for the user to pick (empty = no panel).
+    definition_results: Vec<LspLocation>,
+    rename_dialog: Option<RenameState>,
+    /// In-flight editor requests by id + when sent (Poll
+    /// expires them visibly after a timeout).
+    lsp_pending: HashMap<u64, (LspPending, Instant)>,
+    lsp_next_id: u64,
+    /// Last editor-action result/refusal, shown under the
+    /// editor — LSP unavailable is a visible reason, never a
+    /// silent nothing.
+    editor_notice: Option<String>,
     // Explorer depth (Tier 2 Stage 7): the recursive tree
     // (the flat `tree` above stays for the first-form pick
     // and other flat consumers; both refresh together in
@@ -6924,7 +7061,13 @@ impl App {
         self.lsp_notify_did_change_text(&path, &text);
         let character = crate::lsp::byte_col_to_utf16(before, before.len());
         let id = self.completion_next_id;
-        self.completion_next_id += 1;
+        // Wrap inside the completion id space so it can never
+        // collide with editor-request ids (EDITOR_ID_BASE).
+        self.completion_next_id = if id + 1 >= crate::lsp::EDITOR_ID_BASE {
+            crate::lsp::COMPLETION_ID_BASE
+        } else {
+            id + 1
+        };
         self.completion_pending_id = Some(id);
         // The trigger char itself is not part of the word, so
         // the filter starts empty (full list shown).
@@ -7039,12 +7182,22 @@ impl App {
                         }
                     }
                 }
+                LspEvent::Response { id, result, error } => {
+                    self.apply_lsp_response(id, result, error);
+                }
                 LspEvent::Exited(code) => {
                     self.lsp_status = LspStatus::Failed(format!(
                         "rust-analyzer exited (code {})",
                         code.map(|c| c.to_string())
                             .unwrap_or_else(|| "signal".to_string())
                     ));
+                    if !self.lsp_pending.is_empty() {
+                        let n = self.lsp_pending.len();
+                        self.lsp_pending.clear();
+                        self.editor_notice = Some(format!(
+                            "rust-analyzer exited with {n} editor request(s) unanswered."
+                        ));
+                    }
                     self.log("rust-analyzer exited — diagnostics are no longer updated.");
                 }
             }
@@ -7779,6 +7932,16 @@ impl App {
         let kind = detect_project_kind(&path);
         let project = Project::new(name, kind, path.clone());
         self.breakpoints = Breakpoints::load(&path);
+        self.bookmarks = Bookmarks::load(&path);
+        self.search_report = None;
+        self.search_notice = None;
+        self.search_replace_armed = false;
+        self.hover_text = None;
+        self.definition_results.clear();
+        self.rename_dialog = None;
+        self.lsp_pending.clear();
+        self.editor_notice = None;
+        self.find_notice = None;
         self.project = Some(project);
         // Explorer state belongs to the old project: reset
         // it, with src/ and forms/ expanded as the flat list
@@ -8185,6 +8348,21 @@ impl App {
             if changed {
                 let _ = self.breakpoints.save(root);
             }
+            let mut marks_changed = false;
+            let marks: Vec<_> = self.bookmarks.items.iter().cloned().collect();
+            for mark in marks {
+                if let Some(rest) =
+                    explorer::remap_path(std::path::Path::new(&mark.file), &old_rel, new_rel)
+                {
+                    self.bookmarks.remove(&mark.file, mark.line);
+                    self.bookmarks
+                        .toggle(&rest.to_string_lossy(), mark.line, &mark.preview);
+                    marks_changed = true;
+                }
+            }
+            if marks_changed {
+                let _ = self.bookmarks.save(root);
+            }
         }
         // Form internal name follows the file stem.
         let new_is_form = new
@@ -8441,6 +8619,17 @@ impl App {
             if changed {
                 let _ = self.breakpoints.save(root);
             }
+            let marks: Vec<_> = self.bookmarks.items.iter().cloned().collect();
+            let mut marks_changed = false;
+            for mark in marks {
+                if explorer::path_within(std::path::Path::new(&mark.file), &rel) {
+                    self.bookmarks.remove(&mark.file, mark.line);
+                    marks_changed = true;
+                }
+            }
+            if marks_changed {
+                let _ = self.bookmarks.save(root);
+            }
         }
     }
 
@@ -8664,6 +8853,7 @@ impl App {
             || self.import_error.is_some()
             || self.show_save_as_fallback
             || self.project_dialog.is_some()
+            || self.rename_dialog.is_some()
             || self.explorer_delete_confirm.is_some();
         match key {
             // Tier 1 designer shortcuts: F4 Properties panel,
@@ -8679,12 +8869,43 @@ impl App {
                     !self.settings.show_toolbox,
                 ));
             }
+            // F12 is context-sensitive (Tier 2 Stage 8): in
+            // the designer (or while its docked pane shows)
+            // it switches form -> code, as Tier 1 settled;
+            // in the code pane with a file open it is
+            // go-to-definition (the editor convention). With
+            // no file open it still switches to the designer.
+            // Code -> designer otherwise stays on the
+            // Designer header button / Design rail icon.
             keyboard::Key::Named(keyboard::key::Named::F12) if !dialog_open => {
                 if in_designer || self.designer_pane_visible() {
                     self.show_code_pane();
+                } else if self.code_pane_visible() && self.editor_path.is_some() {
+                    return self.update(Message::LspDefinition);
                 } else {
                     return self.update(Message::ToggleDesignerPane);
                 }
+            }
+            // F9 toggles a breakpoint at the cursor line
+            // (code pane only; the gutter dot and the button
+            // under the editor do the same).
+            keyboard::Key::Named(keyboard::key::Named::F9)
+                if !in_designer && !dialog_open && self.code_pane_visible() =>
+            {
+                return self.update(Message::AddBreakpoint);
+            }
+            // Bookmarks: Ctrl+F2 toggle, F2 next, Shift+F2
+            // previous (code pane only).
+            keyboard::Key::Named(keyboard::key::Named::F2)
+                if !in_designer && !dialog_open && self.code_pane_visible() =>
+            {
+                return self.update(if modifiers.command() {
+                    Message::BookmarkToggle
+                } else if modifiers.shift() {
+                    Message::BookmarkPrevious
+                } else {
+                    Message::BookmarkNext
+                });
             }
             // F5 toggles Run/Stop like the button (Joel),
             // except paused at a breakpoint, where F5 is
@@ -8806,6 +9027,19 @@ impl App {
             }
             keyboard::Key::Named(keyboard::key::Named::Escape) if self.project_dialog.is_some() => {
                 return self.update(Message::ProjectPropertiesCancel);
+            }
+            keyboard::Key::Named(keyboard::key::Named::Escape) if self.rename_dialog.is_some() => {
+                return self.update(Message::RenameCancel);
+            }
+            keyboard::Key::Named(keyboard::key::Named::Escape)
+                if self.hover_text.is_some() && !in_designer =>
+            {
+                return self.update(Message::LspHoverClose);
+            }
+            keyboard::Key::Named(keyboard::key::Named::Escape)
+                if !self.definition_results.is_empty() && !in_designer =>
+            {
+                return self.update(Message::DefinitionClose);
             }
             keyboard::Key::Named(keyboard::key::Named::Escape)
                 if self.explorer_edit.is_some() && !in_designer =>
@@ -8954,13 +9188,48 @@ impl App {
                     }
                 }
             }
+            // Format Document: Shift+Alt+F (editor
+            // convention), code pane only. No Ctrl, so it
+            // cannot collide with the designer Ctrl+Alt
+            // layout keys.
+            keyboard::Key::Character(c)
+                if modifiers.alt()
+                    && modifiers.shift()
+                    && !modifiers.command()
+                    && !in_designer
+                    && !dialog_open
+                    && self.code_pane_visible()
+                    && (c.as_str() == "f" || c.as_str() == "F") =>
+            {
+                return self.update(Message::FormatDocument);
+            }
             keyboard::Key::Character(c) if modifiers.command() && !in_designer && !dialog_open => {
                 // Main-window menu shortcuts. Ctrl+X/C/V/A
                 // usually arrive Captured by the focused
                 // editor (native bindings); reaching here
                 // means focus was elsewhere, so route them to
                 // the same Edit actions as the menu.
-                let message = match (c.as_str(), modifiers.shift()) {
+                // Ctrl+Alt+H hover, Ctrl+Alt+R rename (code
+                // pane; the designer arm above owns Ctrl+Alt
+                // while the designer is focused).
+                if modifiers.alt() && !modifiers.shift() {
+                    let message = match c.as_str() {
+                        "h" => Some(Message::LspHover),
+                        "r" => Some(Message::RenameOpen),
+                        _ => None,
+                    };
+                    if let Some(message) = message {
+                        if self.editor_visible() && self.editor_path.is_some() {
+                            return self.update(message);
+                        }
+                    }
+                    return Task::none();
+                }
+                // Shift makes the logical key uppercase
+                // ("F" for Ctrl+Shift+F); normalise so the
+                // table below matches either case.
+                let key = c.to_lowercase();
+                let message = match (key.as_str(), modifiers.shift()) {
                     ("n", false) => Some(Message::NewProjectDialog),
                     ("o", false) => Some(Message::OpenFolderDialog),
                     ("s", false) => Some(Message::Save),
@@ -8973,6 +9242,8 @@ impl App {
                     ("v", false) => Some(Message::EditPaste),
                     ("a", false) => Some(Message::EditSelectAll),
                     ("f", false) => Some(Message::FindOpen),
+                    ("f", true) => Some(Message::SearchOpen),
+                    ("h", false) => Some(Message::FindReplaceOpen),
                     ("=", false) | ("+", true) => Some(Message::ViewZoomIn),
                     ("-", false) => Some(Message::ViewZoomOut),
                     ("0", false) => Some(Message::ViewZoomReset),
@@ -8990,6 +9261,7 @@ impl App {
                             | Message::EditPaste
                             | Message::EditSelectAll
                             | Message::FindOpen
+                            | Message::FindReplaceOpen
                     );
                     if !edit_action || (self.editor_visible() && self.editor_path.is_some()) {
                         return self.update(message);
@@ -9094,10 +9366,11 @@ impl App {
 
     /// Current find matches in the live buffer.
     fn current_find_matches(&self) -> Vec<rustide_core::setup::FindMatch> {
-        find_matches(
+        find_matches_opts(
             &self.editor.text(),
             &self.find_query,
             self.find_case_sensitive,
+            self.find_whole_word,
         )
     }
 
@@ -9123,6 +9396,844 @@ impl App {
         for _ in 0..m.len_chars {
             self.editor
                 .perform(EditorAction::Select(EditorMotion::Right));
+        }
+    }
+
+    // --- Editor depth (Tier 2 Stage 8) ---
+
+    /// Replace the whole editor buffer as ONE undo entry
+    /// (replace-all, format, rename touching the active
+    /// file), cursor restored to (line, column) 0-based.
+    fn editor_replace_buffer(&mut self, new_text: String, line: usize, column: usize) {
+        self.editor_push_undo(false);
+        self.editor = EditorContent::with_text(&new_text);
+        self.editor.move_to(cosmic::widget::text_editor::Cursor {
+            position: cosmic::widget::text_editor::Position { line, column },
+            selection: None,
+        });
+        self.editor_dirty = true;
+        self.outline_dirty = true;
+        self.completion_dismiss();
+        self.rescan_tasks();
+    }
+
+    /// Find bar Replace: replace the current match, then
+    /// select the next one. The result (or why not) shows in
+    /// the Find bar and the Terminal.
+    fn find_replace_one(&mut self) {
+        let matches = self.current_find_matches();
+        if matches.is_empty() {
+            self.find_notice = Some(format!(
+                "Nothing to replace — no matches for {:?}.",
+                self.find_query
+            ));
+            return;
+        }
+        let index = self.find_index.min(matches.len() - 1);
+        let m = matches[index];
+        let Some(new_text) = search::replace_one(&self.editor.text(), m, &self.find_replace) else {
+            self.find_notice = Some("That match went stale — search again.".to_string());
+            return;
+        };
+        self.editor_replace_buffer(new_text, m.line, m.column);
+        let remaining = self.current_find_matches().len();
+        self.find_notice = Some(format!("Replaced 1 occurrence; {remaining} remaining."));
+        if remaining > 0 {
+            self.find_jump(index.min(remaining - 1));
+        }
+    }
+
+    /// Find bar Replace All: every match, one undo entry,
+    /// count shown.
+    fn find_replace_all(&mut self) {
+        let (new_text, count) = search::replace_all(
+            &self.editor.text(),
+            &self.find_query,
+            &self.find_replace,
+            self.find_case_sensitive,
+            self.find_whole_word,
+        );
+        if count == 0 {
+            self.find_notice = Some(format!(
+                "Nothing to replace — no matches for {:?}.",
+                self.find_query
+            ));
+            return;
+        }
+        let pos = self.editor.cursor().position;
+        self.editor_replace_buffer(new_text, pos.line, pos.column);
+        self.find_index = 0;
+        self.find_notice = Some(format!(
+            "Replaced {count} occurrence{} in this file (one Ctrl+Z undoes it).",
+            if count == 1 { "" } else { "s" }
+        ));
+        self.log(format!(
+            "Replace all: {count} occurrence(s) of {:?} replaced in the open file.",
+            self.find_query
+        ));
+    }
+
+    /// Run the project search (Search tab). Synchronous but
+    /// bounded by the core caps; the notice reports hits,
+    /// files searched/skipped, truncation, and that results
+    /// come from disk (dirty buffers may differ).
+    fn search_run(&mut self) {
+        self.search_replace_armed = false;
+        let Some(project) = self.project.clone() else {
+            self.search_notice = Some("No project open — open a project first.".to_string());
+            return;
+        };
+        if self.search_query.is_empty() {
+            self.search_report = None;
+            self.search_notice = Some("Type something to search for.".to_string());
+            return;
+        }
+        let report = search::search_project(
+            &project.path,
+            &self.search_query,
+            self.search_case_sensitive,
+            self.search_whole_word,
+        );
+        let dirty = self.dirty_files().len();
+        let mut notice = format!(
+            "{} hit{} in {} file{} ({} files searched, {} skipped as binary/oversize{}).",
+            report.hits.len(),
+            if report.hits.len() == 1 { "" } else { "s" },
+            report.per_file_counts().len(),
+            if report.per_file_counts().len() == 1 {
+                ""
+            } else {
+                "s"
+            },
+            report.files_searched,
+            report.files_skipped,
+            if report.truncated {
+                "; hit/file cap reached — results truncated"
+            } else {
+                ""
+            },
+        );
+        if dirty > 0 {
+            notice.push_str(&format!(
+                " Results are from disk; {dirty} unsaved file(s) may differ."
+            ));
+        }
+        self.search_notice = Some(notice);
+        self.search_report = Some(report);
+    }
+
+    /// Confirmed replace-in-project. Dirty open files are
+    /// skipped and named; replaced clean buffers reload from
+    /// disk; the search re-runs so the list is fresh, with
+    /// the replace summary kept as the notice.
+    fn search_replace_confirm(&mut self) {
+        self.search_replace_armed = false;
+        let Some(report) = self.search_report.clone() else {
+            self.search_notice = Some("Search first, then replace.".to_string());
+            return;
+        };
+        let dirty: HashSet<PathBuf> = self.dirty_files().into_iter().collect();
+        let outcomes = search::apply_project_replace(
+            &report,
+            &self.search_query,
+            &self.search_replace,
+            self.search_case_sensitive,
+            self.search_whole_word,
+            &dirty,
+        );
+        let mut total = 0usize;
+        let mut files_changed: Vec<PathBuf> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        for (path, outcome) in &outcomes {
+            let rel = self
+                .relative_display(path)
+                .unwrap_or_else(|| path.display().to_string());
+            match outcome {
+                ReplaceOutcome::Replaced(n) => {
+                    total += n;
+                    if *n > 0 {
+                        files_changed.push(path.clone());
+                    }
+                }
+                ReplaceOutcome::SkippedDirty => skipped.push(rel),
+                ReplaceOutcome::Failed(e) => failed.push(format!("{rel}: {e}")),
+            }
+        }
+        // Reload clean buffers that changed on disk.
+        for path in &files_changed {
+            if self.editor_path.as_ref() == Some(path) && !self.editor_dirty {
+                if let Ok(text) = fs::read_to_string(path) {
+                    let pos = self.editor.cursor().position;
+                    self.editor = EditorContent::with_text(&text);
+                    self.editor.move_to(cosmic::widget::text_editor::Cursor {
+                        position: pos,
+                        selection: None,
+                    });
+                    self.outline_dirty = true;
+                    self.rescan_tasks();
+                }
+            } else if let Some((_, is_dirty)) = self.file_texts.get(path) {
+                if !is_dirty {
+                    self.file_texts.remove(path);
+                }
+            }
+        }
+        if !files_changed.is_empty() {
+            self.lsp_notify_watched(&files_changed);
+        }
+        let mut summary = format!(
+            "Replaced {total} occurrence{} in {} file{}.",
+            if total == 1 { "" } else { "s" },
+            files_changed.len(),
+            if files_changed.len() == 1 { "" } else { "s" },
+        );
+        if !skipped.is_empty() {
+            summary.push_str(&format!(
+                " Skipped unsaved file(s), untouched: {} — save, then search again.",
+                skipped.join(", ")
+            ));
+        }
+        if !failed.is_empty() {
+            summary.push_str(&format!(" Failed: {}.", failed.join("; ")));
+        }
+        self.log(summary.clone());
+        // Fresh hit list, keeping the summary visible.
+        self.search_run();
+        self.search_notice = Some(summary);
+    }
+
+    /// Toggle a breakpoint at a 1-based line in the open file
+    /// (F9, gutter dot, the button under the editor, Edit
+    /// menu — one path, so the Breakpoints tab and the next
+    /// Debug launch always agree).
+    fn toggle_breakpoint_at(&mut self, line: usize) {
+        let Some(path) = self.editor_path.clone() else {
+            self.editor_notice =
+                Some("Open a code file first, then toggle a breakpoint (F9).".to_string());
+            self.log("Open a code file first, then toggle a breakpoint (F9).");
+            return;
+        };
+        let file = self
+            .relative_display(&path)
+            .unwrap_or_else(|| path.display().to_string());
+        let now_set = self.breakpoints.toggle(&file, line);
+        if let Some(project) = &self.project {
+            if let Err(e) = self.breakpoints.save(&project.path) {
+                self.log(format!("Breakpoint not saved: {e}"));
+            }
+        }
+        let mut msg = format!(
+            "Breakpoint {} at {file}:{line}",
+            if now_set { "set" } else { "removed" }
+        );
+        if self.dap_status.is_active() {
+            // gdb got its breakpoints at launch; a live change
+            // is not pushed into the running session.
+            msg.push_str(" (applies at the next Debug launch)");
+        }
+        self.editor_notice = Some(msg.clone());
+        self.log(msg);
+    }
+
+    /// Toggle a bookmark at a 1-based line in the open file
+    /// (Ctrl+F2, gutter flag), remembering the line text for
+    /// stale-line relocation.
+    fn toggle_bookmark_at(&mut self, line: usize) {
+        let Some(path) = self.editor_path.clone() else {
+            self.editor_notice =
+                Some("Open a code file first, then toggle a bookmark (Ctrl+F2).".to_string());
+            self.log("Open a code file first, then toggle a bookmark (Ctrl+F2).");
+            return;
+        };
+        let file = self
+            .relative_display(&path)
+            .unwrap_or_else(|| path.display().to_string());
+        let preview = self
+            .editor
+            .line(line.saturating_sub(1))
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        let now_set = self.bookmarks.toggle(&file, line, &preview);
+        if let Some(project) = &self.project {
+            if let Err(e) = self.bookmarks.save(&project.path) {
+                self.log(format!("Bookmark not saved: {e}"));
+            }
+        }
+        let msg = format!(
+            "Bookmark {} at {file}:{line}",
+            if now_set { "set" } else { "removed" }
+        );
+        self.editor_notice = Some(msg.clone());
+        self.log(msg);
+    }
+
+    /// Jump to a bookmark, relocating it against the file's
+    /// current text (buffer if open, else disk). Moved
+    /// bookmarks self-heal their stored line; stale ones
+    /// land on the stored line and say so.
+    fn bookmark_jump(&mut self, bookmark: Bookmark) {
+        let path = if PathBuf::from(&bookmark.file).is_absolute() {
+            PathBuf::from(&bookmark.file)
+        } else {
+            match &self.project {
+                Some(p) => p.path.join(&bookmark.file),
+                None => PathBuf::from(&bookmark.file),
+            }
+        };
+        if !path.exists()
+            && self.editor_path.as_ref() != Some(&path)
+            && !self.file_texts.contains_key(&path)
+        {
+            let msg = format!(
+                "Bookmark {}:{} — that file no longer exists.",
+                bookmark.file, bookmark.line
+            );
+            self.editor_notice = Some(msg.clone());
+            self.log(msg);
+            return;
+        }
+        let text = if self.editor_path.as_ref() == Some(&path) {
+            self.editor.text()
+        } else if let Some((stashed, _)) = self.file_texts.get(&path) {
+            stashed.clone()
+        } else {
+            fs::read_to_string(&path).unwrap_or_default()
+        };
+        let relocated = Bookmarks::relocate(&bookmark, &text);
+        let line = relocated.line();
+        match relocated {
+            Relocated::Moved(new_line) => {
+                self.bookmarks
+                    .move_to(&bookmark.file, bookmark.line, new_line);
+                if let Some(project) = &self.project {
+                    let _ = self.bookmarks.save(&project.path);
+                }
+                self.log(format!(
+                    "Bookmark followed its line: {}:{} is now line {new_line}.",
+                    bookmark.file, bookmark.line
+                ));
+            }
+            Relocated::Stale(_) => {
+                let msg = format!(
+                    "Bookmark {}:{} is stale — its line text is gone; jumping to the stored line.",
+                    bookmark.file, bookmark.line
+                );
+                self.editor_notice = Some(msg.clone());
+                self.log(msg);
+            }
+            Relocated::Exact(_) => {}
+        }
+        self.load_code_file(&path);
+        self.show_code_pane();
+        self.editor.move_to(cosmic::widget::text_editor::Cursor {
+            position: cosmic::widget::text_editor::Position {
+                line: line.saturating_sub(1),
+                column: 0,
+            },
+            selection: None,
+        });
+    }
+
+    /// F2 / Shift+F2: next/previous bookmark from the cursor,
+    /// wrapping. Empty set says how to make one.
+    fn bookmark_step(&mut self, forward: bool) {
+        if self.bookmarks.is_empty() {
+            let msg = "No bookmarks yet — Ctrl+F2 sets one at the cursor line.".to_string();
+            self.editor_notice = Some(msg.clone());
+            self.log(msg);
+            return;
+        }
+        let (file, line) = match &self.editor_path {
+            Some(path) => (
+                self.relative_display(path)
+                    .unwrap_or_else(|| path.display().to_string()),
+                self.editor.cursor().position.line + 1,
+            ),
+            None => (String::new(), 0),
+        };
+        let target = if forward {
+            self.bookmarks.next(&file, line)
+        } else {
+            self.bookmarks.previous(&file, line)
+        };
+        if let Some(bookmark) = target {
+            self.bookmark_jump(bookmark);
+        }
+    }
+
+    /// The identifier at the cursor (for the Rename dialog's
+    /// prefill), or empty when the cursor is not on one.
+    fn word_at_cursor(&self) -> String {
+        let pos = self.editor.cursor().position;
+        let Some(line) = self.editor.line(pos.line) else {
+            return String::new();
+        };
+        let col = pos.column.min(line.text.len());
+        let before = line.text.get(..col).unwrap_or("");
+        let after = line.text.get(col..).unwrap_or("");
+        let head = crate::lsp::partial_word(before);
+        let tail: String = after
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        format!("{head}{tail}")
+    }
+
+    /// Why a rust-analyzer editor action cannot run right
+    /// now, in plain words — `None` when it can. Every
+    /// caller shows this (notice + Terminal): no silent
+    /// nothing when the server is unavailable.
+    fn lsp_action_blocker(&self, action: &str) -> Option<String> {
+        let Some(path) = &self.editor_path else {
+            return Some(format!("{action}: open a Rust file first."));
+        };
+        if path.extension().is_none_or(|e| e != "rs") {
+            return Some(format!(
+                "{action}: rust-analyzer only works on Rust (.rs) files."
+            ));
+        }
+        match &self.lsp_status {
+            LspStatus::Running if self.lsp_outbound.is_some() => None,
+            LspStatus::NotFound => Some(format!(
+                "{action}: rust-analyzer is not installed — install it \
+                 (e.g. `rustup component add rust-analyzer`), then reopen the project."
+            )),
+            LspStatus::Starting => Some(format!(
+                "{action}: rust-analyzer is still starting — try again in a moment."
+            )),
+            LspStatus::Failed(e) => Some(format!(
+                "{action}: rust-analyzer failed ({e}) — reopen the project to retry."
+            )),
+            _ => Some(format!(
+                "{action}: rust-analyzer is not running — open a project first."
+            )),
+        }
+    }
+
+    fn editor_notice_log(&mut self, msg: String) {
+        self.editor_notice = Some(msg.clone());
+        self.log(msg);
+    }
+
+    /// Send one editor request (definition/hover/rename/
+    /// formatting) for the cursor position, syncing the
+    /// in-memory buffer to the server first so it answers
+    /// against what is on screen. Callers check
+    /// `lsp_action_blocker` first; a send failure here still
+    /// reports visibly.
+    fn lsp_editor_request(&mut self, pending: LspPending) {
+        let Some(path) = self.editor_path.clone() else {
+            return;
+        };
+        if !self.lsp_opened.contains(&path) {
+            self.lsp_notify_watched(std::slice::from_ref(&path));
+        }
+        let text = self.editor.text();
+        self.lsp_notify_did_change_text(&path, &text);
+        let pos = self.editor.cursor().position;
+        let line_text = self
+            .editor
+            .line(pos.line)
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        let character = crate::lsp::byte_col_to_utf16(&line_text, pos.column);
+        let uri = crate::lsp::file_uri(&path);
+        let (method, params, label) = match &pending {
+            LspPending::Definition => (
+                "textDocument/definition",
+                crate::lsp::position_params(&uri, pos.line, character),
+                "Go to definition",
+            ),
+            LspPending::Hover => (
+                "textDocument/hover",
+                crate::lsp::position_params(&uri, pos.line, character),
+                "Hover",
+            ),
+            LspPending::Rename { new_name } => (
+                "textDocument/rename",
+                crate::lsp::rename_params(&uri, pos.line, character, new_name),
+                "Rename",
+            ),
+            LspPending::Formatting { .. } => (
+                "textDocument/formatting",
+                crate::lsp::formatting_params(&uri, self.settings.tab_width),
+                "Format",
+            ),
+        };
+        let id = self.lsp_next_id;
+        self.lsp_next_id = if id >= 999_999 {
+            crate::lsp::EDITOR_ID_BASE
+        } else {
+            id + 1
+        };
+        let sent = self.lsp_outbound.as_ref().is_some_and(|tx| {
+            tx.try_send(crate::lsp::request_json(id, method, params))
+                .is_ok()
+        });
+        if sent {
+            self.lsp_pending.insert(id, (pending, Instant::now()));
+            self.editor_notice = Some(format!("{label}: asking rust-analyzer…"));
+        } else {
+            self.editor_notice_log(format!(
+                "{label}: could not reach rust-analyzer — reopen the project to restart it."
+            ));
+        }
+    }
+
+    /// F12 in the code pane / Edit > Go to Definition.
+    fn lsp_definition(&mut self) {
+        if let Some(blocker) = self.lsp_action_blocker("Go to definition") {
+            self.editor_notice_log(blocker);
+            return;
+        }
+        self.definition_results.clear();
+        self.lsp_editor_request(LspPending::Definition);
+    }
+
+    /// Hover button / Ctrl+Alt+H / Edit > Hover.
+    fn lsp_hover(&mut self) {
+        if let Some(blocker) = self.lsp_action_blocker("Hover") {
+            self.hover_text = Some(blocker.clone());
+            self.editor_notice_log(blocker);
+            return;
+        }
+        self.lsp_editor_request(LspPending::Hover);
+    }
+
+    /// Edit > Rename Symbol / Ctrl+Alt+R: open the dialog
+    /// prefilled with the word at the cursor. Unavailable
+    /// server = visible reason, no dead dialog.
+    fn rename_open(&mut self) -> Task<Message> {
+        if let Some(blocker) = self.lsp_action_blocker("Rename symbol") {
+            self.editor_notice_log(blocker);
+            return Task::none();
+        }
+        let word = self.word_at_cursor();
+        self.rename_dialog = Some(RenameState {
+            old_name: word.clone(),
+            new_name: word,
+            error: None,
+        });
+        cosmic::iced::widget::operation::focus(WidgetId::new(RENAME_INPUT_ID))
+    }
+
+    /// Format Document (Shift+Alt+F): rust-analyzer when it
+    /// runs, else the rustfmt fallback. Either way the
+    /// result is one undo entry and the outcome is shown.
+    fn format_document(&mut self) {
+        let Some(path) = self.editor_path.clone() else {
+            self.editor_notice_log("Format: open a Rust file first.".to_string());
+            return;
+        };
+        if path.extension().is_none_or(|e| e != "rs") {
+            self.editor_notice_log(
+                "Format: only Rust (.rs) files can be formatted here.".to_string(),
+            );
+            return;
+        }
+        if self.lsp_action_blocker("Format").is_none() {
+            let original_text = self.editor.text();
+            self.lsp_editor_request(LspPending::Formatting {
+                path,
+                original_text,
+            });
+        } else {
+            let reason = self
+                .lsp_action_blocker("Format")
+                .unwrap_or_else(|| "rust-analyzer unavailable".to_string());
+            self.format_with_rustfmt(&format!("rust-analyzer unavailable ({reason})"));
+        }
+    }
+
+    /// rustfmt fallback: pipe the buffer through `rustfmt`
+    /// on stdin. Missing/failing rustfmt is a visible reason
+    /// with its own stderr, never a silent nothing.
+    fn format_with_rustfmt(&mut self, why: &str) {
+        use std::io::Write;
+        let text = self.editor.text();
+        let mut child = match std::process::Command::new("rustfmt")
+            .args(["--edition", "2021"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                self.editor_notice_log(format!(
+                    "Format: {why}, and rustfmt could not run ({e}) — \
+                     install it with `rustup component add rustfmt`."
+                ));
+                return;
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        match child.wait_with_output() {
+            Ok(output) if output.status.success() => {
+                let formatted = String::from_utf8_lossy(&output.stdout).into_owned();
+                if formatted == text {
+                    self.editor_notice_log(format!("Format: already formatted (rustfmt; {why})."));
+                } else {
+                    let pos = self.editor.cursor().position;
+                    self.editor_replace_buffer(formatted, pos.line, pos.column);
+                    self.editor_notice_log(format!(
+                        "Formatted with rustfmt ({why}). One Ctrl+Z undoes it."
+                    ));
+                }
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let first = stderr.lines().next().unwrap_or("unknown error");
+                self.editor_notice_log(format!(
+                    "Format: rustfmt refused this file ({first}). Fix the syntax, then format again."
+                ));
+            }
+            Err(e) => {
+                self.editor_notice_log(format!("Format: rustfmt failed to run ({e})."));
+            }
+        }
+    }
+
+    /// Jump the editor to an LSP location (definition
+    /// target), converting its UTF-16 column against the
+    /// target line's text.
+    fn jump_to_lsp_location(&mut self, location: &LspLocation) {
+        if !location.path.exists() && self.editor_path.as_ref() != Some(&location.path) {
+            self.editor_notice_log(format!(
+                "Definition is in {}, which does not exist on disk.",
+                location.path.display()
+            ));
+            return;
+        }
+        self.load_code_file(&location.path);
+        self.show_code_pane();
+        let line = location.line.saturating_sub(1);
+        let column = self
+            .editor
+            .line(line)
+            .map(|l| crate::lsp::utf16_col_to_byte(&l.text, location.character))
+            .unwrap_or(0);
+        self.editor.move_to(cosmic::widget::text_editor::Cursor {
+            position: cosmic::widget::text_editor::Position { line, column },
+            selection: None,
+        });
+        let rel = self
+            .relative_display(&location.path)
+            .unwrap_or_else(|| location.path.display().to_string());
+        self.editor_notice = Some(format!("Definition: {rel}:{}", location.line));
+    }
+
+    /// Apply a rename WorkspaceEdit. Preflight first: every
+    /// file must be inside the project and its edits must
+    /// apply cleanly to its current text (unsaved buffer when
+    /// open, disk otherwise) — any failure refuses the whole
+    /// rename with the reason, so a half-renamed project
+    /// cannot happen. Open dirty files are edited in place
+    /// (buffer stays dirty; Save writes them), closed files
+    /// are written to disk.
+    fn apply_rename_edit(&mut self, new_name: &str, result: &serde_json::Value) {
+        let edit = crate::lsp::parse_workspace_edit(result);
+        if edit.unsupported > 0 {
+            self.editor_notice_log(format!(
+                "Rename refused: rust-analyzer asked for {} file operation(s) \
+                 (create/rename/delete) this IDE does not apply. Nothing changed.",
+                edit.unsupported
+            ));
+            return;
+        }
+        let total_edits: usize = edit.files.iter().map(|f| f.edits.len()).sum();
+        if total_edits == 0 {
+            self.editor_notice_log(format!(
+                "Rename: rust-analyzer found nothing to rename to {new_name:?} here. Nothing changed."
+            ));
+            return;
+        }
+        // Preflight: compute every file's new text first.
+        let mut planned: Vec<(PathBuf, String, usize)> = Vec::new();
+        for file in &edit.files {
+            if let Some(project) = &self.project {
+                if !file.path.starts_with(&project.path) {
+                    self.editor_notice_log(format!(
+                        "Rename refused: it would edit {}, outside the project. Nothing changed.",
+                        file.path.display()
+                    ));
+                    return;
+                }
+            }
+            let current = if self.editor_path.as_ref() == Some(&file.path) {
+                self.editor.text()
+            } else if let Some((stashed, _)) = self.file_texts.get(&file.path) {
+                stashed.clone()
+            } else {
+                match fs::read_to_string(&file.path) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        self.editor_notice_log(format!(
+                            "Rename refused: cannot read {} ({e}). Nothing changed.",
+                            file.path.display()
+                        ));
+                        return;
+                    }
+                }
+            };
+            match crate::lsp::apply_text_edits(&current, &file.edits) {
+                Ok(new_text) => planned.push((file.path.clone(), new_text, file.edits.len())),
+                Err(e) => {
+                    self.editor_notice_log(format!(
+                        "Rename refused: edits for {} do not fit its current text ({e}) — \
+                         the file may have changed since the request. Nothing changed.",
+                        file.path.display()
+                    ));
+                    return;
+                }
+            }
+        }
+        // Commit.
+        let mut dirty_touched: Vec<String> = Vec::new();
+        let mut disk_written: Vec<PathBuf> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        for (path, new_text, _count) in planned {
+            let rel = self
+                .relative_display(&path)
+                .unwrap_or_else(|| path.display().to_string());
+            if self.editor_path.as_ref() == Some(&path) {
+                let pos = self.editor.cursor().position;
+                self.editor_replace_buffer(new_text, pos.line, pos.column);
+                dirty_touched.push(rel);
+                let text = self.editor.text();
+                self.lsp_notify_did_change_text(&path, &text);
+            } else if self.file_texts.contains_key(&path) {
+                // An open tab (even a clean one) is edited in
+                // its buffer, not on disk under it.
+                self.file_texts.insert(path.clone(), (new_text, true));
+                dirty_touched.push(rel);
+            } else {
+                match fs::write(&path, new_text) {
+                    Ok(()) => disk_written.push(path),
+                    Err(e) => failures.push(format!("{rel}: {e}")),
+                }
+            }
+        }
+        if !disk_written.is_empty() {
+            self.lsp_notify_watched(&disk_written);
+        }
+        let mut msg = format!(
+            "Renamed to {new_name:?}: {total_edits} edit(s) in {} file(s).",
+            edit.files.len()
+        );
+        if !dirty_touched.is_empty() {
+            msg.push_str(&format!(
+                " Open buffer(s) updated in place, now unsaved: {} — Save writes them.",
+                dirty_touched.join(", ")
+            ));
+        }
+        if !failures.is_empty() {
+            msg.push_str(&format!(" Write failures: {}.", failures.join("; ")));
+        }
+        self.editor_notice_log(msg);
+    }
+
+    /// One editor-request reply from rust-analyzer, matched
+    /// to what was asked. Stale ids (timed out, superseded)
+    /// are ignored; errors are shown, with Format falling
+    /// back to rustfmt.
+    fn apply_lsp_response(
+        &mut self,
+        id: u64,
+        result: Option<serde_json::Value>,
+        error: Option<String>,
+    ) {
+        let Some((pending, _sent)) = self.lsp_pending.remove(&id) else {
+            return;
+        };
+        if let Some(error) = error {
+            match pending {
+                LspPending::Formatting { .. } => {
+                    self.format_with_rustfmt(&format!("rust-analyzer formatting failed: {error}"));
+                }
+                LspPending::Definition => {
+                    self.editor_notice_log(format!("Go to definition failed: {error}"));
+                }
+                LspPending::Hover => {
+                    self.hover_text = Some(format!("Hover failed: {error}"));
+                    self.editor_notice_log(format!("Hover failed: {error}"));
+                }
+                LspPending::Rename { .. } => {
+                    self.editor_notice_log(format!(
+                        "Rename refused by rust-analyzer: {error}. Nothing changed."
+                    ));
+                }
+            }
+            return;
+        }
+        let result = result.unwrap_or(serde_json::Value::Null);
+        match pending {
+            LspPending::Definition => {
+                let locations = crate::lsp::parse_definition_result(&result);
+                match locations.len() {
+                    0 => self.editor_notice_log(
+                        "Go to definition: rust-analyzer found no definition at the cursor."
+                            .to_string(),
+                    ),
+                    1 => self.jump_to_lsp_location(&locations[0].clone()),
+                    n => {
+                        self.editor_notice = Some(format!(
+                            "Go to definition: {n} definitions — pick one under the editor."
+                        ));
+                        self.definition_results = locations;
+                    }
+                }
+            }
+            LspPending::Hover => match crate::lsp::parse_hover_result(&result) {
+                Some(text) => {
+                    self.hover_text = Some(text);
+                    self.editor_notice = Some("Hover: shown under the editor.".to_string());
+                }
+                None => {
+                    self.hover_text = Some("No hover information at the cursor.".to_string());
+                    self.editor_notice = Some("Hover: no information at the cursor.".to_string());
+                }
+            },
+            LspPending::Rename { new_name } => {
+                self.apply_rename_edit(&new_name, &result);
+            }
+            LspPending::Formatting {
+                path,
+                original_text,
+            } => {
+                if self.editor_path.as_ref() != Some(&path) || self.editor.text() != original_text {
+                    self.editor_notice_log(
+                        "Format: the buffer changed while rust-analyzer worked — \
+                         nothing applied; run Format again."
+                            .to_string(),
+                    );
+                    return;
+                }
+                let edits = crate::lsp::parse_formatting_result(&result);
+                if edits.is_empty() {
+                    self.editor_notice_log(
+                        "Format: already formatted (rust-analyzer).".to_string(),
+                    );
+                    return;
+                }
+                match crate::lsp::apply_text_edits(&original_text, &edits) {
+                    Ok(formatted) => {
+                        let pos = self.editor.cursor().position;
+                        self.editor_replace_buffer(formatted, pos.line, pos.column);
+                        self.editor_notice_log(
+                            "Formatted by rust-analyzer. One Ctrl+Z undoes it.".to_string(),
+                        );
+                    }
+                    Err(e) => {
+                        self.format_with_rustfmt(&format!(
+                            "rust-analyzer's edits did not fit ({e})"
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -10793,6 +11904,12 @@ impl App {
         bind(vec![Modifier::Ctrl], "v", MenuAction::Paste);
         bind(vec![Modifier::Ctrl], "a", MenuAction::SelectAll);
         bind(vec![Modifier::Ctrl], "f", MenuAction::Find);
+        bind(vec![Modifier::Ctrl], "h", MenuAction::FindReplace);
+        bind(
+            vec![Modifier::Ctrl, Modifier::Shift],
+            "f",
+            MenuAction::ProjectSearch,
+        );
         bind(vec![Modifier::Ctrl], "=", MenuAction::ZoomIn);
         bind(vec![Modifier::Ctrl], "-", MenuAction::ZoomOut);
         bind(vec![Modifier::Ctrl], "0", MenuAction::ZoomReset);
@@ -10875,6 +11992,29 @@ impl App {
             ),
             menu::Item::Divider,
             entry("Find…", MenuAction::Find, editor),
+            entry("Find and Replace…", MenuAction::FindReplace, editor),
+            entry(
+                "Search in Project…",
+                MenuAction::ProjectSearch,
+                self.project.is_some(),
+            ),
+            menu::Item::Divider,
+            entry("Go to Definition (F12)", MenuAction::GoToDefinition, editor),
+            entry("Hover", MenuAction::Hover, editor),
+            entry("Rename Symbol…", MenuAction::RenameSymbol, editor),
+            entry("Format Document", MenuAction::FormatDocument, editor),
+            menu::Item::Divider,
+            entry(
+                "Toggle Breakpoint (F9)",
+                MenuAction::ToggleBreakpoint,
+                editor,
+            ),
+            entry(
+                "Toggle Bookmark (Ctrl+F2)",
+                MenuAction::ToggleBookmark,
+                editor,
+            ),
+            entry("Next Bookmark (F2)", MenuAction::NextBookmark, editor),
         ];
 
         let settings = &self.settings;
@@ -11039,6 +12179,47 @@ impl App {
             })
             .padding([6, 12])
             .on_press(Message::RunStopToggle)
+            .into()
+    }
+
+    /// Rename Symbol dialog (Tier 2 Stage 8): new name for
+    /// the symbol at the cursor, rust-analyzer computes the
+    /// workspace edit. A rejected name keeps the dialog open
+    /// with the reason; Esc cancels.
+    fn rename_dialog_view(&self) -> Element<'_, Message> {
+        let state = self.rename_dialog.clone().unwrap_or(RenameState {
+            old_name: String::new(),
+            new_name: String::new(),
+            error: None,
+        });
+        let mut items: Vec<Element<'_, Message>> = vec![
+            widget::text(format!(
+                "Rename {:?} everywhere rust-analyzer finds it (all files in the project).                  Unsaved buffers are updated in place and stay unsaved.",
+                state.old_name
+            ))
+            .into(),
+            widget::text_input("New name", state.new_name.clone())
+                .id(WidgetId::new(RENAME_INPUT_ID))
+                .on_input(Message::RenameChanged)
+                .on_submit(|_| Message::RenameConfirm)
+                .width(Length::Fill)
+                .into(),
+        ];
+        if let Some(error) = &state.error {
+            items.push(
+                widget::text(error.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().highlight,
+                    )))
+                    .into(),
+            );
+        }
+        widget::dialog::dialog()
+            .title("Rename Symbol")
+            .control(widget::column(items).spacing(8))
+            .primary_action(widget::button::suggested("Rename").on_press(Message::RenameConfirm))
+            .secondary_action(widget::button::text("Cancel").on_press(Message::RenameCancel))
+            .max_width(480.0)
             .into()
     }
 
@@ -11796,6 +12977,23 @@ impl Application for App {
             find_query: String::new(),
             find_case_sensitive: false,
             find_index: 0,
+            find_replace: String::new(),
+            find_whole_word: false,
+            find_notice: None,
+            bookmarks: Bookmarks::new(),
+            search_query: String::new(),
+            search_replace: String::new(),
+            search_case_sensitive: false,
+            search_whole_word: false,
+            search_report: None,
+            search_notice: None,
+            search_replace_armed: false,
+            hover_text: None,
+            definition_results: Vec::new(),
+            rename_dialog: None,
+            lsp_pending: HashMap::new(),
+            lsp_next_id: crate::lsp::EDITOR_ID_BASE,
+            editor_notice: None,
             explorer_tree: Vec::new(),
             explorer_expanded: HashSet::new(),
             explorer_filter: String::new(),
@@ -12051,6 +13249,9 @@ impl Application for App {
         if self.project_dialog.is_some() {
             return Some(self.project_properties_dialog());
         }
+        if self.rename_dialog.is_some() {
+            return Some(self.rename_dialog_view());
+        }
         if self.show_quit_dialog {
             return Some(self.quit_dialog());
         }
@@ -12259,6 +13460,19 @@ impl Application for App {
                 // Drain rust-analyzer diagnostics / exit events
                 // (Milestone 4).
                 self.drain_lsp_events();
+                // Editor requests rust-analyzer never answered
+                // expire visibly instead of hanging forever.
+                if !self.lsp_pending.is_empty() {
+                    let before = self.lsp_pending.len();
+                    self.lsp_pending
+                        .retain(|_, (_, sent)| sent.elapsed() < Duration::from_secs(20));
+                    if self.lsp_pending.len() != before {
+                        self.editor_notice_log(
+                            "rust-analyzer did not answer in 20s — the request was dropped;                              try again."
+                                .to_string(),
+                        );
+                    }
+                }
                 // Drain gdb events (backlog round 2): stops,
                 // stack/variable replies, termination.
                 self.drain_dap_events();
@@ -12793,6 +14007,7 @@ impl Application for App {
             }
             Message::FindChanged(v) => {
                 self.find_query = v;
+                self.find_notice = None;
                 self.find_index = 0;
                 if !self.current_find_matches().is_empty() {
                     self.find_jump(0);
@@ -12823,6 +14038,228 @@ impl Application for App {
                 if !self.current_find_matches().is_empty() {
                     self.find_jump(0);
                 }
+                Task::none()
+            }
+            Message::FindReplaceOpen => {
+                self.show_code_pane();
+                self.explorer_collapsed = false;
+                self.find_open = true;
+                if let Some(selection) = self.editor.selection().filter(|s| !s.is_empty()) {
+                    if !selection.contains('\n') {
+                        self.find_query = selection;
+                    }
+                }
+                self.find_index = 0;
+                if !self.current_find_matches().is_empty() {
+                    self.find_jump(0);
+                }
+                cosmic::iced::widget::operation::focus(WidgetId::new(REPLACE_INPUT_ID))
+            }
+            Message::FindReplaceChanged(v) => {
+                self.find_replace = v;
+                Task::none()
+            }
+            Message::FindWholeWordToggled(v) => {
+                self.find_whole_word = v;
+                self.find_index = 0;
+                self.find_notice = None;
+                if !self.current_find_matches().is_empty() {
+                    self.find_jump(0);
+                }
+                Task::none()
+            }
+            Message::FindReplaceOne => {
+                self.find_replace_one();
+                Task::none()
+            }
+            Message::FindReplaceAll => {
+                self.find_replace_all();
+                Task::none()
+            }
+            Message::SearchOpen => {
+                // Search lives in the bottom panel: bring the
+                // code pane forward, open the Search tab, and
+                // carry the Find query/replace over.
+                self.show_code_pane();
+                self.bottom_tab = BottomTab::Search;
+                if !self.find_query.is_empty() {
+                    self.search_query = self.find_query.clone();
+                }
+                if !self.find_replace.is_empty() {
+                    self.search_replace = self.find_replace.clone();
+                }
+                self.search_case_sensitive = self.find_case_sensitive;
+                self.search_whole_word = self.find_whole_word;
+                if !self.search_query.is_empty() {
+                    self.search_run();
+                }
+                cosmic::iced::widget::operation::focus(WidgetId::new(SEARCH_INPUT_ID))
+            }
+            Message::SearchQueryChanged(v) => {
+                self.search_query = v;
+                self.search_replace_armed = false;
+                Task::none()
+            }
+            Message::SearchReplaceChanged(v) => {
+                self.search_replace = v;
+                self.search_replace_armed = false;
+                Task::none()
+            }
+            Message::SearchCaseToggled(v) => {
+                self.search_case_sensitive = v;
+                self.search_replace_armed = false;
+                Task::none()
+            }
+            Message::SearchWholeWordToggled(v) => {
+                self.search_whole_word = v;
+                self.search_replace_armed = false;
+                Task::none()
+            }
+            Message::SearchRun => {
+                self.search_run();
+                Task::none()
+            }
+            Message::SearchReplaceArm => {
+                match &self.search_report {
+                    Some(report) if !report.hits.is_empty() => {
+                        self.search_replace_armed = true;
+                    }
+                    _ => {
+                        self.search_notice =
+                            Some("Nothing to replace — run a search with hits first.".to_string());
+                    }
+                }
+                Task::none()
+            }
+            Message::SearchReplaceConfirm => {
+                self.search_replace_confirm();
+                Task::none()
+            }
+            Message::SearchReplaceCancel => {
+                self.search_replace_armed = false;
+                self.search_notice =
+                    Some("Replace in project cancelled — nothing changed.".to_string());
+                Task::none()
+            }
+            Message::BookmarkToggle => {
+                let line = self.editor.cursor().position.line + 1;
+                self.toggle_bookmark_at(line);
+                Task::none()
+            }
+            Message::BookmarkNext => {
+                self.bookmark_step(true);
+                Task::none()
+            }
+            Message::BookmarkPrevious => {
+                self.bookmark_step(false);
+                Task::none()
+            }
+            Message::BookmarkJump(idx) => {
+                let items: Vec<_> = self.bookmarks.items.iter().cloned().collect();
+                if let Some(bookmark) = items.get(idx).cloned() {
+                    self.bookmark_jump(bookmark);
+                }
+                Task::none()
+            }
+            Message::BookmarkRemove(idx) => {
+                let items: Vec<_> = self.bookmarks.items.iter().cloned().collect();
+                if let Some(bookmark) = items.get(idx) {
+                    self.bookmarks.remove(&bookmark.file, bookmark.line);
+                    if let Some(project) = &self.project {
+                        let _ = self.bookmarks.save(&project.path);
+                    }
+                    self.log(format!(
+                        "Removed bookmark {}:{}",
+                        bookmark.file, bookmark.line
+                    ));
+                }
+                Task::none()
+            }
+            Message::GutterBreakpoint(line) => {
+                self.toggle_breakpoint_at(line);
+                Task::none()
+            }
+            Message::GutterBookmark(line) => {
+                self.toggle_bookmark_at(line);
+                Task::none()
+            }
+            Message::GutterJump(line) => {
+                self.editor.move_to(cosmic::widget::text_editor::Cursor {
+                    position: cosmic::widget::text_editor::Position {
+                        line: line.saturating_sub(1),
+                        column: 0,
+                    },
+                    selection: None,
+                });
+                Task::none()
+            }
+            Message::LspDefinition => {
+                self.lsp_definition();
+                Task::none()
+            }
+            Message::LspHover => {
+                self.lsp_hover();
+                Task::none()
+            }
+            Message::LspHoverClose => {
+                self.hover_text = None;
+                Task::none()
+            }
+            Message::DefinitionJump(idx) => {
+                if let Some(location) = self.definition_results.get(idx).cloned() {
+                    self.definition_results.clear();
+                    self.jump_to_lsp_location(&location);
+                }
+                Task::none()
+            }
+            Message::DefinitionClose => {
+                self.definition_results.clear();
+                Task::none()
+            }
+            Message::RenameOpen => self.rename_open(),
+            Message::RenameChanged(v) => {
+                if let Some(state) = &mut self.rename_dialog {
+                    state.new_name = v;
+                    state.error = None;
+                }
+                Task::none()
+            }
+            Message::RenameConfirm => {
+                let Some(state) = self.rename_dialog.clone() else {
+                    return Task::none();
+                };
+                let new_name = state.new_name.trim().to_string();
+                let valid = !new_name.is_empty()
+                    && new_name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic() || c == '_')
+                    && new_name.chars().all(|c| c.is_alphanumeric() || c == '_');
+                if !valid {
+                    if let Some(state) = &mut self.rename_dialog {
+                        state.error = Some(format!(
+                            "{new_name:?} is not a valid Rust name (letters, digits, \
+                             underscore; not starting with a digit)."
+                        ));
+                    }
+                    return Task::none();
+                }
+                if new_name == state.old_name {
+                    if let Some(state) = &mut self.rename_dialog {
+                        state.error = Some("That is already its name.".to_string());
+                    }
+                    return Task::none();
+                }
+                self.rename_dialog = None;
+                self.lsp_editor_request(LspPending::Rename { new_name });
+                Task::none()
+            }
+            Message::RenameCancel => {
+                self.rename_dialog = None;
+                Task::none()
+            }
+            Message::FormatDocument => {
+                self.format_document();
                 Task::none()
             }
             Message::ViewZoomIn => {
@@ -16322,22 +17759,8 @@ impl Application for App {
                 Task::none()
             }
             Message::AddBreakpoint => {
-                if let Some(path) = &self.editor_path {
-                    let file = self
-                        .relative_display(path)
-                        .unwrap_or_else(|| path.display().to_string());
-                    let line = self.editor.cursor().position.line + 1;
-                    let now_set = self.breakpoints.toggle(&file, line);
-                    if let Some(project) = &self.project {
-                        let _ = self.breakpoints.save(&project.path);
-                    }
-                    self.log(format!(
-                        "Breakpoint {} at {file}:{line}",
-                        if now_set { "set" } else { "removed" }
-                    ));
-                } else {
-                    self.log("Open a code file first, then add a breakpoint at the cursor line.");
-                }
+                let line = self.editor.cursor().position.line + 1;
+                self.toggle_breakpoint_at(line);
                 Task::none()
             }
             Message::RemoveBreakpoint(idx) => {
@@ -21932,6 +23355,77 @@ impl App {
         .into()
     }
 
+    /// The editor gutter (Tier 2 Stage 8): a narrow marker
+    /// strip left of the code editor — breakpoint dot (● set
+    /// / ○ unset, click toggles, same as F9), bookmark flag
+    /// (⚑ set / · unset, click toggles, same as Ctrl+F2),
+    /// and the line number (click jumps the cursor there;
+    /// the cursor line is accent-coloured). The pinned
+    /// TextEditor exposes no line numbers and no scroll
+    /// offset, so the gutter cannot pixel-align with the
+    /// editor's own scrolling: it shows a window of lines
+    /// centred on the cursor (±20) and follows it, in a
+    /// scrollable strip. Stated here and in the README
+    /// rather than pretending alignment it does not have.
+    fn editor_gutter(&self) -> Element<'_, Message> {
+        let palette = self.palette();
+        let total = self.editor.line_count().max(1);
+        let cursor = self.editor.cursor().position.line + 1;
+        let start = cursor.saturating_sub(20).max(1);
+        let end = (start + 40).min(total);
+        let start = end.saturating_sub(40).max(1);
+        let file = self.editor_path.as_ref().map(|path| {
+            self.relative_display(path)
+                .unwrap_or_else(|| path.display().to_string())
+        });
+        let font_size = self.settings.editor_font_size.saturating_sub(2).max(10);
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        for line in start..=end {
+            let has_bp = file.as_ref().is_some_and(|f| self.breakpoints.has(f, line));
+            let has_mark = file.as_ref().is_some_and(|f| self.bookmarks.has(f, line));
+            let number: Element<'_, Message> = if line == cursor {
+                widget::text(format!("{line:>4}"))
+                    .font(cosmic::iced::Font::MONOSPACE)
+                    .size(font_size)
+                    .class(cosmic::theme::Text::Color(hex_color(palette.accent)))
+                    .into()
+            } else {
+                widget::button::text(format!("{line:>4}"))
+                    .on_press(Message::GutterJump(line))
+                    .padding([0, 2])
+                    .into()
+            };
+            rows.push(
+                widget::row(vec![
+                    widget::button::text(if has_bp { "●" } else { "○" })
+                        .on_press(Message::GutterBreakpoint(line))
+                        .padding([0, 2])
+                        .into(),
+                    widget::button::text(if has_mark { "⚑" } else { "·" })
+                        .on_press(Message::GutterBookmark(line))
+                        .padding([0, 2])
+                        .into(),
+                    number,
+                ])
+                .spacing(2)
+                .align_y(cosmic::iced::Alignment::Center)
+                .into(),
+            );
+        }
+        widget::container(
+            widget::scrollable(widget::column(rows).spacing(1))
+                .height(Length::Fill)
+                .width(Length::Fill),
+        )
+        .width(Length::Fixed(86.0))
+        .height(Length::Fill)
+        .padding([8, 4])
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 7.0, true)
+        }))
+        .into()
+    }
+
     fn code_view(&self) -> Element<'_, Message> {
         let cursor_line = self.editor.cursor().position.line + 1;
         let status = format!(
@@ -21969,7 +23463,12 @@ impl App {
                 )
             };
             let find_row: Element<'_, Message> = if self.find_open {
-                widget::row(vec![
+                // Two rows in the existing Find bar home
+                // (Tier 2 Stage 8): find on top, replace
+                // below it. Replacement is literal text —
+                // no regex, no $1 groups — stated by the
+                // plain labels.
+                let find_line = widget::row(vec![
                     widget::text("Find").into(),
                     widget::text_input("Search current file", self.find_query.as_str())
                         .id(WidgetId::new(FIND_INPUT_ID))
@@ -21987,13 +23486,41 @@ impl App {
                         .on_toggle(Message::FindCaseToggled)
                         .into(),
                     widget::text("Case").into(),
+                    widget::checkbox(self.find_whole_word)
+                        .on_toggle(Message::FindWholeWordToggled)
+                        .into(),
+                    widget::text("Word").into(),
+                    widget::button::text("Project…")
+                        .on_press(Message::SearchOpen)
+                        .into(),
                     widget::button::text("✕")
                         .on_press(Message::FindClose)
                         .into(),
                 ])
                 .spacing(8)
-                .align_y(cosmic::iced::Alignment::Center)
-                .into()
+                .align_y(cosmic::iced::Alignment::Center);
+                let replace_line = widget::row(vec![
+                    widget::text("Replace").into(),
+                    widget::text_input("Replacement (literal text)", self.find_replace.as_str())
+                        .id(WidgetId::new(REPLACE_INPUT_ID))
+                        .on_input(Message::FindReplaceChanged)
+                        .width(Length::Fixed(240.0))
+                        .into(),
+                    widget::button::text("Replace")
+                        .on_press_maybe((!matches.is_empty()).then_some(Message::FindReplaceOne))
+                        .into(),
+                    widget::button::text("Replace All")
+                        .on_press_maybe((!matches.is_empty()).then_some(Message::FindReplaceAll))
+                        .into(),
+                    widget::text(self.find_notice.clone().unwrap_or_default())
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center);
+                widget::column(vec![find_line.into(), replace_line.into()])
+                    .spacing(6)
+                    .into()
             } else {
                 widget::row(Vec::<Element<'_, Message>>::new()).into()
             };
@@ -22007,52 +23534,123 @@ impl App {
                     .into(),
             );
         }
-        column_items.push(
-            widget::TextEditor::new(&self.editor)
-                .id(WidgetId::new(CODE_EDITOR_ID))
-                // Context menu OFF, deliberately: pinned
-                // libcosmic's TextEditor wrapper delegates id()
-                // to the inner editor, so wrapper and inner tree
-                // nodes both carry CODE_EDITOR_ID. The named-state
-                // drain (take_all_named) stores both under one
-                // name, the inner node is left State::None, and
-                // layout panics "Downcast on stateless state" on
-                // the second frame (Joel's startup panic,
-                // 2026-12-13). With the menu off the wrapper
-                // delegates tag/state/children to the inner
-                // editor — one node, one id. Trade-off: no
-                // right-click menu in the code editor; the SQL
-                // editor keeps its menu (it has no id).
-                .context_menu(false)
-                .on_action(Message::EditorAction)
-                .font(cosmic::iced::Font::MONOSPACE)
-                .size(self.settings.editor_font_size)
-                .wrapping(if self.settings.editor_word_wrap {
-                    cosmic::iced::core::text::Wrapping::Word
+        let editor_element: Element<'_, Message> = widget::TextEditor::new(&self.editor)
+            .id(WidgetId::new(CODE_EDITOR_ID))
+            // Context menu OFF, deliberately: pinned
+            // libcosmic's TextEditor wrapper delegates id()
+            // to the inner editor, so wrapper and inner tree
+            // nodes both carry CODE_EDITOR_ID. The named-state
+            // drain (take_all_named) stores both under one
+            // name, the inner node is left State::None, and
+            // layout panics "Downcast on stateless state" on
+            // the second frame (Joel's startup panic,
+            // 2026-12-13). With the menu off the wrapper
+            // delegates tag/state/children to the inner
+            // editor — one node, one id. Trade-off: no
+            // right-click menu in the code editor; the SQL
+            // editor keeps its menu (it has no id).
+            .context_menu(false)
+            .on_action(Message::EditorAction)
+            .font(cosmic::iced::Font::MONOSPACE)
+            .size(self.settings.editor_font_size)
+            .wrapping(if self.settings.editor_word_wrap {
+                cosmic::iced::core::text::Wrapping::Word
+            } else {
+                cosmic::iced::core::text::Wrapping::None
+            })
+            // Tab / Shift+Tab (Settings tab width): the
+            // pinned editor binds neither by default, so
+            // route them to our messages; every other key
+            // keeps the editor's default binding.
+            .key_binding(|key_press: EditorKeyPress| {
+                let is_tab = matches!(
+                    key_press.key,
+                    cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Tab)
+                );
+                if is_tab && key_press.modifiers.shift() {
+                    Some(EditorBinding::Custom(Message::EditorUnindent))
+                } else if is_tab {
+                    Some(EditorBinding::Custom(Message::EditorTab))
                 } else {
-                    cosmic::iced::core::text::Wrapping::None
-                })
-                // Tab / Shift+Tab (Settings tab width): the
-                // pinned editor binds neither by default, so
-                // route them to our messages; every other key
-                // keeps the editor's default binding.
-                .key_binding(|key_press: EditorKeyPress| {
-                    let is_tab = matches!(
-                        key_press.key,
-                        cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Tab)
-                    );
-                    if is_tab && key_press.modifiers.shift() {
-                        Some(EditorBinding::Custom(Message::EditorUnindent))
-                    } else if is_tab {
-                        Some(EditorBinding::Custom(Message::EditorTab))
-                    } else {
-                        EditorBinding::from_key_press(key_press)
-                    }
-                })
-                .padding(8)
+                    EditorBinding::from_key_press(key_press)
+                }
+            })
+            .padding(8)
+            .height(Length::Fill)
+            .into();
+        column_items.push(
+            widget::row(vec![self.editor_gutter(), editor_element])
+                .spacing(6)
                 .height(Length::Fill)
                 .into(),
         );
+        // Hover panel (Tier 2 Stage 8): rust-analyzer hover
+        // text under the editor, like the completion panel —
+        // the pinned editor exposes no cursor pixel position
+        // for a floating popup. Esc / ✕ closes.
+        if let Some(hover) = &self.hover_text {
+            column_items.push(
+                widget::container(
+                    widget::column(vec![
+                        widget::row(vec![
+                            widget::text("Hover — rust-analyzer")
+                                .width(Length::Fill)
+                                .into(),
+                            widget::button::text("✕")
+                                .on_press(Message::LspHoverClose)
+                                .into(),
+                        ])
+                        .spacing(8)
+                        .into(),
+                        widget::scrollable(
+                            widget::text(hover.clone())
+                                .font(cosmic::iced::Font::MONOSPACE)
+                                .size(self.settings.editor_font_size),
+                        )
+                        .height(Length::Fixed(110.0))
+                        .width(Length::Fill)
+                        .into(),
+                    ])
+                    .spacing(4),
+                )
+                .padding([6, 8])
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+        // Multiple definition targets: pick one.
+        if !self.definition_results.is_empty() {
+            let mut rows: Vec<Element<'_, Message>> = vec![widget::row(vec![
+                widget::text(format!(
+                    "Definitions ({}) — click to jump · Esc close",
+                    self.definition_results.len()
+                ))
+                .width(Length::Fill)
+                .into(),
+                widget::button::text("✕")
+                    .on_press(Message::DefinitionClose)
+                    .into(),
+            ])
+            .spacing(8)
+            .into()];
+            for (i, location) in self.definition_results.iter().enumerate() {
+                let rel = self
+                    .relative_display(&location.path)
+                    .unwrap_or_else(|| location.path.display().to_string());
+                rows.push(
+                    widget::button::text(format!("{rel}:{}", location.line))
+                        .on_press(Message::DefinitionJump(i))
+                        .width(Length::Fill)
+                        .into(),
+                );
+            }
+            column_items.push(
+                widget::scrollable(widget::column(rows).spacing(2))
+                    .height(Length::Fixed(140.0))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
         // Autocomplete panel (backlog round 1): a list under
         // the editor, not a cursor-anchored popup — the pinned
         // text editor exposes no cursor pixel position, so a
@@ -22112,14 +23710,33 @@ impl App {
         }
         column_items.push(
             widget::row(vec![
-                widget::text(status).into(),
-                widget::button::standard("Add breakpoint at cursor line")
+                widget::text(status).width(Length::Fill).into(),
+                widget::button::text("Definition (F12)")
+                    .on_press(Message::LspDefinition)
+                    .into(),
+                widget::button::text("Hover")
+                    .on_press(Message::LspHover)
+                    .into(),
+                widget::button::text("Rename…")
+                    .on_press(Message::RenameOpen)
+                    .into(),
+                widget::button::text("Format")
+                    .on_press(Message::FormatDocument)
+                    .into(),
+                widget::button::text("Bookmark (Ctrl+F2)")
+                    .on_press(Message::BookmarkToggle)
+                    .into(),
+                widget::button::standard("Breakpoint (F9)")
                     .on_press(Message::AddBreakpoint)
                     .into(),
             ])
             .spacing(8)
+            .align_y(cosmic::iced::Alignment::Center)
             .into(),
         );
+        if let Some(notice) = &self.editor_notice {
+            column_items.push(widget::text(notice.clone()).into());
+        }
         widget::column(column_items)
             .spacing(8)
             .height(Length::Fill)
@@ -23755,6 +25372,20 @@ impl App {
                     ),
                     BottomTab::Translations,
                 ),
+                tab(
+                    format!(
+                        "Search ({})",
+                        self.search_report
+                            .as_ref()
+                            .map(|r| r.hits.len())
+                            .unwrap_or(0)
+                    ),
+                    BottomTab::Search,
+                ),
+                tab(
+                    format!("Bookmarks ({})", self.bookmarks.len()),
+                    BottomTab::Bookmarks,
+                ),
             ])
             .spacing(8)
             .align_y(cosmic::iced::Alignment::Center),
@@ -23859,7 +25490,7 @@ impl App {
             }
             BottomTab::Breakpoints => {
                 let mut items: Vec<Element<'_, Message>> = vec![widget::text(
-                    "Breakpoints — Debug in the header builds and runs under gdb; execution stops here. Click a breakpoint to remove it.",
+                    "Breakpoints — F9 or a gutter dot toggles one at a line; Debug in the header builds and runs under gdb and execution stops here. Click a breakpoint to remove it.",
                 )
                 .into()];
                 let sorted: Vec<_> = self.breakpoints.items.iter().cloned().collect();
@@ -23885,7 +25516,7 @@ impl App {
                 if sorted.is_empty() {
                     items.push(
                         widget::text(
-                            "No breakpoints — use “Add breakpoint at cursor line” in the Code tab.",
+                            "No breakpoints — F9 at the cursor line, or click a gutter dot (○) in the Code tab.",
                         )
                         .into(),
                     );
@@ -24220,6 +25851,204 @@ impl App {
                             .into(),
                         );
                     }
+                }
+                widget::scrollable(widget::column(items).spacing(4))
+                    .height(Length::Fill)
+                    .width(Length::Fill)
+                    .into()
+            }
+            BottomTab::Search => {
+                // Project search (Tier 2 Stage 8): query +
+                // options, hits as file:line:col preview rows
+                // (click opens at the line), and replace-in-
+                // project behind a preview + confirm. The
+                // search itself is core `search_project`:
+                // hidden/target excluded, binary/oversize
+                // skipped and counted in the notice.
+                let mut items: Vec<Element<'_, Message>> = Vec::new();
+                items.push(
+                    widget::row(vec![
+                        widget::text_input(
+                            "Search in project (plain text)",
+                            self.search_query.as_str(),
+                        )
+                        .id(WidgetId::new(SEARCH_INPUT_ID))
+                        .on_input(Message::SearchQueryChanged)
+                        .on_submit(|_| Message::SearchRun)
+                        .width(Length::Fixed(280.0))
+                        .into(),
+                        widget::button::suggested("Search")
+                            .on_press(Message::SearchRun)
+                            .into(),
+                        widget::checkbox(self.search_case_sensitive)
+                            .on_toggle(Message::SearchCaseToggled)
+                            .into(),
+                        widget::text("Case").into(),
+                        widget::checkbox(self.search_whole_word)
+                            .on_toggle(Message::SearchWholeWordToggled)
+                            .into(),
+                        widget::text("Word").into(),
+                        widget::text("Hidden files and target/ are excluded, like the Explorer.")
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center)
+                    .into(),
+                );
+                let has_hits = self
+                    .search_report
+                    .as_ref()
+                    .is_some_and(|r| !r.hits.is_empty());
+                items.push(
+                    widget::row(vec![
+                        widget::text_input(
+                            "Replacement (literal text)",
+                            self.search_replace.as_str(),
+                        )
+                        .on_input(Message::SearchReplaceChanged)
+                        .width(Length::Fixed(280.0))
+                        .into(),
+                        widget::button::text("Replace all in project…")
+                            .on_press_maybe(has_hits.then_some(Message::SearchReplaceArm))
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center)
+                    .into(),
+                );
+                if self.search_replace_armed {
+                    if let Some(report) = &self.search_report {
+                        let dirty_names: Vec<String> = self
+                            .dirty_files()
+                            .iter()
+                            .filter(|p| report.hits.iter().any(|h| &h.path == *p))
+                            .map(|p| {
+                                self.relative_display(p)
+                                    .unwrap_or_else(|| p.display().to_string())
+                            })
+                            .collect();
+                        let mut warning = format!(
+                            "Replace {} occurrence(s) in {} file(s) with {:?}? \
+                             This rewrites those files on disk.",
+                            report.hits.len(),
+                            report.per_file_counts().len(),
+                            self.search_replace,
+                        );
+                        if report.truncated {
+                            warning.push_str(
+                                " The search was truncated: only files in the preview                                  list are rewritten (all matches in them).",
+                            );
+                        }
+                        if !dirty_names.is_empty() {
+                            warning.push_str(&format!(
+                                " Unsaved file(s) will be SKIPPED untouched: {}.",
+                                dirty_names.join(", ")
+                            ));
+                        }
+                        items.push(
+                            widget::row(vec![
+                                widget::text(warning).width(Length::Fill).into(),
+                                widget::button::suggested("Confirm replace")
+                                    .on_press(Message::SearchReplaceConfirm)
+                                    .into(),
+                                widget::button::text("Cancel")
+                                    .on_press(Message::SearchReplaceCancel)
+                                    .into(),
+                            ])
+                            .spacing(8)
+                            .align_y(cosmic::iced::Alignment::Center)
+                            .into(),
+                        );
+                    }
+                }
+                if let Some(notice) = &self.search_notice {
+                    items.push(widget::text(notice.clone()).into());
+                }
+                match &self.search_report {
+                    None => {
+                        items.push(
+                            widget::text(
+                                "No search yet — type a query and press Search (Ctrl+Shift+F opens this tab).",
+                            )
+                            .into(),
+                        );
+                    }
+                    Some(report) if report.hits.is_empty() => {
+                        items.push(widget::text("No matches in the project.").into());
+                    }
+                    Some(report) => {
+                        const SEARCH_ROWS_SHOWN: usize = 200;
+                        for hit in report.hits.iter().take(SEARCH_ROWS_SHOWN) {
+                            let rel = self
+                                .relative_display(&hit.path)
+                                .unwrap_or_else(|| hit.path.display().to_string());
+                            items.push(
+                                widget::button::text(format!(
+                                    "{rel}:{}:{}  {}",
+                                    hit.line, hit.column, hit.preview
+                                ))
+                                .on_press(Message::JumpToLocation {
+                                    file: hit.path.clone(),
+                                    line: hit.line,
+                                    col: hit.column,
+                                })
+                                .width(Length::Fill)
+                                .into(),
+                            );
+                        }
+                        if report.hits.len() > SEARCH_ROWS_SHOWN {
+                            items.push(
+                                widget::text(format!(
+                                    "…and {} more hits below the first {}.",
+                                    report.hits.len() - SEARCH_ROWS_SHOWN,
+                                    SEARCH_ROWS_SHOWN
+                                ))
+                                .into(),
+                            );
+                        }
+                    }
+                }
+                widget::scrollable(widget::column(items).spacing(4))
+                    .height(Length::Fill)
+                    .width(Length::Fill)
+                    .into()
+            }
+            BottomTab::Bookmarks => {
+                // Bookmarks (Tier 2 Stage 8): Ctrl+F2 toggles
+                // at the cursor (or the gutter flag), F2 /
+                // Shift+F2 step through them, click jumps,
+                // Remove deletes. Stored per project in
+                // rustide-bookmarks.json.
+                let mut items: Vec<Element<'_, Message>> = vec![widget::text(
+                    "Bookmarks — Ctrl+F2 toggles at the cursor line (or click the gutter flag); \
+                     F2 next, Shift+F2 previous. Click a bookmark to jump to it.",
+                )
+                .into()];
+                let sorted: Vec<_> = self.bookmarks.items.iter().cloned().collect();
+                for (idx, mark) in sorted.iter().enumerate() {
+                    let preview = if mark.preview.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {}", mark.preview)
+                    };
+                    items.push(
+                        widget::row(vec![
+                            widget::button::text(format!("⚑ {}:{}{preview}", mark.file, mark.line))
+                                .on_press(Message::BookmarkJump(idx))
+                                .width(Length::Fill)
+                                .into(),
+                            widget::button::text("Remove")
+                                .on_press(Message::BookmarkRemove(idx))
+                                .into(),
+                        ])
+                        .spacing(8)
+                        .into(),
+                    );
+                }
+                if sorted.is_empty() {
+                    items.push(
+                        widget::text("No bookmarks — Ctrl+F2 sets one at the cursor line.").into(),
+                    );
                 }
                 widget::scrollable(widget::column(items).spacing(4))
                     .height(Length::Fill)
@@ -24994,6 +26823,23 @@ mod tests {
             find_query: String::new(),
             find_case_sensitive: false,
             find_index: 0,
+            find_replace: String::new(),
+            find_whole_word: false,
+            find_notice: None,
+            bookmarks: Bookmarks::new(),
+            search_query: String::new(),
+            search_replace: String::new(),
+            search_case_sensitive: false,
+            search_whole_word: false,
+            search_report: None,
+            search_notice: None,
+            search_replace_armed: false,
+            hover_text: None,
+            definition_results: Vec::new(),
+            rename_dialog: None,
+            lsp_pending: HashMap::new(),
+            lsp_next_id: crate::lsp::EDITOR_ID_BASE,
+            editor_notice: None,
             explorer_tree: Vec::new(),
             explorer_expanded: HashSet::new(),
             explorer_filter: String::new(),
@@ -27593,6 +29439,8 @@ mod tests {
             BottomTab::Debug,
             BottomTab::Profile,
             BottomTab::Translations,
+            BottomTab::Search,
+            BottomTab::Bookmarks,
             BottomTab::Console,
             BottomTab::Tasks,
             BottomTab::Console,
@@ -27815,6 +29663,41 @@ mod tests {
         build_frame(&mut tree, app.view());
         app.find_open = false;
         build_frame(&mut tree, app.view());
+        // Editor-depth frames (Tier 2 Stage 8): code pane
+        // with gutter, Find+Replace bar, hover panel,
+        // definition list, Search/Bookmarks bottom tabs.
+        app.main_pane = MainPane::Code;
+        app.editor = EditorContent::with_text(
+            &(0..60)
+                .map(|i| format!("fn f{i}() {{}}\n"))
+                .collect::<String>(),
+        );
+        app.find_open = true;
+        app.find_replace = "start".to_string();
+        app.find_notice = Some("Replaced 1 occurrence; 2 remaining.".to_string());
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        app.hover_text = Some("fn main()\n\ndocs".to_string());
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        app.hover_text = None;
+        app.definition_results = vec![LspLocation {
+            path: PathBuf::from("/tmp/repo/src/file0.rs"),
+            line: 3,
+            character: 7,
+        }];
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        app.definition_results.clear();
+        app.bottom_tab = BottomTab::Search;
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        app.bottom_tab = BottomTab::Bookmarks;
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
+        app.bottom_tab = BottomTab::Console;
+        app.find_open = false;
+        build_frame(&mut tree, app.view());
         // Dialog frames (Settings, wizard steps, quit guard,
         // import, save-as fallback).
         let mut dialog_tree = cosmic::iced::core::widget::Tree::empty();
@@ -27842,6 +29725,15 @@ mod tests {
         app.show_save_as_fallback = true;
         build_frame(&mut dialog_tree, app.dialog().unwrap());
         build_frame(&mut dialog_tree, app.dialog().unwrap());
+        app.show_save_as_fallback = false;
+        app.rename_dialog = Some(RenameState {
+            old_name: "helper".to_string(),
+            new_name: "assist".to_string(),
+            error: Some("not a valid Rust name".to_string()),
+        });
+        build_frame(&mut dialog_tree, app.dialog().unwrap());
+        build_frame(&mut dialog_tree, app.dialog().unwrap());
+        app.rename_dialog = None;
     }
 
     #[test]
@@ -28908,5 +30800,441 @@ mod tests {
             .as_ref()
             .is_some_and(|d| d.load_error.is_some()));
         let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+    // --- Tier 2 Stage 8: editor depth ---
+
+    #[test]
+    fn tier2_replace_one_all_whole_word_and_undo() {
+        let mut app = test_app();
+        app.editor_path = Some(PathBuf::from("/tmp/replace.rs"));
+        app.editor = EditorContent::with_text("fn main() { domain(); main(); }\n");
+        let _ = app.update(Message::FindReplaceOpen);
+        assert!(app.find_open);
+        let _ = app.update(Message::FindChanged("main".to_string()));
+        let _ = app.update(Message::FindWholeWordToggled(true));
+        assert_eq!(app.current_find_matches().len(), 2, "domain excluded");
+        let _ = app.update(Message::FindReplaceChanged("start".to_string()));
+        // Replace one: first match only, count shown.
+        let _ = app.update(Message::FindReplaceOne);
+        assert_eq!(app.editor.text(), "fn start() { domain(); main(); }\n");
+        assert!(app
+            .find_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Replaced 1")));
+        assert!(app.editor_dirty);
+        // Replace all: the rest, one undo entry for the batch.
+        let undo_before = app.editor_undo.len();
+        let _ = app.update(Message::FindReplaceAll);
+        assert_eq!(app.editor.text(), "fn start() { domain(); start(); }\n");
+        assert_eq!(app.editor_undo.len(), undo_before + 1);
+        let _ = app.update(Message::EditUndo);
+        assert_eq!(app.editor.text(), "fn start() { domain(); main(); }\n");
+        // No matches: visible refusal, buffer untouched.
+        let _ = app.update(Message::FindChanged("zzz".to_string()));
+        let _ = app.update(Message::FindReplaceAll);
+        assert!(app
+            .find_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Nothing to replace")));
+    }
+
+    #[test]
+    fn tier2_project_search_and_replace_with_dirty_skip() {
+        let root =
+            std::env::temp_dir().join(format!("rustide-stage8-search-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        let a = root.join("src/a.rs");
+        let b = root.join("src/b.rs");
+        fs::write(&a, "fn needle() { needle(); }\n").unwrap();
+        fs::write(&b, "fn other() { needle(); }\n").unwrap();
+        fs::write(root.join("target/gen.rs"), "needle\n").unwrap();
+        let mut app = test_app();
+        app.project = Some(Project::new(
+            "stage8".to_string(),
+            ProjectKind::Console,
+            root.clone(),
+        ));
+        // b.rs is open and dirty: its disk copy is searched,
+        // but replace must skip it untouched.
+        app.load_code_file(&b);
+        app.editor = EditorContent::with_text("fn other() { needle(); } // unsaved\n");
+        app.editor_dirty = true;
+        app.search_query = "needle".to_string();
+        let _ = app.update(Message::SearchRun);
+        let report = app.search_report.clone().unwrap();
+        assert_eq!(report.hits.len(), 3, "target/ excluded: {report:?}");
+        assert!(app
+            .search_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("unsaved")));
+        // Arm shows the preview; cancel changes nothing.
+        app.search_replace = "pin".to_string();
+        let _ = app.update(Message::SearchReplaceArm);
+        assert!(app.search_replace_armed);
+        let _ = app.update(Message::SearchReplaceCancel);
+        assert!(!app.search_replace_armed);
+        assert_eq!(
+            fs::read_to_string(&a).unwrap(),
+            "fn needle() { needle(); }\n"
+        );
+        // Confirm: a.rs rewritten, dirty b.rs skipped + named.
+        let _ = app.update(Message::SearchReplaceArm);
+        let _ = app.update(Message::SearchReplaceConfirm);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "fn pin() { pin(); }\n");
+        assert_eq!(
+            fs::read_to_string(&b).unwrap(),
+            "fn other() { needle(); }\n"
+        );
+        assert!(app.editor.text().contains("unsaved"), "buffer untouched");
+        assert!(app
+            .search_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Skipped unsaved") && n.contains("b.rs")));
+        // Fresh search after replace: only the dirty file's hit.
+        assert_eq!(app.search_report.as_ref().unwrap().hits.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tier2_bookmarks_toggle_step_persist_and_stale() {
+        let root =
+            std::env::temp_dir().join(format!("rustide-stage8-marks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let main = root.join("src/main.rs");
+        fs::write(&main, "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        let mut app = test_app();
+        app.project = Some(Project::new(
+            "stage8".to_string(),
+            ProjectKind::Console,
+            root.clone(),
+        ));
+        app.load_code_file(&main);
+        app.show_code_pane();
+        // Ctrl+F2 at line 2, gutter flag at line 3.
+        app.editor.move_to(cosmic::widget::text_editor::Cursor {
+            position: cosmic::widget::text_editor::Position { line: 1, column: 0 },
+            selection: None,
+        });
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Named(keyboard::key::Named::F2),
+            keyboard::Modifiers::CTRL,
+        );
+        assert!(app.bookmarks.has("src/main.rs", 2));
+        let _ = app.update(Message::GutterBookmark(3));
+        assert!(app.bookmarks.has("src/main.rs", 3));
+        // Persisted to the sidecar.
+        assert_eq!(Bookmarks::load(&root).len(), 2);
+        // F2 steps 2 -> 3 -> wraps to 2; Shift+F2 back.
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Named(keyboard::key::Named::F2),
+            keyboard::Modifiers::empty(),
+        );
+        assert_eq!(app.editor.cursor().position.line, 2);
+        let _ = app.update(Message::BookmarkNext);
+        assert_eq!(app.editor.cursor().position.line, 1, "wrapped");
+        let _ = app.update(Message::BookmarkPrevious);
+        assert_eq!(app.editor.cursor().position.line, 2);
+        // Line inserted above: bookmark follows its text.
+        app.editor = EditorContent::with_text("// new\nfn a() {}\nfn b() {}\nfn c() {}\n");
+        app.editor_dirty = true;
+        let _ = app.update(Message::BookmarkJump(0));
+        assert_eq!(app.editor.cursor().position.line, 2, "fn b() is line 3 now");
+        assert!(
+            app.bookmarks.has("src/main.rs", 3),
+            "stored line self-healed"
+        );
+        // Preview text deleted: stale, said out loud.
+        app.editor = EditorContent::with_text("fn a() {}\nfn c() {}\n");
+        let mark = app
+            .bookmarks
+            .items
+            .iter()
+            .find(|m| m.preview.contains("fn b"))
+            .cloned()
+            .unwrap();
+        app.bookmark_jump(mark);
+        assert!(logged(&app, "is stale"));
+        // Toggle on then off at the cursor line.
+        app.editor.move_to(cosmic::widget::text_editor::Cursor {
+            position: cosmic::widget::text_editor::Position { line: 1, column: 0 },
+            selection: None,
+        });
+        let _ = app.update(Message::BookmarkToggle);
+        assert!(app.bookmarks.has("src/main.rs", 2));
+        let _ = app.update(Message::BookmarkToggle);
+        assert!(!app.bookmarks.has("src/main.rs", 2));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tier2_f9_and_gutter_breakpoints_sync_list() {
+        let root = std::env::temp_dir().join(format!("rustide-stage8-bps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let main = root.join("src/main.rs");
+        fs::write(&main, "fn main() {\n    let x = 1;\n}\n").unwrap();
+        let mut app = test_app();
+        app.project = Some(Project::new(
+            "stage8".to_string(),
+            ProjectKind::Console,
+            root.clone(),
+        ));
+        app.load_code_file(&main);
+        app.show_code_pane();
+        app.editor.move_to(cosmic::widget::text_editor::Cursor {
+            position: cosmic::widget::text_editor::Position { line: 1, column: 0 },
+            selection: None,
+        });
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Named(keyboard::key::Named::F9),
+            keyboard::Modifiers::empty(),
+        );
+        assert!(app.breakpoints.has("src/main.rs", 2));
+        assert_eq!(app.breakpoints.len(), 1, "Breakpoints tab list source");
+        // Gutter dot on another line, then F9 removes the first.
+        let _ = app.update(Message::GutterBreakpoint(3));
+        assert!(app.breakpoints.has("src/main.rs", 3));
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Named(keyboard::key::Named::F9),
+            keyboard::Modifiers::empty(),
+        );
+        assert!(!app.breakpoints.has("src/main.rs", 2));
+        assert!(logged(&app, "Breakpoint removed at src/main.rs:2"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tier2_lsp_unavailable_is_visible_and_f12_routes() {
+        let mut app = test_app();
+        app.editor_path = Some(PathBuf::from("/tmp/x/src/main.rs"));
+        app.editor = EditorContent::with_text("fn main() { helper(); }\n");
+        app.show_code_pane();
+        app.lsp_status = LspStatus::NotFound;
+        // F12 in the code pane = definition, not pane switch;
+        // unavailable server = visible reason.
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Named(keyboard::key::Named::F12),
+            keyboard::Modifiers::empty(),
+        );
+        assert!(app.code_pane_visible(), "did not switch panes");
+        assert!(app
+            .editor_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("rust-analyzer is not installed")));
+        // Hover and rename likewise, no dead dialog.
+        let _ = app.update(Message::LspHover);
+        assert!(app
+            .hover_text
+            .as_deref()
+            .is_some_and(|t| t.contains("not installed")));
+        let _ = app.update(Message::RenameOpen);
+        assert!(app.rename_dialog.is_none());
+        assert!(logged(
+            &app,
+            "Rename symbol: rust-analyzer is not installed"
+        ));
+        // Ctrl+Shift+F (logical key "F") opens the Search
+        // tab; Ctrl+H opens Find with the Replace row.
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Character("F".into()),
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        );
+        assert_eq!(app.bottom_tab, BottomTab::Search);
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Character("h".into()),
+            keyboard::Modifiers::CTRL,
+        );
+        assert!(app.find_open);
+        // Non-Rust file: also a reason, not silence.
+        app.editor_path = Some(PathBuf::from("/tmp/x/notes.txt"));
+        let _ = app.update(Message::LspDefinition);
+        assert!(app
+            .editor_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("only works on Rust")));
+    }
+
+    #[test]
+    fn tier2_lsp_responses_definition_hover_rename_format() {
+        let root = std::env::temp_dir().join(format!("rustide-stage8-lsp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let main = root.join("src/main.rs");
+        let lib = root.join("src/lib.rs");
+        fs::write(&main, "fn main() { helper(); }\n").unwrap();
+        fs::write(&lib, "pub fn helper() {}\n").unwrap();
+        let mut app = test_app();
+        app.project = Some(Project::new(
+            "stage8".to_string(),
+            ProjectKind::Console,
+            root.clone(),
+        ));
+        app.load_code_file(&main);
+        app.show_code_pane();
+        // Definition reply jumps to lib.rs line 1.
+        app.lsp_pending
+            .insert(2000, (LspPending::Definition, Instant::now()));
+        app.apply_lsp_response(
+            2000,
+            Some(serde_json::json!([{
+                "uri": crate::lsp::file_uri(&lib),
+                "range": { "start": { "line": 0, "character": 7 },
+                           "end": { "line": 0, "character": 13 } },
+            }])),
+            None,
+        );
+        assert_eq!(app.editor_path.as_ref(), Some(&lib));
+        assert_eq!(app.editor.cursor().position.column, 7);
+        // Hover reply fills the panel; error reply says why.
+        app.lsp_pending
+            .insert(2001, (LspPending::Hover, Instant::now()));
+        app.apply_lsp_response(
+            2001,
+            Some(serde_json::json!({
+                "contents": { "kind": "markdown", "value": "fn helper()" }
+            })),
+            None,
+        );
+        assert_eq!(app.hover_text.as_deref(), Some("fn helper()"));
+        app.lsp_pending
+            .insert(2002, (LspPending::Hover, Instant::now()));
+        app.apply_lsp_response(2002, None, Some("nope".to_string()));
+        assert!(app
+            .hover_text
+            .as_deref()
+            .is_some_and(|t| t.contains("nope")));
+        // Rename across both files: lib.rs is the active
+        // (clean) buffer, main.rs is closed on disk.
+        app.lsp_pending.insert(
+            2003,
+            (
+                LspPending::Rename {
+                    new_name: "assist".to_string(),
+                },
+                Instant::now(),
+            ),
+        );
+        app.apply_lsp_response(
+            2003,
+            Some(serde_json::json!({
+                "changes": {
+                    crate::lsp::file_uri(&lib): [{
+                        "range": { "start": { "line": 0, "character": 7 },
+                                   "end": { "line": 0, "character": 13 } },
+                        "newText": "assist",
+                    }],
+                    crate::lsp::file_uri(&main): [{
+                        "range": { "start": { "line": 0, "character": 12 },
+                                   "end": { "line": 0, "character": 18 } },
+                        "newText": "assist",
+                    }],
+                },
+            })),
+            None,
+        );
+        assert_eq!(app.editor.text(), "pub fn assist() {}\n");
+        assert!(app.editor_dirty, "active buffer edited in place");
+        // main.rs is an open tab (stashed when we jumped to
+        // lib.rs): its buffer is edited, disk untouched.
+        assert_eq!(
+            fs::read_to_string(&main).unwrap(),
+            "fn main() { helper(); }\n"
+        );
+        assert_eq!(
+            app.file_texts.get(&main).map(|(t, d)| (t.as_str(), *d)),
+            Some(("fn main() { assist(); }\n", true))
+        );
+        assert!(logged(
+            &app,
+            "Renamed to \"assist\": 2 edit(s) in 2 file(s)"
+        ));
+        // Rename touching a dirty buffer keeps it unsaved.
+        app.editor = EditorContent::with_text("pub fn assist() {} // mine\n");
+        app.editor_dirty = true;
+        app.lsp_pending.insert(
+            2004,
+            (
+                LspPending::Rename {
+                    new_name: "help".to_string(),
+                },
+                Instant::now(),
+            ),
+        );
+        app.apply_lsp_response(
+            2004,
+            Some(serde_json::json!({
+                "changes": {
+                    crate::lsp::file_uri(&lib): [{
+                        "range": { "start": { "line": 0, "character": 7 },
+                                   "end": { "line": 0, "character": 13 } },
+                        "newText": "help",
+                    }],
+                },
+            })),
+            None,
+        );
+        assert_eq!(app.editor.text(), "pub fn help() {} // mine\n");
+        assert!(logged(&app, "now unsaved"));
+        // Formatting reply applies as one undo; a stale
+        // buffer refuses visibly.
+        app.editor = EditorContent::with_text("fn a( ) {}\n");
+        app.lsp_pending.insert(
+            2005,
+            (
+                LspPending::Formatting {
+                    path: lib.clone(),
+                    original_text: "fn a( ) {}\n".to_string(),
+                },
+                Instant::now(),
+            ),
+        );
+        app.apply_lsp_response(
+            2005,
+            Some(serde_json::json!([{
+                "range": { "start": { "line": 0, "character": 0 },
+                           "end": { "line": 0, "character": 11 } },
+                "newText": "fn a() {}",
+            }])),
+            None,
+        );
+        assert_eq!(app.editor.text(), "fn a() {}\n");
+        let _ = app.update(Message::EditUndo);
+        assert_eq!(app.editor.text(), "fn a( ) {}\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tier2_format_rustfmt_fallback() {
+        // Needs rustfmt on PATH (the toolchain component);
+        // without it the refusal must still be visible.
+        let mut app = test_app();
+        app.editor_path = Some(PathBuf::from("/tmp/fmt/src/main.rs"));
+        app.editor = EditorContent::with_text("fn main( ){let x=1;}\n");
+        app.show_code_pane();
+        app.lsp_status = LspStatus::NotFound;
+        let _ = app.update(Message::FormatDocument);
+        let notice = app.editor_notice.clone().unwrap_or_default();
+        if std::process::Command::new("rustfmt")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            assert_eq!(app.editor.text(), "fn main() {\n    let x = 1;\n}\n");
+            assert!(notice.contains("rustfmt"), "{notice}");
+            let _ = app.update(Message::EditUndo);
+            assert_eq!(app.editor.text(), "fn main( ){let x=1;}\n", "one undo");
+        } else {
+            assert!(notice.contains("rustfmt"), "{notice}");
+        }
     }
 }

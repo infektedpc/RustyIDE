@@ -5,6 +5,7 @@
 
 pub mod ai;
 pub mod ast_inject;
+pub mod bookmarks;
 pub mod breakpoints;
 pub mod codegen;
 pub mod console;
@@ -25,6 +26,7 @@ pub mod project;
 pub mod project_config;
 pub mod run;
 pub mod scaffold;
+pub mod search;
 pub mod settings;
 pub mod setup;
 pub mod tasks;
@@ -32,6 +34,7 @@ pub mod theme;
 pub mod ui_schema;
 
 pub use ast_inject::{ensure_handler_exists, user_logic_template};
+pub use bookmarks::Bookmarks;
 pub use breakpoints::Breakpoints;
 pub use codegen::generate_ui_file;
 pub use console::{

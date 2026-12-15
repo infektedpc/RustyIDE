@@ -287,6 +287,19 @@ pub struct FindMatch {
 /// ASCII case (source code identifiers are ASCII in practice;
 /// non-ASCII compares exactly — stated, not hidden).
 pub fn find_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<FindMatch> {
+    find_matches_opts(text, query, case_sensitive, false)
+}
+
+/// [`find_matches`] with an optional whole-word filter (Tier 2
+/// Stage 8): a whole-word match must not be flanked by a word
+/// character (alphanumeric or `_`) on either side, so `main`
+/// matches `fn main()` but not `domain` or `main_loop`.
+pub fn find_matches_opts(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<FindMatch> {
     if query.is_empty() {
         return Vec::new();
     }
@@ -313,6 +326,13 @@ pub fn find_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<FindMa
                 .zip(&needle)
                 .all(|(a, b)| eq(*a, *b))
             && !needle.contains(&'\n')
+            && (!whole_word || {
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                let before_ok = i == 0 || !word(haystack[i - 1]);
+                let after = i + needle.len();
+                let after_ok = after >= haystack.len() || !word(haystack[after]);
+                before_ok && after_ok
+            })
         {
             matches.push(FindMatch {
                 line,
@@ -519,5 +539,19 @@ mod tests {
         assert!(find_matches(text, "zzz", true).is_empty());
         assert!(find_matches(text, "", true).is_empty());
         assert_eq!(find_matches("aaaa", "aa", true).len(), 2);
+    }
+
+    #[test]
+    fn find_matches_whole_word() {
+        let text = "main domain main_loop (main) MAIN";
+        assert_eq!(find_matches_opts(text, "main", true, false).len(), 4);
+        let whole = find_matches_opts(text, "main", true, true);
+        assert_eq!(whole.len(), 2, "bare main + (main): {whole:?}");
+        assert_eq!(whole[0].column, 0);
+        assert_eq!(whole[1].column, 23);
+        // Case-insensitive whole word also catches MAIN.
+        assert_eq!(find_matches_opts(text, "main", false, true).len(), 3);
+        // Edges of the buffer count as boundaries.
+        assert_eq!(find_matches_opts("main", "main", true, true).len(), 1);
     }
 }

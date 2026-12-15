@@ -77,6 +77,19 @@ pub enum LspEvent {
         id: u64,
         items: Vec<CompletionItem>,
     },
+    /// A response to an editor request (Tier 2 Stage 8:
+    /// definition / hover / rename / formatting, ids from
+    /// [`EDITOR_ID_BASE`] space). The raw `result` (or the
+    /// JSON-RPC `error` message) is carried through; the app
+    /// matches the id to what it asked and parses with the
+    /// `parse_*_result` helpers below. An error is an event,
+    /// never a silent drop — the user asked for something and
+    /// gets told why it failed.
+    Response {
+        id: u64,
+        result: Option<Value>,
+        error: Option<String>,
+    },
     Exited(Option<i32>),
 }
 
@@ -86,6 +99,12 @@ pub enum LspEvent {
 /// *response* apart from the initialize response and from
 /// server-to-client requests (which carry a `method`).
 pub const COMPLETION_ID_BASE: u64 = 1000;
+
+/// Request ids for editor requests (definition / hover /
+/// rename / formatting) start here. Completion ids wrap
+/// inside `[COMPLETION_ID_BASE, EDITOR_ID_BASE)` so the two
+/// spaces can never collide however long the session runs.
+pub const EDITOR_ID_BASE: u64 = 2000;
 
 /// One completion item, resolved to the text to insert.
 /// `insert_text` is chosen at parse time: `textEdit.newText`
@@ -231,17 +250,34 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 }
 
 /// `initialize` params: the project root as `rootUri` plus a
-/// `workspaceFolders` entry. Capabilities are deliberately
-/// minimal — this client only needs synchronization + diagnostics.
+/// `workspaceFolders` entry. Capabilities cover what this
+/// client actually uses: synchronization, diagnostics,
+/// completion, and (Tier 2 Stage 8) definition, hover,
+/// rename and formatting. Rename advertises no
+/// `prepareSupport` — the IDE asks for the edit directly and
+/// shows the server's refusal when the symbol cannot be
+/// renamed. `workspaceEdit.documentChanges` is on so rename
+/// may answer with versioned document edits; resource
+/// operations (create/rename/delete file) are NOT advertised
+/// and are refused visibly if a server sends them anyway.
 pub fn initialize_params(root: &Path) -> Value {
     let uri = file_uri(root);
     json!({
         "processId": null,
         "rootUri": uri,
         "capabilities": {
+            "workspace": {
+                "applyEdit": false,
+                "workspaceEdit": { "documentChanges": true },
+            },
             "textDocument": {
                 "synchronization": { "didSave": true },
                 "publishDiagnostics": { "relatedInformation": true },
+                "completion": { "completionItem": { "snippetSupport": false } },
+                "definition": { "linkSupport": true },
+                "hover": { "contentFormat": ["markdown", "plaintext"] },
+                "rename": { "prepareSupport": false },
+                "formatting": { "dynamicRegistration": false },
             },
         },
         "workspaceFolders": [{ "uri": uri, "name": root.file_name().map(|n| n.to_string_lossy().into_owned()) }],
@@ -303,6 +339,299 @@ pub fn completion_params(
         "position": { "line": line, "character": character },
         "context": context,
     })
+}
+
+// ---------------------------------------------------------------------
+// Editor requests (Tier 2 Stage 8): definition / hover /
+// rename / formatting. Params builders + result parsers, all
+// pure and unit-tested without a live server.
+// ---------------------------------------------------------------------
+
+/// `textDocument/definition` and `textDocument/hover` params
+/// (same TextDocumentPositionParams shape). `line` /
+/// `character` are 0-based, `character` in UTF-16 units.
+pub fn position_params(uri: &str, line: usize, character: usize) -> Value {
+    json!({
+        "textDocument": { "uri": uri },
+        "position": { "line": line, "character": character },
+    })
+}
+
+/// `textDocument/rename` params.
+pub fn rename_params(uri: &str, line: usize, character: usize, new_name: &str) -> Value {
+    json!({
+        "textDocument": { "uri": uri },
+        "position": { "line": line, "character": character },
+        "newName": new_name,
+    })
+}
+
+/// `textDocument/formatting` params. Spaces, the IDE's tab
+/// width — rustfmt reads the project's own config for the
+/// rest when rust-analyzer shells out to it.
+pub fn formatting_params(uri: &str, tab_size: u16) -> Value {
+    json!({
+        "textDocument": { "uri": uri },
+        "options": { "tabSize": tab_size, "insertSpaces": true },
+    })
+}
+
+/// One definition target. Line/column are 1-based; `character`
+/// keeps the raw 0-based UTF-16 column so the caller can
+/// convert against the target line's actual text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspLocation {
+    pub path: PathBuf,
+    pub line: usize,
+    pub character: usize,
+}
+
+fn parse_position(pos: &Value) -> Option<(usize, usize)> {
+    let line = pos.get("line")?.as_u64()? as usize;
+    let character = pos.get("character")?.as_u64()? as usize;
+    Some((line, character))
+}
+
+fn parse_location(value: &Value) -> Option<LspLocation> {
+    // Location { uri, range } or LocationLink { targetUri,
+    // targetRange, targetSelectionRange } — the selection
+    // range is the name itself, preferred when present.
+    if let Some(uri) = value.get("uri").and_then(|u| u.as_str()) {
+        let (line, character) = parse_position(value.get("range")?.get("start")?)?;
+        return Some(LspLocation {
+            path: uri_to_path(uri)?,
+            line: line + 1,
+            character,
+        });
+    }
+    let uri = value.get("targetUri")?.as_str()?;
+    let range = value
+        .get("targetSelectionRange")
+        .or_else(|| value.get("targetRange"))?;
+    let (line, character) = parse_position(range.get("start")?)?;
+    Some(LspLocation {
+        path: uri_to_path(uri)?,
+        line: line + 1,
+        character,
+    })
+}
+
+/// Parse a `textDocument/definition` result: a single
+/// Location, an array of Location / LocationLink, or null
+/// (no definition — an honest empty list, not an error).
+pub fn parse_definition_result(result: &Value) -> Vec<LspLocation> {
+    if let Some(items) = result.as_array() {
+        return items.iter().filter_map(parse_location).collect();
+    }
+    parse_location(result).into_iter().collect()
+}
+
+/// Parse a `textDocument/hover` result into display text.
+/// Handles MarkupContent (`{kind, value}`), a bare
+/// MarkedString, `{language, value}` marked strings, and an
+/// array of them (joined with blank lines). Null / empty
+/// contents yield `None` — the caller says "no hover info"
+/// out loud rather than showing an empty popup.
+pub fn parse_hover_result(result: &Value) -> Option<String> {
+    fn marked(value: &Value) -> Option<String> {
+        if let Some(s) = value.as_str() {
+            return Some(s.to_string());
+        }
+        value
+            .get("value")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+    let contents = result.get("contents")?;
+    let text = if let Some(items) = contents.as_array() {
+        items
+            .iter()
+            .filter_map(marked)
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    } else {
+        marked(contents)?
+    };
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// One LSP TextEdit: replace the 0-based UTF-16 range with
+/// `new_text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEdit {
+    pub start_line: usize,
+    pub start_character: usize,
+    pub end_line: usize,
+    pub end_character: usize,
+    pub new_text: String,
+}
+
+fn parse_text_edit(value: &Value) -> Option<TextEdit> {
+    let range = value.get("range")?;
+    let (start_line, start_character) = parse_position(range.get("start")?)?;
+    let (end_line, end_character) = parse_position(range.get("end")?)?;
+    let new_text = value.get("newText")?.as_str()?.to_string();
+    Some(TextEdit {
+        start_line,
+        start_character,
+        end_line,
+        end_character,
+        new_text,
+    })
+}
+
+/// Parse a `textDocument/formatting` result: `TextEdit[]` or
+/// null (already formatted / nothing to do).
+pub fn parse_formatting_result(result: &Value) -> Vec<TextEdit> {
+    result
+        .as_array()
+        .map(|items| items.iter().filter_map(parse_text_edit).collect())
+        .unwrap_or_default()
+}
+
+/// All edits for one file in a WorkspaceEdit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEdits {
+    pub path: PathBuf,
+    pub edits: Vec<TextEdit>,
+}
+
+/// A parsed WorkspaceEdit (rename result). `unsupported`
+/// counts resource operations (create/rename/delete file) —
+/// this client does not advertise them, so a nonzero count
+/// means the caller must refuse the whole edit visibly
+/// rather than apply half a rename.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceEdit {
+    pub files: Vec<FileEdits>,
+    pub unsupported: usize,
+}
+
+/// Parse a `textDocument/rename` result: a WorkspaceEdit in
+/// either shape — `changes: { uri: TextEdit[] }` or
+/// `documentChanges: [TextDocumentEdit | resource-op, …]`.
+/// Null yields an empty edit (the server found nothing to
+/// rename); the caller reports that instead of doing nothing
+/// silently.
+pub fn parse_workspace_edit(result: &Value) -> WorkspaceEdit {
+    let mut out = WorkspaceEdit::default();
+    if let Some(changes) = result.get("changes").and_then(|c| c.as_object()) {
+        // Sort by URI so application order is deterministic.
+        let mut uris: Vec<&String> = changes.keys().collect();
+        uris.sort();
+        for uri in uris {
+            if let Some(path) = uri_to_path(uri) {
+                let edits = changes[uri]
+                    .as_array()
+                    .map(|items| items.iter().filter_map(parse_text_edit).collect())
+                    .unwrap_or_default();
+                out.files.push(FileEdits { path, edits });
+            } else {
+                out.unsupported += 1;
+            }
+        }
+    }
+    if let Some(doc_changes) = result.get("documentChanges").and_then(|d| d.as_array()) {
+        for change in doc_changes {
+            match change.get("textDocument").and_then(|t| t.get("uri")) {
+                Some(uri) => match uri.as_str().and_then(uri_to_path) {
+                    Some(path) => {
+                        let edits = change
+                            .get("edits")
+                            .and_then(|e| e.as_array())
+                            .map(|items| items.iter().filter_map(parse_text_edit).collect())
+                            .unwrap_or_default();
+                        out.files.push(FileEdits { path, edits });
+                    }
+                    None => out.unsupported += 1,
+                },
+                // No textDocument: a CreateFile / RenameFile /
+                // DeleteFile resource operation.
+                None => out.unsupported += 1,
+            }
+        }
+    }
+    out
+}
+
+/// UTF-16 column -> byte column within one line (the inverse
+/// of [`byte_col_to_utf16`]). Clamped to the line; a column
+/// landing inside a surrogate pair rounds down to the char
+/// start, never panics.
+pub fn utf16_col_to_byte(line: &str, utf16_col: usize) -> usize {
+    let mut units = 0usize;
+    for (byte, ch) in line.char_indices() {
+        if units >= utf16_col {
+            return byte;
+        }
+        units += ch.len_utf16();
+        if units > utf16_col {
+            return byte;
+        }
+    }
+    line.len()
+}
+
+/// Byte offset of a 0-based (line, UTF-16 character) position
+/// in `text`, or `None` when the line is past the end.
+fn position_to_byte(text: &str, line: usize, character: usize) -> Option<usize> {
+    let mut offset = 0usize;
+    for (idx, l) in text.split_inclusive('\n').enumerate() {
+        if idx == line {
+            let content = l.strip_suffix('\n').unwrap_or(l);
+            let content = content.strip_suffix('\r').unwrap_or(content);
+            return Some(offset + utf16_col_to_byte(content, character));
+        }
+        offset += l.len();
+    }
+    // Position on the empty last line of a text ending in \n.
+    if line == text.matches('\n').count() && character == 0 {
+        return Some(text.len());
+    }
+    None
+}
+
+/// Apply LSP text edits to `text`. Edits may arrive in any
+/// order; they are applied back-to-front so earlier offsets
+/// stay valid. Overlapping edits or a position past the end
+/// of the text are an `Err` naming the problem — the caller
+/// refuses the whole edit rather than applying a corrupt
+/// half. (That is also the stale-edit guard: if the buffer
+/// changed under the server, positions that no longer fit
+/// fail here instead of splicing into the wrong place.)
+pub fn apply_text_edits(text: &str, edits: &[TextEdit]) -> Result<String, String> {
+    let mut spans: Vec<(usize, usize, &str)> = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let start =
+            position_to_byte(text, edit.start_line, edit.start_character).ok_or_else(|| {
+                format!(
+                    "edit starts past the end of the file (line {})",
+                    edit.start_line + 1
+                )
+            })?;
+        let end = position_to_byte(text, edit.end_line, edit.end_character).ok_or_else(|| {
+            format!(
+                "edit ends past the end of the file (line {})",
+                edit.end_line + 1
+            )
+        })?;
+        if end < start {
+            return Err("edit range ends before it starts".to_string());
+        }
+        spans.push((start, end, edit.new_text.as_str()));
+    }
+    spans.sort_by_key(|(start, end, _)| (*start, *end));
+    for pair in spans.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err("edits overlap each other".to_string());
+        }
+    }
+    let mut out = text.to_string();
+    for (start, end, new_text) in spans.iter().rev() {
+        out.replace_range(*start..*end, new_text);
+    }
+    Ok(out)
 }
 
 /// Parse one `CompletionItem` object. Items without a string
@@ -428,6 +757,14 @@ pub enum Incoming {
     /// A response to one of our `textDocument/completion`
     /// requests (id in [`COMPLETION_ID_BASE`] space).
     CompletionResponse { id: u64, items: Vec<CompletionItem> },
+    /// A response to an editor request (id in
+    /// [`EDITOR_ID_BASE`] space): definition / hover / rename
+    /// / formatting, result or error carried through raw.
+    EditorResponse {
+        id: u64,
+        result: Option<Value>,
+        error: Option<String>,
+    },
     /// A server-to-client request (has `method` + `id`): the
     /// reader answers it with a null result.
     ServerRequest { id: Value },
@@ -454,6 +791,19 @@ pub fn classify_incoming(value: &Value) -> Incoming {
     }
     // No method: a response to one of our requests.
     if let Some(id) = value.get("id").and_then(|i| i.as_u64()) {
+        if id >= EDITOR_ID_BASE {
+            let error = value.get("error").map(|e| {
+                e.get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("rust-analyzer returned an error with no message")
+                    .to_string()
+            });
+            return Incoming::EditorResponse {
+                id,
+                result: value.get("result").cloned(),
+                error,
+            };
+        }
         if id >= COMPLETION_ID_BASE {
             let items = value
                 .get("result")
@@ -583,6 +933,18 @@ fn startup_rust_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Does this `rust-analyzer` candidate actually run?
+/// `--version` must exit successfully (a rustup proxy shim
+/// without the component exits 1 with "Unknown binary").
+pub fn rust_analyzer_works(bin: &Path) -> bool {
+    std::process::Command::new(bin)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Spawn rust-analyzer for `root` and start its background tasks.
 /// Sends `initialize` + `initialized` + `didOpen` for the
 /// project's Rust files, then returns the list of files it
@@ -600,6 +962,18 @@ pub async fn start_lsp(
     out_rx: tokio::sync::mpsc::Receiver<String>,
 ) -> Result<Vec<PathBuf>, String> {
     let bin = find_rust_analyzer().ok_or_else(|| "rust-analyzer not found on PATH".to_string())?;
+    // A rustup proxy shim named `rust-analyzer` exists even
+    // when the component is not installed; spawning it
+    // "succeeds" and the child exits at once, which used to
+    // surface as a bare "exited (code 1)". Probe --version
+    // first so the failure names the actual fix.
+    if !rust_analyzer_works(&bin) {
+        return Err(format!(
+            "{} does not run (rustup shim without the component?) — \
+             install it with `rustup component add rust-analyzer`",
+            bin.display()
+        ));
+    }
     let mut child: Child = Command::new(&bin)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -660,6 +1034,14 @@ pub async fn start_lsp(
                             }
                             Incoming::CompletionResponse { id, items } => {
                                 if ev_reader.send(LspEvent::Completion { id, items }).is_err() {
+                                    return;
+                                }
+                            }
+                            Incoming::EditorResponse { id, result, error } => {
+                                if ev_reader
+                                    .send(LspEvent::Response { id, result, error })
+                                    .is_err()
+                                {
                                     return;
                                 }
                             }
@@ -1031,5 +1413,258 @@ mod tests {
             Incoming::CompletionResponse { items, .. } => assert!(items.is_empty()),
             other => panic!("expected CompletionResponse, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn editor_request_params_and_capabilities() {
+        let caps = initialize_params(Path::new("/proj"));
+        let td = &caps["capabilities"]["textDocument"];
+        assert_eq!(td["definition"]["linkSupport"], true);
+        assert_eq!(td["hover"]["contentFormat"][0], "markdown");
+        assert_eq!(td["rename"]["prepareSupport"], false);
+        assert!(td["formatting"].is_object());
+        assert_eq!(
+            caps["capabilities"]["workspace"]["workspaceEdit"]["documentChanges"],
+            true
+        );
+        let pos = position_params("file:///proj/src/main.rs", 4, 9);
+        assert_eq!(pos["position"], json!({ "line": 4, "character": 9 }));
+        let ren = rename_params("file:///proj/src/main.rs", 4, 9, "start");
+        assert_eq!(ren["newName"], "start");
+        let fmt = formatting_params("file:///proj/src/main.rs", 4);
+        assert_eq!(fmt["options"]["tabSize"], 4);
+        assert_eq!(fmt["options"]["insertSpaces"], true);
+    }
+
+    #[test]
+    fn parse_definition_shapes() {
+        // Array of Location.
+        let locs = parse_definition_result(&json!([{
+            "uri": "file:///proj/src/lib.rs",
+            "range": { "start": { "line": 9, "character": 7 },
+                       "end": { "line": 9, "character": 11 } },
+        }]));
+        assert_eq!(
+            locs,
+            vec![LspLocation {
+                path: PathBuf::from("/proj/src/lib.rs"),
+                line: 10,
+                character: 7,
+            }]
+        );
+        // LocationLink prefers the selection range.
+        let links = parse_definition_result(&json!([{
+            "targetUri": "file:///proj/src/lib.rs",
+            "targetRange": { "start": { "line": 9, "character": 0 },
+                             "end": { "line": 12, "character": 1 } },
+            "targetSelectionRange": { "start": { "line": 9, "character": 7 },
+                                      "end": { "line": 9, "character": 11 } },
+        }]));
+        assert_eq!(links[0].character, 7);
+        // Single Location object, and null.
+        let one = parse_definition_result(&json!({
+            "uri": "file:///proj/src/main.rs",
+            "range": { "start": { "line": 0, "character": 3 },
+                       "end": { "line": 0, "character": 7 } },
+        }));
+        assert_eq!(one.len(), 1);
+        assert!(parse_definition_result(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn parse_hover_shapes() {
+        let md = json!({ "contents": { "kind": "markdown",
+                                        "value": "```rust\nfn main()\n```" } });
+        assert_eq!(
+            parse_hover_result(&md).as_deref(),
+            Some("```rust\nfn main()\n```")
+        );
+        let marked = json!({ "contents": [{ "language": "rust", "value": "fn x()" },
+                                           "docs here"] });
+        assert_eq!(
+            parse_hover_result(&marked).as_deref(),
+            Some("fn x()\n\ndocs here")
+        );
+        assert_eq!(parse_hover_result(&Value::Null), None);
+        assert_eq!(
+            parse_hover_result(&json!({ "contents": { "kind": "markdown", "value": "  " } })),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_and_apply_workspace_edit() {
+        // changes shape.
+        let edit = parse_workspace_edit(&json!({
+            "changes": {
+                "file:///proj/src/main.rs": [{
+                    "range": { "start": { "line": 0, "character": 3 },
+                               "end": { "line": 0, "character": 7 } },
+                    "newText": "start",
+                }],
+                "file:///proj/src/lib.rs": [{
+                    "range": { "start": { "line": 1, "character": 4 },
+                               "end": { "line": 1, "character": 8 } },
+                    "newText": "start",
+                }],
+            },
+        }));
+        assert_eq!(edit.unsupported, 0);
+        assert_eq!(edit.files.len(), 2);
+        // Sorted by URI: lib.rs first.
+        assert_eq!(edit.files[0].path, PathBuf::from("/proj/src/lib.rs"));
+        let applied = apply_text_edits("fn main() {}\n", &edit.files[1].edits).unwrap();
+        assert_eq!(applied, "fn start() {}\n");
+
+        // documentChanges shape + a resource op counted.
+        let edit = parse_workspace_edit(&json!({
+            "documentChanges": [
+                { "textDocument": { "uri": "file:///proj/src/main.rs", "version": 3 },
+                  "edits": [{
+                      "range": { "start": { "line": 0, "character": 3 },
+                                 "end": { "line": 0, "character": 7 } },
+                      "newText": "start",
+                  }] },
+                { "kind": "rename", "oldUri": "file:///proj/src/a.rs",
+                  "newUri": "file:///proj/src/b.rs" },
+            ],
+        }));
+        assert_eq!(edit.files.len(), 1);
+        assert_eq!(edit.unsupported, 1);
+        // Null = empty edit, not a panic.
+        assert_eq!(parse_workspace_edit(&Value::Null), WorkspaceEdit::default());
+    }
+
+    #[test]
+    fn apply_text_edits_order_overlap_and_bounds() {
+        let text = "let main = main();\n";
+        let mk = |sc: usize, ec: usize| TextEdit {
+            start_line: 0,
+            start_character: sc,
+            end_line: 0,
+            end_character: ec,
+            new_text: "start".into(),
+        };
+        // Out-of-order edits apply back-to-front.
+        let out = apply_text_edits(text, &[mk(11, 15), mk(4, 8)]).unwrap();
+        assert_eq!(out, "let start = start();\n");
+        // Overlapping edits refuse.
+        assert!(apply_text_edits(text, &[mk(4, 10), mk(8, 12)]).is_err());
+        // Past-the-end line refuses (stale edit guard).
+        let stale = TextEdit {
+            start_line: 40,
+            ..mk(0, 1)
+        };
+        assert!(apply_text_edits(text, &[stale]).is_err());
+        // Formatting result parse: null = no edits.
+        assert!(parse_formatting_result(&Value::Null).is_empty());
+        let edits = parse_formatting_result(&json!([{
+            "range": { "start": { "line": 0, "character": 0 },
+                       "end": { "line": 0, "character": 5 } },
+            "newText": "fn a()",
+        }]));
+        assert_eq!(edits.len(), 1);
+        // UTF-16 <-> byte columns round-trip past an emoji.
+        let line = "a\u{1F600}b";
+        assert_eq!(utf16_col_to_byte(line, 3), 5);
+        assert_eq!(byte_col_to_utf16(line, 5), 3);
+        assert_eq!(utf16_col_to_byte(line, 99), line.len());
+    }
+
+    #[test]
+    fn classify_editor_responses_and_errors() {
+        let resp = json!({ "jsonrpc": "2.0", "id": 2000, "result": null });
+        match classify_incoming(&resp) {
+            Incoming::EditorResponse { id, result, error } => {
+                assert_eq!(id, 2000);
+                assert_eq!(result, Some(Value::Null));
+                assert_eq!(error, None);
+            }
+            other => panic!("expected EditorResponse, got {other:?}"),
+        }
+        let err = json!({
+            "jsonrpc": "2.0", "id": 2001,
+            "error": { "code": -32602, "message": "cannot rename this" },
+        });
+        match classify_incoming(&err) {
+            Incoming::EditorResponse { error, .. } => {
+                assert_eq!(error.as_deref(), Some("cannot rename this"));
+            }
+            other => panic!("expected EditorResponse, got {other:?}"),
+        }
+    }
+
+    /// Live rust-analyzer round-trip: definition + hover +
+    /// rename + formatting against a real server. Ignored by
+    /// default (needs rust-analyzer installed and a cargo
+    /// project); run with
+    /// `cargo test -p rustide live_rust_analyzer -- --ignored`.
+    #[tokio::test]
+    #[ignore = "needs a real rust-analyzer on PATH"]
+    async fn live_rust_analyzer_editor_requests() {
+        let root = std::env::temp_dir().join(format!("rustide-lsp-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"lsp-live\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let main = root.join("src/main.rs");
+        std::fs::write(
+            &main,
+            "fn helper() -> i32 { 1 }\nfn main() { let _ = helper(); }\n",
+        )
+        .unwrap();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<LspEvent>();
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let opened = start_lsp(root.clone(), ev_tx, out_tx.clone(), out_rx)
+            .await
+            .expect("rust-analyzer starts");
+        assert!(opened.contains(&main));
+        let uri = file_uri(&main);
+        // Definition of `helper` at its call site (line 1,
+        // character 22), hover there, rename it, format.
+        for (id, method, params) in [
+            (
+                2000,
+                "textDocument/definition",
+                position_params(&uri, 1, 22),
+            ),
+            (2001, "textDocument/hover", position_params(&uri, 1, 22)),
+            (
+                2002,
+                "textDocument/rename",
+                rename_params(&uri, 1, 22, "assist"),
+            ),
+            (2003, "textDocument/formatting", formatting_params(&uri, 4)),
+        ] {
+            out_tx.send(request_json(id, method, params)).await.unwrap();
+        }
+        let mut seen: std::collections::HashMap<u64, Option<Value>> = Default::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while seen.len() < 4 && std::time::Instant::now() < deadline {
+            match ev_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(LspEvent::Response { id, result, error }) => {
+                    assert!(error.is_none(), "request {id} errored: {error:?}");
+                    seen.insert(id, result);
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert_eq!(seen.len(), 4, "all four replies arrived: {seen:?}");
+        let defs = parse_definition_result(seen[&2000].as_ref().unwrap());
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].line, 1);
+        assert!(
+            parse_hover_result(seen[&2001].as_ref().unwrap()).is_some_and(|h| h.contains("helper"))
+        );
+        let edit = parse_workspace_edit(seen[&2002].as_ref().unwrap());
+        assert_eq!(edit.unsupported, 0);
+        assert_eq!(edit.files.len(), 1);
+        assert_eq!(edit.files[0].edits.len(), 2, "definition + call site");
+        let _ = parse_formatting_result(seen[&2003].as_ref().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
