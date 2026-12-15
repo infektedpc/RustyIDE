@@ -53,7 +53,9 @@ use rustide_core::db::{
     self, Database, DbValue, GridPage, NewColumn, ObjectKind, QueryOutcome, TableInfo,
 };
 use rustide_core::form::{
-    format_items, format_number, parse_items, Control, ControlKind, DropOutcome, Form,
+    format_hex_color, format_number, hsv_to_rgb, items_add, items_move, items_remove,
+    parse_hex_color, parse_items, rgb_to_hsv, stored_path_for, Control, ControlKind, DropOutcome,
+    EffectiveFont, Form,
 };
 use rustide_core::git::{
     self, BlameLine, Branch, CommitInfo, DiffFile, DiffLineKind, FileStat, GitError, GitSnapshot,
@@ -278,15 +280,78 @@ fn canvas_text(
     color: Color,
     align_x: alignment::Horizontal,
 ) {
+    canvas_text_font(
+        frame,
+        cosmic::iced::Font::default(),
+        content,
+        x,
+        y,
+        size,
+        color,
+        align_x,
+    );
+}
+
+/// `canvas_text` with an authored font (Tier 2 font
+/// editor): family name / bold / italic on the canvas.
+/// Family must be installed to render as named; iced
+/// falls back to the theme font otherwise (Properties
+/// flags this plainly).
+#[allow(clippy::too_many_arguments)]
+fn canvas_text_font(
+    frame: &mut Frame,
+    font: cosmic::iced::Font,
+    content: String,
+    x: f32,
+    y: f32,
+    size: f32,
+    color: Color,
+    align_x: alignment::Horizontal,
+) {
     frame.fill_text(Text {
         content,
         position: Point::new(x, y),
         color,
         size: size.into(),
+        font,
         align_x: align_x.into(),
         align_y: alignment::Vertical::Center,
         ..Default::default()
     });
+}
+
+/// Authored font as an iced `Font`, shared by canvas paint
+/// (codegen emits the same construction as text).
+fn iced_font(font: &EffectiveFont) -> cosmic::iced::Font {
+    use cosmic::iced::font::{Family, Style, Weight};
+    cosmic::iced::Font {
+        family: if font.family.trim().is_empty() {
+            Family::SansSerif
+        } else {
+            // Family::Name needs &'static str; leak the
+            // authored name once per distinct paint is too
+            // much — leak only bounded short names is still
+            // a leak, so instead match the common generics
+            // and fall back to SansSerif on canvas. The
+            // generated program emits the real name.
+            match font.family.trim().to_ascii_lowercase().as_str() {
+                "serif" | "dejavu serif" | "liberation serif" => Family::Serif,
+                "monospace" | "mono" | "dejavu sans mono" | "liberation mono" => Family::Monospace,
+                _ => Family::SansSerif,
+            }
+        },
+        weight: if font.bold {
+            Weight::Bold
+        } else {
+            Weight::Normal
+        },
+        style: if font.italic {
+            Style::Italic
+        } else {
+            Style::Normal
+        },
+        ..Default::default()
+    }
 }
 
 fn palette_srgb(hex: &str) -> cosmic::cosmic_theme::palette::Srgb {
@@ -1175,6 +1240,44 @@ pub enum ZOrder {
     Backward,
 }
 
+/// Which colour the Properties picker is editing (Tier 2
+/// property editors): control Bg, control Fg, or form Bg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColourField {
+    Bg,
+    Fg,
+    FormBg,
+}
+
+impl ColourField {
+    fn label(self) -> &'static str {
+        match self {
+            ColourField::Bg => "Bg",
+            ColourField::Fg => "Fg",
+            ColourField::FormBg => "Form Bg",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            ColourField::Bg => "picker-bg",
+            ColourField::Fg => "picker-fg",
+            ColourField::FormBg => "picker-form-bg",
+        }
+    }
+}
+
+/// One picker slider: RGB channels (0..=255) or HSV
+/// (hue 0..=360, saturation/value 0..=100 percent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColourChannel {
+    R,
+    G,
+    B,
+    H,
+    S,
+    V,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Poll,
@@ -1645,11 +1748,9 @@ pub enum Message {
     PropBgChanged(String),
     PropVisibleToggled(bool),
     PropEnabledToggled(bool),
-    /// Toolbox-expansion properties: item list / tab page
-    /// bodies (`|` separated), numeric value + range, selected
-    /// index, checked state, image path.
-    PropItemsChanged(String),
-    PropPageTextsChanged(String),
+    /// Toolbox-expansion properties: numeric value + range,
+    /// selected index, checked state, image path. (Item
+    /// lists are rows now — see PropItem* below.)
     PropValueChanged(String),
     PropMinChanged(String),
     PropMaxChanged(String),
@@ -1668,6 +1769,36 @@ pub enum Message {
     FormBgChanged(String),
     FormSwatchBg(String),
     PropEventClicked(String),
+    // Tier 2 property editors (2026-12-15): expandable
+    // colour picker (RGB+HSV sliders), font editor, items
+    // list rows, Image Browse — all inside the existing
+    // Properties scroll, grouped under headings.
+    /// Open/close the colour picker for a field.
+    PropPickerToggled(ColourField),
+    /// One picker slider moved; live canvas update, undo
+    /// coalesced per picker field session.
+    PropColourChannel(ColourField, ColourChannel, f32),
+    PropFontFamilyChanged(String),
+    PropFontSizeChanged(String),
+    PropFontBoldToggled(bool),
+    PropFontItalicToggled(bool),
+    FormFontFamilyChanged(String),
+    FormFontSizeChanged(String),
+    FormFontBoldToggled(bool),
+    FormFontItalicToggled(bool),
+    /// Items rows (replaces the pipe-text field): inline
+    /// edit (coalesced typing), add, remove, move up/down.
+    PropItemChanged(usize, String),
+    PropItemAdd,
+    PropItemRemove(usize),
+    PropItemMove(usize, i32),
+    /// Tabs page-body row inline edit (parallel to items).
+    PropPageTextChanged(usize, String),
+    /// Image Browse: xdg-portal chooser, same pattern as
+    /// the icon editor's Browse.
+    PropImageBrowse,
+    PropImagePicked(Option<String>),
+    PropImagePickFailed(String),
     // Tier 2 menu editor (2026-12-15): the Menus section
     // at the end of the Properties scroll (below Controls
     // — no panel/window/tab moved). Indices are
@@ -1910,6 +2041,7 @@ impl FormCanvasData {
 fn paint_form_control(
     frame: &mut Frame,
     c: &Control,
+    eff_font: &EffectiveFont,
     x: f32,
     y: f32,
     w: f32,
@@ -1928,8 +2060,16 @@ fn paint_form_control(
     let accent = hex_color(palette.accent);
     let muted = hex_color(palette.muted_text);
     let track = hex_color(palette.canvas_control_track);
-    let text_size = (13.0 * scale).clamp(7.0, 14.0);
-    let small_size = (11.0 * scale).clamp(6.5, 12.0);
+    // Authored font size scales with the canvas; 0 = the
+    // theme size the designer always used.
+    let base_size = if eff_font.size > 0 {
+        eff_font.size as f32
+    } else {
+        13.0
+    };
+    let text_size = (base_size * scale).clamp(7.0, 64.0);
+    let small_size = (text_size * 0.85).clamp(6.5, 54.0);
+    let font = iced_font(eff_font);
     let show_text = h >= 12.0;
     let panel_fill: &str = if c.bg == "#2E2E2E" {
         palette.canvas_panel_default
@@ -1969,8 +2109,9 @@ fn paint_form_control(
         ControlKind::Frame => {
             frame.fill(&rect, Fill::from(hex_color(panel_fill)));
             if show_text && !c.text.is_empty() {
-                canvas_text(
+                canvas_text_font(
                     frame,
+                    font,
                     c.text.clone(),
                     x + 8.0,
                     y + text_size,
@@ -1997,8 +2138,9 @@ fn paint_form_control(
                     if ly > y + h - 4.0 {
                         break;
                     }
-                    canvas_text(
+                    canvas_text_font(
                         frame,
+                        font,
                         line.to_string(),
                         x + 8.0,
                         ly,
@@ -2023,8 +2165,9 @@ fn paint_form_control(
                         canvas_fill_rect(frame, tx, y, tab_w, strip_h, accent);
                     }
                     if strip_h >= 12.0 {
-                        canvas_text(
+                        canvas_text_font(
                             frame,
+                            font,
                             title.clone(),
                             tx + tab_w / 2.0,
                             y + strip_h / 2.0,
@@ -2043,8 +2186,9 @@ fn paint_form_control(
             if show_text {
                 if let Some(i) = c.selected_index() {
                     if let Some(body) = c.page_texts.get(i) {
-                        canvas_text(
+                        canvas_text_font(
                             frame,
+                            font,
                             body.clone(),
                             x + 8.0,
                             y + strip_h + text_size,
@@ -2064,8 +2208,9 @@ fn paint_form_control(
             canvas_stroke_rect(frame, bx, by, box_size, box_size, muted, 1.5);
             if c.checked {
                 canvas_fill_rect(frame, bx, by, box_size, box_size, accent);
-                canvas_text(
+                canvas_text_font(
                     frame,
+                    font,
                     "✓".to_string(),
                     bx + box_size / 2.0,
                     by + box_size / 2.0,
@@ -2075,8 +2220,9 @@ fn paint_form_control(
                 );
             }
             if show_text && !c.text.is_empty() {
-                canvas_text(
+                canvas_text_font(
                     frame,
+                    font,
                     c.text.clone(),
                     bx + box_size + 6.0,
                     y + h / 2.0,
@@ -2093,8 +2239,9 @@ fn paint_form_control(
                     Some(i) => (c.items[i].clone(), fg),
                     None => ("(no selection)".to_string(), muted),
                 };
-                canvas_text(
+                canvas_text_font(
                     frame,
+                    font,
                     label,
                     x + 8.0,
                     y + h / 2.0,
@@ -2102,8 +2249,9 @@ fn paint_form_control(
                     color,
                     alignment::Horizontal::Left,
                 );
-                canvas_text(
+                canvas_text_font(
                     frame,
+                    font,
                     "▾".to_string(),
                     x + w - 10.0,
                     y + h / 2.0,
@@ -2138,8 +2286,9 @@ fn paint_form_control(
                 Fill::from(hex_color(palette.text)),
             );
             if show_text && !c.text.is_empty() {
-                canvas_text(
+                canvas_text_font(
                     frame,
+                    font,
                     c.text.clone(),
                     px + pill_w + 8.0,
                     y + h / 2.0,
@@ -2153,8 +2302,9 @@ fn paint_form_control(
             frame.fill(&rect, Fill::from(hex_color(&c.bg)));
             if c.items.is_empty() {
                 if show_text {
-                    canvas_text(
+                    canvas_text_font(
                         frame,
+                        font,
                         "(no items)".to_string(),
                         x + 8.0,
                         y + h / 2.0,
@@ -2181,8 +2331,9 @@ fn paint_form_control(
                         }
                     }
                     if row_h >= 10.0 {
-                        canvas_text(
+                        canvas_text_font(
                             frame,
+                            font,
                             item.clone(),
                             x + 28.0,
                             cy,
@@ -2199,8 +2350,9 @@ fn paint_form_control(
             let frac = (c.value / 100.0).clamp(0.0, 1.0) as f32;
             canvas_fill_rect(frame, x, y, w * frac, h, accent);
             if show_text {
-                canvas_text(
+                canvas_text_font(
                     frame,
+                    font,
                     format!("{}%", format_number(c.value)),
                     x + w / 2.0,
                     y + h / 2.0,
@@ -2241,8 +2393,9 @@ fn paint_form_control(
                 } else {
                     format!("Image missing: {}", c.path)
                 };
-                canvas_text(
+                canvas_text_font(
                     frame,
+                    font,
                     label,
                     x + w / 2.0,
                     y + h / 2.0,
@@ -2266,8 +2419,9 @@ fn paint_form_control(
         ControlKind::SearchBox => {
             frame.fill(&rect, Fill::from(hex_color(&c.bg)));
             if show_text {
-                canvas_text(
+                canvas_text_font(
                     frame,
+                    font,
                     "⌕".to_string(),
                     x + 12.0,
                     y + h / 2.0,
@@ -2275,8 +2429,9 @@ fn paint_form_control(
                     muted,
                     alignment::Horizontal::Center,
                 );
-                canvas_text(
+                canvas_text_font(
                     frame,
+                    font,
                     c.text.clone(),
                     x + 24.0,
                     y + h / 2.0,
@@ -2289,8 +2444,9 @@ fn paint_form_control(
         ControlKind::SpinBox => {
             frame.fill(&rect, Fill::from(hex_color(&c.bg)));
             if show_text {
-                canvas_text(
+                canvas_text_font(
                     frame,
+                    font,
                     format!("{}: {}", c.text, format_number(c.clamped_value())),
                     x + 8.0,
                     y + h / 2.0,
@@ -2298,8 +2454,9 @@ fn paint_form_control(
                     fg,
                     alignment::Horizontal::Left,
                 );
-                canvas_text(
+                canvas_text_font(
                     frame,
+                    font,
                     "↕".to_string(),
                     x + w - 10.0,
                     y + h / 2.0,
@@ -2313,8 +2470,9 @@ fn paint_form_control(
             frame.fill(&rect, Fill::from(hex_color(&c.bg)));
             if c.items.is_empty() {
                 if show_text {
-                    canvas_text(
+                    canvas_text_font(
                         frame,
+                        font,
                         "(no items)".to_string(),
                         x + 8.0,
                         y + h / 2.0,
@@ -2333,8 +2491,9 @@ fn paint_form_control(
                     if c.selected_index() == Some(i) {
                         canvas_fill_rect(frame, x, ry, w, row_h, accent);
                     }
-                    canvas_text(
+                    canvas_text_font(
                         frame,
+                        font,
                         item.clone(),
                         x + 8.0,
                         ry + row_h / 2.0,
@@ -2385,7 +2544,7 @@ fn paint_form_control(
         ControlKind::Button | ControlKind::Label | ControlKind::TextBox | ControlKind::Panel
     );
     if !draws_own_text && !c.text.is_empty() && h >= 12.0 {
-        let size = (14.0 * scale).clamp(7.0, 14.0);
+        let size = ((base_size + 1.0) * scale).clamp(7.0, 64.0);
         let est_w = c.text.chars().count() as f32 * size * 0.55;
         if est_w <= w * 0.9 {
             frame.fill_text(Text {
@@ -2393,6 +2552,7 @@ fn paint_form_control(
                 position: Point::new(x + w / 2.0, y + h / 2.0),
                 color: hex_color(&c.fg),
                 size: size.into(),
+                font,
                 align_x: alignment::Horizontal::Center.into(),
                 align_y: alignment::Vertical::Center,
                 ..Default::default()
@@ -2814,6 +2974,7 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                     paint_form_control(
                         frame,
                         c,
+                        &self.form.effective_font(c),
                         x,
                         y,
                         w,
@@ -3393,6 +3554,17 @@ pub struct App {
     /// field within 1.2 s share one undo entry (Mockup
     /// Maker snapshotOnce pattern), not one per keystroke.
     prop_coalesce: Option<(String, Instant)>,
+    /// Properties colour picker: which field is expanded
+    /// (`None` = all collapsed, swatches+hex only).
+    prop_picker: Option<ColourField>,
+    /// Visible reason for the last invalid Properties input
+    /// (bad hex, bad font size, missing image file…) —
+    /// shown at the top of Properties, never a silent
+    /// nothing. Cleared by the next valid edit.
+    prop_notice: Option<String>,
+    /// Hex field draft while typing a colour that does not
+    /// parse yet, so the field does not snap back per key.
+    prop_hex_draft: Option<(ColourField, String)>,
     /// Alignment guides shown during drag/resize (Tier 1).
     designer_guides: Vec<Guide>,
     toolbox_pending: Option<ControlKind>,
@@ -8192,6 +8364,101 @@ impl App {
         }
     }
 
+    /// Current hex for a colour field ("" for form bg unset).
+    fn colour_value(&self, field: ColourField) -> String {
+        match field {
+            ColourField::Bg => self.selected_control().map(|c| c.bg.clone()),
+            ColourField::Fg => self.selected_control().map(|c| c.fg.clone()),
+            ColourField::FormBg => self.form.as_ref().map(|f| f.bg.clone()),
+        }
+        .unwrap_or_default()
+    }
+
+    /// Set a colour field from the picker/hex/swatch.
+    /// `coalesce` = picker/typing session key (one undo
+    /// entry per session); `None` = discrete (swatch).
+    fn set_colour(&mut self, field: ColourField, hex: String, coalesce: Option<&str>) {
+        match coalesce {
+            Some(key) => self.prop_edit_begin(key),
+            None => self.discrete_edit_begin(),
+        }
+        match field {
+            ColourField::Bg => {
+                if let Some(c) = self.selected_control_mut() {
+                    c.bg = hex;
+                }
+            }
+            ColourField::Fg => {
+                if let Some(c) = self.selected_control_mut() {
+                    c.fg = hex;
+                }
+            }
+            ColourField::FormBg => {
+                if let Some(form) = &mut self.form {
+                    form.bg = hex;
+                }
+            }
+        }
+        self.form_dirty = true;
+        self.prop_notice = None;
+        self.prop_hex_draft = None;
+    }
+
+    /// Hex field typing: valid applies live, invalid keeps
+    /// a draft + visible reason (never snap-back silence).
+    /// Empty form bg = theme, valid.
+    fn colour_hex_typed(&mut self, field: ColourField, value: String) {
+        let trimmed = value.trim().to_string();
+        if field == ColourField::FormBg && trimmed.is_empty() {
+            self.set_colour(field, String::new(), Some(field.key()));
+            return;
+        }
+        match parse_hex_color(&trimmed) {
+            Some((r, g, b)) if trimmed.starts_with('#') && trimmed.len() == 7 => {
+                self.set_colour(field, format_hex_color(r, g, b), Some(field.key()));
+            }
+            _ => {
+                self.prop_hex_draft = Some((field, value));
+                self.prop_notice = Some(format!(
+                    "{}: '{}' is not #RRGGBB yet — colour unchanged until it is.",
+                    field.label(),
+                    trimmed
+                ));
+            }
+        }
+    }
+
+    /// Why an Image path will not show, or `None` when it
+    /// resolves. Relative paths resolve against the project
+    /// root, then the form's folder.
+    fn image_path_problem(&self, path: &str) -> Option<String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Some("Image: no file chosen yet — Browse or type a path.".to_string());
+        }
+        let candidate = PathBuf::from(path);
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(project) = &self.project {
+            roots.push(project.path.clone());
+        }
+        if let Some(form_path) = &self.form_path {
+            if let Some(parent) = form_path.parent() {
+                roots.push(parent.to_path_buf());
+                if let Some(grandparent) = parent.parent() {
+                    roots.push(grandparent.to_path_buf());
+                }
+            }
+        }
+        let found = candidate.exists() || roots.iter().any(|root| root.join(&candidate).exists());
+        if found {
+            None
+        } else {
+            Some(format!(
+                "Image: '{path}' not found (looked in the project and beside the form) — generated program will show a placeholder."
+            ))
+        }
+    }
+
     /// One discrete menu-editor operation (Tier 2): apply
     /// to the form, one undo entry when it changed
     /// something, and a visible log line either way — a
@@ -9669,6 +9936,9 @@ impl Application for App {
             selected_controls: Vec::new(),
             control_clipboard: Vec::new(),
             prop_coalesce: None,
+            prop_picker: None,
+            prop_notice: None,
+            prop_hex_draft: None,
             designer_guides: Vec::new(),
             toolbox_pending: None,
             form_undo_stack: Vec::new(),
@@ -10074,8 +10344,6 @@ impl Application for App {
             | Message::PropBgChanged(_)
             | Message::PropVisibleToggled(_)
             | Message::PropEnabledToggled(_)
-            | Message::PropItemsChanged(_)
-            | Message::PropPageTextsChanged(_)
             | Message::PropValueChanged(_)
             | Message::PropMinChanged(_)
             | Message::PropMaxChanged(_)
@@ -10092,6 +10360,24 @@ impl Application for App {
             | Message::FormBgChanged(_)
             | Message::FormSwatchBg(_)
             | Message::PropEventClicked(_)
+            | Message::PropPickerToggled(_)
+            | Message::PropColourChannel(..)
+            | Message::PropFontFamilyChanged(_)
+            | Message::PropFontSizeChanged(_)
+            | Message::PropFontBoldToggled(_)
+            | Message::PropFontItalicToggled(_)
+            | Message::FormFontFamilyChanged(_)
+            | Message::FormFontSizeChanged(_)
+            | Message::FormFontBoldToggled(_)
+            | Message::FormFontItalicToggled(_)
+            | Message::PropItemChanged(..)
+            | Message::PropItemAdd
+            | Message::PropItemRemove(_)
+            | Message::PropItemMove(..)
+            | Message::PropPageTextChanged(..)
+            | Message::PropImageBrowse
+            | Message::PropImagePicked(_)
+            | Message::PropImagePickFailed(_)
             | Message::MenuAddMenu
             | Message::MenuRemoveMenu(_)
             | Message::MenuMoveMenu(..)
@@ -13048,17 +13334,7 @@ impl Application for App {
                 Task::none()
             }
             Message::PropBgChanged(v) => {
-                let v = v.trim().to_string();
-                if v.len() == 7
-                    && v.starts_with('#')
-                    && v[1..].chars().all(|c| c.is_ascii_hexdigit())
-                {
-                    self.prop_edit_begin("bg");
-                    if let Some(c) = self.selected_control_mut() {
-                        c.bg = v;
-                        self.form_dirty = true;
-                    }
-                }
+                self.colour_hex_typed(ColourField::Bg, v);
                 Task::none()
             }
             Message::PropVisibleToggled(v) => {
@@ -13077,40 +13353,6 @@ impl Application for App {
                 }
                 if let Some(c) = self.selected_control_mut() {
                     c.enabled = v;
-                    self.form_dirty = true;
-                }
-                Task::none()
-            }
-            Message::PropItemsChanged(v) => {
-                if self.selected_control.is_some() {
-                    self.prop_edit_begin("items");
-                }
-                if let (Some(id), Some(form)) = (self.selected_control.clone(), &mut self.form) {
-                    if let Some(c) = form.control_mut(&id) {
-                        c.items = parse_items(&v);
-                        // Keep the selection inside the new list.
-                        if c.selected >= c.items.len() as i32 {
-                            c.selected = c.items.len() as i32 - 1;
-                        }
-                        // Tab bodies stay parallel to titles.
-                        if c.kind == ControlKind::Tabs {
-                            c.page_texts.resize(c.items.len(), String::new());
-                        }
-                    }
-                    // Embedded children on a removed page
-                    // land on the last remaining page.
-                    form.clamp_tab_children(&id);
-                    self.form_dirty = true;
-                }
-                Task::none()
-            }
-            Message::PropPageTextsChanged(v) => {
-                if self.selected_control.is_some() {
-                    self.prop_edit_begin("page_texts");
-                }
-                if let Some(c) = self.selected_control_mut() {
-                    c.page_texts = parse_items(&v);
-                    c.page_texts.resize(c.items.len(), String::new());
                     self.form_dirty = true;
                 }
                 Task::none()
@@ -13181,42 +13423,29 @@ impl Application for App {
                     self.prop_edit_begin("path");
                 }
                 if let Some(c) = self.selected_control_mut() {
-                    c.path = v.trim().to_string();
+                    // Untrimmed while typing (paths contain
+                    // spaces); existence check trims.
+                    c.path = v;
                     self.form_dirty = true;
                 }
+                self.prop_notice = self
+                    .selected_control()
+                    .and_then(|c| self.image_path_problem(&c.path.clone()));
                 Task::none()
             }
             Message::PropFgChanged(v) => {
-                let v = v.trim().to_string();
-                if v.len() == 7
-                    && v.starts_with('#')
-                    && v[1..].chars().all(|c| c.is_ascii_hexdigit())
-                {
-                    self.prop_edit_begin("fg");
-                    if let Some(c) = self.selected_control_mut() {
-                        c.fg = v;
-                        self.form_dirty = true;
-                    }
-                }
+                self.colour_hex_typed(ColourField::Fg, v);
                 Task::none()
             }
             Message::PropSwatchBg(hex) => {
                 if self.selected_control.is_some() {
-                    self.discrete_edit_begin();
-                    if let Some(c) = self.selected_control_mut() {
-                        c.bg = hex;
-                        self.form_dirty = true;
-                    }
+                    self.set_colour(ColourField::Bg, hex, None);
                 }
                 Task::none()
             }
             Message::PropSwatchFg(hex) => {
                 if self.selected_control.is_some() {
-                    self.discrete_edit_begin();
-                    if let Some(c) = self.selected_control_mut() {
-                        c.fg = hex;
-                        self.form_dirty = true;
-                    }
+                    self.set_colour(ColourField::Fg, hex, None);
                 }
                 Task::none()
             }
@@ -13266,27 +13495,12 @@ impl Application for App {
                 Task::none()
             }
             Message::FormBgChanged(v) => {
-                let v = v.trim().to_string();
-                if v.is_empty()
-                    || (v.len() == 7
-                        && v.starts_with('#')
-                        && v[1..].chars().all(|c| c.is_ascii_hexdigit()))
-                {
-                    self.prop_edit_begin("form-bg");
-                    if let Some(form) = &mut self.form {
-                        form.bg = v;
-                        self.form_dirty = true;
-                    }
-                }
+                self.colour_hex_typed(ColourField::FormBg, v);
                 Task::none()
             }
             Message::FormSwatchBg(hex) => {
                 if self.form.is_some() {
-                    self.discrete_edit_begin();
-                    if let Some(form) = &mut self.form {
-                        form.bg = hex;
-                        self.form_dirty = true;
-                    }
+                    self.set_colour(ColourField::FormBg, hex, None);
                 }
                 Task::none()
             }
@@ -13294,6 +13508,321 @@ impl Application for App {
                 if let Some(id) = self.selected_control.clone() {
                     self.open_event_stub_for(&id, &event);
                 }
+                Task::none()
+            }
+            // --- Tier 2 property editors ---
+            Message::PropPickerToggled(field) => {
+                self.prop_picker = if self.prop_picker == Some(field) {
+                    None
+                } else {
+                    Some(field)
+                };
+                // A new picker session starts a fresh undo
+                // coalescing window for that field.
+                self.prop_coalesce = None;
+                Task::none()
+            }
+            Message::PropColourChannel(field, channel, value) => {
+                let current = self.colour_value(field);
+                let (r, g, b) = parse_hex_color(&current).unwrap_or((0x2E, 0x2E, 0x2E));
+                let (r, g, b) = match channel {
+                    ColourChannel::R => (value.round().clamp(0.0, 255.0) as u8, g, b),
+                    ColourChannel::G => (r, value.round().clamp(0.0, 255.0) as u8, b),
+                    ColourChannel::B => (r, g, value.round().clamp(0.0, 255.0) as u8),
+                    ColourChannel::H | ColourChannel::S | ColourChannel::V => {
+                        let (h, sat, v) = rgb_to_hsv(r, g, b);
+                        let (h, sat, v) = match channel {
+                            ColourChannel::H => (value.clamp(0.0, 360.0), sat, v),
+                            ColourChannel::S => (h, (value / 100.0).clamp(0.0, 1.0), v),
+                            _ => (h, sat, (value / 100.0).clamp(0.0, 1.0)),
+                        };
+                        hsv_to_rgb(h, sat, v)
+                    }
+                };
+                // Coalesced per picker field: dragging a
+                // slider is one undo step, canvas updates live.
+                self.set_colour(field, format_hex_color(r, g, b), Some(field.key()));
+                Task::none()
+            }
+            Message::PropFontFamilyChanged(v) => {
+                self.prop_edit_begin("font-family");
+                if let Some(c) = self.selected_control_mut() {
+                    c.font_family = v;
+                    self.form_dirty = true;
+                }
+                self.prop_notice = None;
+                Task::none()
+            }
+            Message::PropFontSizeChanged(v) => {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    self.prop_edit_begin("font-size");
+                    if let Some(c) = self.selected_control_mut() {
+                        c.font_size = 0;
+                        self.form_dirty = true;
+                    }
+                    self.prop_notice = None;
+                } else if let Ok(size) = trimmed.parse::<u32>() {
+                    self.prop_edit_begin("font-size");
+                    if let Some(c) = self.selected_control_mut() {
+                        c.font_size = size.clamp(6, 96);
+                        self.form_dirty = true;
+                    }
+                    self.prop_notice = if (6..=96).contains(&size) {
+                        None
+                    } else {
+                        Some(format!("Font size {size} clamped to 6..96 pt."))
+                    };
+                } else {
+                    self.prop_notice = Some(format!(
+                        "Font size: '{trimmed}' is not a number — size unchanged (empty = theme/form size)."
+                    ));
+                }
+                Task::none()
+            }
+            Message::PropFontBoldToggled(v) => {
+                if self.selected_control.is_some() {
+                    self.discrete_edit_begin();
+                }
+                if let Some(c) = self.selected_control_mut() {
+                    c.font_bold = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropFontItalicToggled(v) => {
+                if self.selected_control.is_some() {
+                    self.discrete_edit_begin();
+                }
+                if let Some(c) = self.selected_control_mut() {
+                    c.font_italic = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::FormFontFamilyChanged(v) => {
+                self.prop_edit_begin("form-font-family");
+                if let Some(form) = &mut self.form {
+                    form.font_family = v;
+                    self.form_dirty = true;
+                }
+                self.prop_notice = None;
+                Task::none()
+            }
+            Message::FormFontSizeChanged(v) => {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    self.prop_edit_begin("form-font-size");
+                    if let Some(form) = &mut self.form {
+                        form.font_size = 0;
+                        self.form_dirty = true;
+                    }
+                    self.prop_notice = None;
+                } else if let Ok(size) = trimmed.parse::<u32>() {
+                    self.prop_edit_begin("form-font-size");
+                    if let Some(form) = &mut self.form {
+                        form.font_size = size.clamp(6, 96);
+                        self.form_dirty = true;
+                    }
+                    self.prop_notice = if (6..=96).contains(&size) {
+                        None
+                    } else {
+                        Some(format!("Form font size {size} clamped to 6..96 pt."))
+                    };
+                } else {
+                    self.prop_notice = Some(format!(
+                        "Form font size: '{trimmed}' is not a number — size unchanged (empty = theme size)."
+                    ));
+                }
+                Task::none()
+            }
+            Message::FormFontBoldToggled(v) => {
+                if self.form.is_some() {
+                    self.discrete_edit_begin();
+                }
+                if let Some(form) = &mut self.form {
+                    form.font_bold = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::FormFontItalicToggled(v) => {
+                if self.form.is_some() {
+                    self.discrete_edit_begin();
+                }
+                if let Some(form) = &mut self.form {
+                    form.font_italic = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropItemChanged(index, v) => {
+                // Coalesced per row: typing in one row is one
+                // undo step, switching rows starts a new one.
+                self.coalesced_edit_begin(format!(
+                    "item:{index}:{}",
+                    self.selected_control.as_deref().unwrap_or("-")
+                ));
+                if let Some(c) = self.selected_control_mut() {
+                    if let Some(item) = c.items.get_mut(index) {
+                        *item = v;
+                        self.form_dirty = true;
+                    }
+                }
+                self.prop_notice = None;
+                Task::none()
+            }
+            Message::PropItemAdd => {
+                if let (Some(id), Some(form)) = (self.selected_control.clone(), &mut self.form) {
+                    let before = form.clone();
+                    let mut added = None;
+                    if let Some(c) = form.control_mut(&id) {
+                        added = Some(items_add(&mut c.items));
+                        if c.kind == ControlKind::Tabs {
+                            c.page_texts.resize(c.items.len(), String::new());
+                        }
+                    }
+                    if let Some(index) = added {
+                        self.push_form_undo(before);
+                        self.prop_coalesce = None;
+                        self.form_dirty = true;
+                        self.prop_notice = None;
+                        self.log(format!("Added item {} — rename it in the row.", index + 1));
+                    }
+                }
+                Task::none()
+            }
+            Message::PropItemRemove(index) => {
+                if let (Some(id), Some(form)) = (self.selected_control.clone(), &mut self.form) {
+                    let before = form.clone();
+                    let mut removed = None;
+                    if let Some(c) = form.control_mut(&id) {
+                        if index < c.items.len() {
+                            removed = Some(c.items[index].clone());
+                            items_remove(&mut c.items, index);
+                            if c.kind == ControlKind::Tabs {
+                                if index < c.page_texts.len() {
+                                    c.page_texts.remove(index);
+                                }
+                                c.page_texts.resize(c.items.len(), String::new());
+                            }
+                            if c.selected >= c.items.len() as i32 {
+                                c.selected = c.items.len() as i32 - 1;
+                            }
+                        }
+                    }
+                    match removed {
+                        Some(label) => {
+                            form.clamp_tab_children(&id);
+                            self.push_form_undo(before);
+                            self.prop_coalesce = None;
+                            self.form_dirty = true;
+                            self.prop_notice = None;
+                            self.log(format!("Removed item '{label}' (Ctrl+Z brings it back)."));
+                        }
+                        None => {
+                            self.prop_notice =
+                                Some("That item is already gone — nothing removed.".to_string());
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::PropItemMove(index, delta) => {
+                if let (Some(id), Some(form)) = (self.selected_control.clone(), &mut self.form) {
+                    let before = form.clone();
+                    let mut moved = false;
+                    if let Some(c) = form.control_mut(&id) {
+                        moved = items_move(&mut c.items, index, delta);
+                        if moved && c.kind == ControlKind::Tabs {
+                            c.page_texts.resize(c.items.len(), String::new());
+                            let target = (index as i32 + delta) as usize;
+                            c.page_texts.swap(index, target);
+                        }
+                        if moved && c.selected == index as i32 {
+                            c.selected += delta;
+                        } else if moved && c.selected == index as i32 + delta {
+                            c.selected -= delta;
+                        }
+                    }
+                    if moved {
+                        self.push_form_undo(before);
+                        self.prop_coalesce = None;
+                        self.form_dirty = true;
+                        self.prop_notice = None;
+                    } else {
+                        self.prop_notice = Some(
+                            if delta < 0 {
+                                "Already the first item — order unchanged."
+                            } else {
+                                "Already the last item — order unchanged."
+                            }
+                            .to_string(),
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::PropPageTextChanged(index, v) => {
+                self.coalesced_edit_begin(format!(
+                    "page-text:{index}:{}",
+                    self.selected_control.as_deref().unwrap_or("-")
+                ));
+                if let Some(c) = self.selected_control_mut() {
+                    c.page_texts.resize(c.items.len(), String::new());
+                    if let Some(body) = c.page_texts.get_mut(index) {
+                        *body = v;
+                        self.form_dirty = true;
+                    }
+                }
+                self.prop_notice = None;
+                Task::none()
+            }
+            Message::PropImageBrowse => cosmic::task::future(async move {
+                use cosmic::dialog::file_chooser;
+                let dialog = file_chooser::open::Dialog::new().title("Choose image");
+                match dialog.open_file().await {
+                    Ok(response) => match response.url().to_file_path() {
+                        Ok(path) => {
+                            Message::PropImagePicked(Some(path.to_string_lossy().into_owned()))
+                        }
+                        Err(()) => Message::PropImagePickFailed(format!(
+                            "{} is not a local file",
+                            response.url()
+                        )),
+                    },
+                    Err(file_chooser::Error::Cancelled) => Message::PropImagePicked(None),
+                    Err(why) => Message::PropImagePickFailed(format!("{why}")),
+                }
+            }),
+            Message::PropImagePicked(picked) => {
+                if let Some(picked) = picked {
+                    // Store relative to the project when the
+                    // file lives inside it, so the form
+                    // travels with the project.
+                    let stored = stored_path_for(
+                        std::path::Path::new(&picked),
+                        self.project.as_ref().map(|p| p.path.as_path()),
+                    );
+                    if self.selected_control.is_some() {
+                        self.discrete_edit_begin();
+                    }
+                    if let Some(c) = self.selected_control_mut() {
+                        c.path = stored.clone();
+                        self.form_dirty = true;
+                    }
+                    self.prop_notice = self.image_path_problem(&stored);
+                    if self.prop_notice.is_none() {
+                        self.log(format!("Image set to '{stored}'."));
+                    }
+                }
+                Task::none()
+            }
+            Message::PropImagePickFailed(why) => {
+                self.prop_notice = Some(format!(
+                    "Browse failed: {why} — type the image path instead."
+                ));
+                self.log(format!("Image Browse failed: {why}"));
                 Task::none()
             }
             // Menu editor (Tier 2). Every op logs its result
@@ -19033,6 +19562,293 @@ impl App {
         widget::column(rows).spacing(3).into()
     }
 
+    /// Colour editor (Tier 2): hex field (draft while
+    /// typing) + swatches kept + expandable picker with
+    /// RGB and HSV sliders, live on the canvas, one undo
+    /// entry per picker session. Preview chip shows the
+    /// current colour beside the hex.
+    fn colour_editor(
+        &self,
+        field: ColourField,
+        label: &str,
+        current: &str,
+        changed: bool,
+        hex_msg: fn(String) -> Message,
+        swatch_msg: fn(String) -> Message,
+    ) -> Vec<Element<'_, Message>> {
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        let draft = match &self.prop_hex_draft {
+            Some((draft_field, value)) if *draft_field == field => value.clone(),
+            _ => current.to_string(),
+        };
+        let preview_hex = if parse_hex_color(current).is_some() {
+            current.to_string()
+        } else {
+            "#2E2E2E".to_string()
+        };
+        let expanded = self.prop_picker == Some(field);
+        rows.push(
+            widget::column(vec![
+                widget::text(label.to_string())
+                    .font(self.bold_if(changed))
+                    .into(),
+                widget::row(vec![
+                    widget::button::custom(widget::text(""))
+                        .class(cosmic::theme::Button::Custom {
+                            active: Box::new({
+                                let preview_hex = preview_hex.clone();
+                                move |_f, _t| cosmic::widget::button::Style {
+                                    background: Some(cosmic::iced::Background::Color(hex_color(
+                                        &preview_hex,
+                                    ))),
+                                    border_color: hex_color("#434343"),
+                                    border_width: 1.0,
+                                    border_radius: 4.0.into(),
+                                    ..Default::default()
+                                }
+                            }),
+                            hovered: Box::new({
+                                let preview_hex = preview_hex.clone();
+                                move |_f, _t| cosmic::widget::button::Style {
+                                    background: Some(cosmic::iced::Background::Color(hex_color(
+                                        &preview_hex,
+                                    ))),
+                                    border_radius: 4.0.into(),
+                                    ..Default::default()
+                                }
+                            }),
+                            pressed: Box::new({
+                                let preview_hex = preview_hex.clone();
+                                move |_f, _t| cosmic::widget::button::Style {
+                                    background: Some(cosmic::iced::Background::Color(hex_color(
+                                        &preview_hex,
+                                    ))),
+                                    border_radius: 4.0.into(),
+                                    ..Default::default()
+                                }
+                            }),
+                            disabled: Box::new(move |_t| cosmic::widget::button::Style {
+                                background: Some(cosmic::iced::Background::Color(hex_color(
+                                    &preview_hex,
+                                ))),
+                                border_radius: 4.0.into(),
+                                ..Default::default()
+                            }),
+                        })
+                        .width(Length::Fixed(26.0))
+                        .height(Length::Fixed(26.0))
+                        .padding(0)
+                        .on_press(Message::PropPickerToggled(field))
+                        .into(),
+                    widget::text_input("#RRGGBB", draft)
+                        .on_input(hex_msg)
+                        .width(Length::Fill)
+                        .into(),
+                    widget::button::standard(if expanded { "Picker ▾" } else { "Picker ▸" })
+                        .on_press(Message::PropPickerToggled(field))
+                        .into(),
+                ])
+                .spacing(4)
+                .into(),
+            ])
+            .spacing(2)
+            .into(),
+        );
+        if expanded {
+            let (r, g, b) = parse_hex_color(current).unwrap_or((0x2E, 0x2E, 0x2E));
+            let (h, sat, v) = rgb_to_hsv(r, g, b);
+            let slider = |name: &'static str,
+                          channel: ColourChannel,
+                          range: std::ops::RangeInclusive<f32>,
+                          value: f32,
+                          shown: String|
+             -> Element<'_, Message> {
+                widget::row(vec![
+                    widget::text(name).width(Length::Fixed(14.0)).into(),
+                    widget::slider(range, value, move |value| {
+                        Message::PropColourChannel(field, channel, value)
+                    })
+                    .width(Length::Fill)
+                    .into(),
+                    widget::text(shown).width(Length::Fixed(34.0)).into(),
+                ])
+                .spacing(4)
+                .into()
+            };
+            rows.push(slider(
+                "R",
+                ColourChannel::R,
+                0.0..=255.0,
+                r as f32,
+                format!("{r}"),
+            ));
+            rows.push(slider(
+                "G",
+                ColourChannel::G,
+                0.0..=255.0,
+                g as f32,
+                format!("{g}"),
+            ));
+            rows.push(slider(
+                "B",
+                ColourChannel::B,
+                0.0..=255.0,
+                b as f32,
+                format!("{b}"),
+            ));
+            rows.push(slider(
+                "H",
+                ColourChannel::H,
+                0.0..=360.0,
+                h,
+                format!("{:.0}°", h),
+            ));
+            rows.push(slider(
+                "S",
+                ColourChannel::S,
+                0.0..=100.0,
+                sat * 100.0,
+                format!("{:.0}%", sat * 100.0),
+            ));
+            rows.push(slider(
+                "V",
+                ColourChannel::V,
+                0.0..=100.0,
+                v * 100.0,
+                format!("{:.0}%", v * 100.0),
+            ));
+            rows.push(
+                widget::text(format!(
+                    "{} = {} — sliders update the canvas live; one Ctrl+Z undoes the picker session.",
+                    field.label(),
+                    format_hex_color(r, g, b)
+                ))
+                .into(),
+            );
+        }
+        rows.push(self.swatch_row(
+            match field {
+                ColourField::Bg => "Bg swatches",
+                ColourField::Fg => "Fg swatches",
+                ColourField::FormBg => "Form Bg swatches",
+            },
+            current,
+            swatch_msg,
+        ));
+        rows
+    }
+
+    /// Font editor rows (Tier 2): family text + size +
+    /// bold/italic. `form_level` edits the form defaults a
+    /// control inherits. Honest limits are printed, not
+    /// buried: family must be installed where the program
+    /// runs; canvas approximates family as sans/serif/mono.
+    #[allow(clippy::too_many_arguments)]
+    fn font_editor(
+        &self,
+        family: &str,
+        size: u32,
+        bold: bool,
+        italic: bool,
+        family_msg: fn(String) -> Message,
+        size_msg: fn(String) -> Message,
+        bold_msg: fn(bool) -> Message,
+        italic_msg: fn(bool) -> Message,
+        note: &str,
+    ) -> Vec<Element<'_, Message>> {
+        vec![
+            self.prop_field(
+                "Font family (empty = theme)",
+                !family.is_empty(),
+                "DejaVu Sans",
+                family.to_string(),
+                family_msg,
+            ),
+            self.prop_field(
+                "Font size pt (empty = theme)",
+                size != 0,
+                "13",
+                if size == 0 {
+                    String::new()
+                } else {
+                    size.to_string()
+                },
+                size_msg,
+            ),
+            widget::row(vec![
+                widget::text("Bold").font(self.bold_if(bold)).into(),
+                widget::checkbox(bold).on_toggle(bold_msg).into(),
+                widget::text("Italic").font(self.bold_if(italic)).into(),
+                widget::checkbox(italic).on_toggle(italic_msg).into(),
+            ])
+            .spacing(6)
+            .into(),
+            widget::text(note.to_string()).into(),
+        ]
+    }
+
+    /// Items list editor rows (Tier 2, replaces pipe-text):
+    /// one row per item — inline edit, ↑ ↓ ✕ — plus Add.
+    /// Tabs also gets a page-body row per page. The model
+    /// (`items` / `page_texts` vecs) is unchanged.
+    fn items_editor(&self, c: &Control) -> Vec<Element<'_, Message>> {
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        rows.push(
+            widget::text(if c.kind == ControlKind::Tabs {
+                "Page titles"
+            } else {
+                "Items"
+            })
+            .into(),
+        );
+        if c.items.is_empty() {
+            rows.push(widget::text("(no items yet — Add one below)").into());
+        }
+        for (index, item) in c.items.iter().enumerate() {
+            rows.push(
+                widget::row(vec![
+                    widget::text(format!("{}.", index + 1))
+                        .width(Length::Fixed(22.0))
+                        .into(),
+                    widget::text_input("Item", item.clone())
+                        .on_input(move |value| Message::PropItemChanged(index, value))
+                        .width(Length::Fill)
+                        .into(),
+                    menu_small_button("↑", Message::PropItemMove(index, -1)),
+                    menu_small_button("↓", Message::PropItemMove(index, 1)),
+                    menu_small_button("✕", Message::PropItemRemove(index)),
+                ])
+                .spacing(4)
+                .into(),
+            );
+            if c.kind == ControlKind::Tabs {
+                let body = c.page_texts.get(index).cloned().unwrap_or_default();
+                rows.push(
+                    widget::row(vec![
+                        widget::text("↳").width(Length::Fixed(22.0)).into(),
+                        widget::text_input("Page text", body)
+                            .on_input(move |value| Message::PropPageTextChanged(index, value))
+                            .width(Length::Fill)
+                            .into(),
+                    ])
+                    .spacing(4)
+                    .into(),
+                );
+            }
+        }
+        rows.push(
+            widget::button::standard(if c.kind == ControlKind::Tabs {
+                "+ Add page"
+            } else {
+                "+ Add item"
+            })
+            .on_press(Message::PropItemAdd)
+            .width(Length::Fill)
+            .into(),
+        );
+        rows
+    }
+
     /// Hierarchy/control list (Tier 1, nested in Tier 2):
     /// every control, children indented under their
     /// container, click selects — including hidden /
@@ -19308,6 +20124,11 @@ impl App {
                 .padding([12, 12, 6, 12])
                 .width(Length::Fill)
                 .into()];
+        // Invalid-input reason (Tier 2): always visible at
+        // the top of Properties, never a silent nothing.
+        if let Some(notice) = &self.prop_notice {
+            items.push(widget::text(format!("⚠ {notice}")).into());
+        }
         match self.selected_control() {
             Some(control) => {
                 if self.selected_controls.len() > 1 {
@@ -19390,6 +20211,10 @@ impl App {
                 let changed_bg = control.bg != defaults.bg;
                 let changed_size = control.w != defaults.w || control.h != defaults.h;
                 let c = control.clone();
+                // Grouped properties (Tier 2): headings inside
+                // the existing Properties scroll, fields in
+                // their existing order, nothing moved panels.
+                items.push(self.caps_head("General"));
                 items.push(self.prop_field(
                     "Name",
                     true,
@@ -19415,26 +20240,7 @@ impl App {
                     Message::PropTextChanged,
                 ));
                 if c.kind.has_items() {
-                    items.push(self.prop_field(
-                        if c.kind == ControlKind::Tabs {
-                            "Page titles (| separated)"
-                        } else {
-                            "Items (| separated)"
-                        },
-                        c.items != defaults.items,
-                        "One | Two | Three",
-                        format_items(&c.items),
-                        Message::PropItemsChanged,
-                    ));
-                }
-                if c.kind == ControlKind::Tabs {
-                    items.push(self.prop_field(
-                        "Page texts (| separated)",
-                        c.page_texts != defaults.page_texts,
-                        "First page | Second page",
-                        format_items(&c.page_texts),
-                        Message::PropPageTextsChanged,
-                    ));
+                    items.extend(self.items_editor(&c));
                 }
                 if c.kind.has_value() {
                     items.push(self.prop_field(
@@ -19505,7 +20311,33 @@ impl App {
                         c.path.clone(),
                         Message::PropPathChanged,
                     ));
+                    items.push(
+                        widget::button::standard("Browse…")
+                            .on_press(Message::PropImageBrowse)
+                            .width(Length::Fill)
+                            .into(),
+                    );
+                    if !c.path.trim().is_empty() {
+                        if let Some(problem) = self.image_path_problem(&c.path) {
+                            items.push(widget::text(format!("⚠ {problem}")).into());
+                        } else {
+                            items.push(
+                                widget::text(
+                                    "Image found. Paths inside the project are stored relative to it.",
+                                )
+                                .into(),
+                            );
+                        }
+                    } else {
+                        items.push(
+                            widget::text(
+                                "Browse picks a file (stored relative to the project when inside it), or type a path.",
+                            )
+                            .into(),
+                        );
+                    }
                 }
+                items.push(self.caps_head("Geometry"));
                 for (label, value, msg) in [
                     (
                         "X",
@@ -19534,22 +20366,58 @@ impl App {
                     };
                     items.push(self.prop_field(label, changed, "0", value, msg));
                 }
-                items.push(self.prop_field(
+                items.push(self.caps_head("Appearance"));
+                items.extend(self.colour_editor(
+                    ColourField::Bg,
                     "Bg #",
+                    &c.bg,
                     changed_bg,
-                    "#3E88FF",
-                    c.bg.clone(),
                     Message::PropBgChanged,
+                    Message::PropSwatchBg,
                 ));
-                items.push(self.swatch_row("Bg swatches", &c.bg, Message::PropSwatchBg));
-                items.push(self.prop_field(
+                items.extend(self.colour_editor(
+                    ColourField::Fg,
                     "Fg #",
+                    &c.fg,
                     c.fg != defaults.fg,
-                    "#FFFFFF",
-                    c.fg.clone(),
                     Message::PropFgChanged,
+                    Message::PropSwatchFg,
                 ));
-                items.push(self.swatch_row("Fg swatches", &c.fg, Message::PropSwatchFg));
+                items.push(
+                    widget::text(
+                        "Default Bg/Fg keep the theme look in generated code; a changed colour is emitted.",
+                    )
+                    .into(),
+                );
+                if c.kind.has_font() {
+                    // Keep in sync with codegen::font_emits.
+                    let emits = matches!(
+                        c.kind,
+                        ControlKind::Button
+                            | ControlKind::Label
+                            | ControlKind::Panel
+                            | ControlKind::Frame
+                            | ControlKind::ScrollArea
+                            | ControlKind::Tabs
+                            | ControlKind::RadioGroup
+                    );
+                    items.extend(self.font_editor(
+                        &c.font_family,
+                        c.font_size,
+                        c.font_bold,
+                        c.font_italic,
+                        Message::PropFontFamilyChanged,
+                        Message::PropFontSizeChanged,
+                        Message::PropFontBoldToggled,
+                        Message::PropFontItalicToggled,
+                        if emits {
+                            "Empty fields inherit the form font, then the theme. Family must be installed where the generated program runs (else theme fallback); canvas approximates family as sans/serif/mono, size/bold/italic are exact."
+                        } else {
+                            "Canvas shows this font, but libcosmic draws this control's text itself with no font hook — generated code flags it with a NOTE (Bg/Fg do emit). Family must be installed where the program runs."
+                        },
+                    ));
+                }
+                items.push(self.caps_head("Behaviour"));
                 items.push(
                     widget::row(vec![
                         widget::text("Visible").into(),
@@ -19714,6 +20582,7 @@ impl App {
                         form.title.clone(),
                         Message::FormTitleChanged,
                     ));
+                    items.push(self.caps_head("Geometry"));
                     items.push(self.prop_field(
                         "Form W",
                         false,
@@ -19728,17 +20597,25 @@ impl App {
                         form.height.to_string(),
                         Message::FormHChanged,
                     ));
-                    items.push(self.prop_field(
+                    items.push(self.caps_head("Appearance"));
+                    items.extend(self.colour_editor(
+                        ColourField::FormBg,
                         "Form Bg # (empty = theme)",
-                        !form.bg.is_empty(),
-                        "#2E2E2E",
-                        form.bg.clone(),
-                        Message::FormBgChanged,
-                    ));
-                    items.push(self.swatch_row(
-                        "Form Bg swatches",
                         &form.bg,
+                        !form.bg.is_empty(),
+                        Message::FormBgChanged,
                         Message::FormSwatchBg,
+                    ));
+                    items.extend(self.font_editor(
+                        &form.font_family,
+                        form.font_size,
+                        form.font_bold,
+                        form.font_italic,
+                        Message::FormFontFamilyChanged,
+                        Message::FormFontSizeChanged,
+                        Message::FormFontBoldToggled,
+                        Message::FormFontItalicToggled,
+                        "Form font: controls with empty font fields inherit this, then the theme. Family must be installed where the generated program runs.",
                     ));
                     items
                         .push(widget::text("Click a control to edit it; Esc returns here. Ctrl-click adds/removes from the selection; drag empty canvas to lasso (Ctrl-drag adds).").into());
@@ -20928,6 +21805,9 @@ mod tests {
             selected_controls: Vec::new(),
             control_clipboard: Vec::new(),
             prop_coalesce: None,
+            prop_picker: None,
+            prop_notice: None,
+            prop_hex_draft: None,
             designer_guides: Vec::new(),
             toolbox_pending: None,
             form_undo_stack: Vec::new(),
@@ -24113,5 +24993,178 @@ mod tests {
             "clipped part not hit"
         );
         assert_eq!(data.hit_test(150.0, 150.0).unwrap().name, "Panel1");
+    }
+
+    // --- Tier 2 Stage 4: property editors ---
+
+    #[test]
+    fn tier2_colour_picker_sliders_coalesce_and_invalid_hex_is_visible() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 80.0));
+        let original_bg = app.selected_control().unwrap().bg.clone();
+        // Open picker, drag R then H: live colour, ONE undo.
+        let _ = app.update(Message::PropPickerToggled(ColourField::Bg));
+        assert_eq!(app.prop_picker, Some(ColourField::Bg));
+        let _ = app.update(Message::PropColourChannel(
+            ColourField::Bg,
+            ColourChannel::R,
+            255.0,
+        ));
+        let _ = app.update(Message::PropColourChannel(
+            ColourField::Bg,
+            ColourChannel::H,
+            120.0,
+        ));
+        let picked = app.selected_control().unwrap().bg.clone();
+        assert_ne!(picked, original_bg);
+        assert!(parse_hex_color(&picked).is_some(), "{picked}");
+        let _ = app.update(Message::FormUndo);
+        assert_eq!(app.selected_control().unwrap().bg, original_bg);
+        // Invalid hex: draft kept, reason visible, colour kept.
+        let _ = app.update(Message::PropBgChanged("#12".into()));
+        assert_eq!(app.selected_control().unwrap().bg, original_bg);
+        assert!(app.prop_notice.as_deref().unwrap().contains("not #RRGGBB"));
+        assert_eq!(
+            app.prop_hex_draft,
+            Some((ColourField::Bg, "#12".to_string()))
+        );
+        // Valid hex applies and clears draft + notice.
+        let _ = app.update(Message::PropBgChanged("#30a46c".into()));
+        assert_eq!(app.selected_control().unwrap().bg, "#30A46C");
+        assert!(app.prop_notice.is_none() && app.prop_hex_draft.is_none());
+        // Form bg picker + empty = theme.
+        app.clear_selection();
+        let _ = app.update(Message::PropColourChannel(
+            ColourField::FormBg,
+            ColourChannel::V,
+            50.0,
+        ));
+        assert!(!app.form.as_ref().unwrap().bg.is_empty());
+        let _ = app.update(Message::FormBgChanged(String::new()));
+        assert!(app.form.as_ref().unwrap().bg.is_empty());
+        // Properties with picker open builds/diffs cleanly.
+        let id = app.form.as_ref().unwrap().controls[0].id.clone();
+        app.set_selection(Some(id));
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.properties_view(260.0));
+        build_frame(&mut tree, app.properties_view(260.0));
+    }
+
+    #[test]
+    fn tier2_font_editor_control_and_form() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        let _ = app.update(Message::CanvasPlace(ControlKind::Label, 100.0, 80.0));
+        let _ = app.update(Message::PropFontFamilyChanged("DejaVu Serif".into()));
+        let _ = app.update(Message::PropFontSizeChanged("20".into()));
+        let _ = app.update(Message::PropFontBoldToggled(true));
+        let _ = app.update(Message::PropFontItalicToggled(true));
+        let c = app.selected_control().unwrap();
+        assert_eq!(
+            (
+                c.font_family.as_str(),
+                c.font_size,
+                c.font_bold,
+                c.font_italic
+            ),
+            ("DejaVu Serif", 20, true, true)
+        );
+        // Bad size: visible reason, size unchanged. Empty resets.
+        let _ = app.update(Message::PropFontSizeChanged("big".into()));
+        assert_eq!(app.selected_control().unwrap().font_size, 20);
+        assert!(app.prop_notice.as_deref().unwrap().contains("not a number"));
+        let _ = app.update(Message::PropFontSizeChanged(String::new()));
+        assert_eq!(app.selected_control().unwrap().font_size, 0);
+        // Form font inherits where the control is empty.
+        app.clear_selection();
+        let _ = app.update(Message::FormFontSizeChanged("16".into()));
+        let _ = app.update(Message::FormFontFamilyChanged("Mono".into()));
+        let form = app.form.as_ref().unwrap();
+        let eff = form.effective_font(&form.controls[0]);
+        assert_eq!((eff.family.as_str(), eff.size), ("DejaVu Serif", 16));
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.properties_view(260.0));
+        build_frame(&mut tree, app.properties_view(260.0));
+    }
+
+    #[test]
+    fn tier2_items_rows_add_remove_move_and_tabs_parallel() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        let _ = app.update(Message::CanvasPlace(ControlKind::ListBox, 100.0, 80.0));
+        assert_eq!(
+            app.selected_control().unwrap().items,
+            vec!["One", "Two", "Three"]
+        );
+        let _ = app.update(Message::PropItemChanged(0, "Alpha".into()));
+        let _ = app.update(Message::PropItemAdd);
+        assert_eq!(app.selected_control().unwrap().items.len(), 4);
+        // Move last up twice; selection follows its item.
+        app.selected_control_mut().unwrap().selected = 3;
+        let _ = app.update(Message::PropItemMove(3, -1));
+        assert_eq!(app.selected_control().unwrap().selected, 2);
+        // Edge move refused visibly.
+        let _ = app.update(Message::PropItemMove(0, -1));
+        assert!(app.prop_notice.as_deref().unwrap().contains("first item"));
+        let _ = app.update(Message::PropItemRemove(0));
+        assert_eq!(app.selected_control().unwrap().items[0], "Two");
+        let _ = app.update(Message::FormUndo);
+        assert_eq!(app.selected_control().unwrap().items[0], "Alpha");
+        // Tabs: page bodies stay parallel through add/move/remove.
+        let _ = app.update(Message::CanvasPlace(ControlKind::Tabs, 100.0, 260.0));
+        let _ = app.update(Message::PropPageTextChanged(0, "Body A".into()));
+        let _ = app.update(Message::PropItemAdd);
+        let c = app.selected_control().unwrap();
+        assert_eq!(c.items.len(), 3);
+        assert_eq!(c.page_texts.len(), 3);
+        let _ = app.update(Message::PropItemMove(0, 1));
+        let c = app.selected_control().unwrap();
+        assert_eq!(c.page_texts[1], "Body A");
+        let _ = app.update(Message::PropItemRemove(1));
+        let c = app.selected_control().unwrap();
+        assert_eq!(c.items.len(), c.page_texts.len());
+        assert!(!c.page_texts.iter().any(|t| t == "Body A"));
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.properties_view(260.0));
+        build_frame(&mut tree, app.properties_view(260.0));
+    }
+
+    #[test]
+    fn tier2_image_browse_relative_path_and_missing_visible() {
+        let dir = std::env::temp_dir().join(format!("rustide-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("assets/icon.png"), b"png").unwrap();
+        let mut app = test_app();
+        app.project = Some(Project::new("demo", ProjectKind::Graphical, dir.clone()));
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        let _ = app.update(Message::CanvasPlace(ControlKind::Image, 100.0, 80.0));
+        // Picked inside the project: stored relative, found.
+        let picked = dir.join("assets/icon.png").to_string_lossy().into_owned();
+        let _ = app.update(Message::PropImagePicked(Some(picked)));
+        assert_eq!(app.selected_control().unwrap().path, "assets/icon.png");
+        assert!(app.prop_notice.is_none());
+        // Typed missing path: visible reason, path kept.
+        let _ = app.update(Message::PropPathChanged("assets/nope.png".into()));
+        assert_eq!(app.selected_control().unwrap().path, "assets/nope.png");
+        assert!(app.prop_notice.as_deref().unwrap().contains("not found"));
+        // Cancelled picker changes nothing; failure is visible.
+        let _ = app.update(Message::PropImagePicked(None));
+        assert_eq!(app.selected_control().unwrap().path, "assets/nope.png");
+        let _ = app.update(Message::PropImagePickFailed("no portal".into()));
+        assert!(app
+            .prop_notice
+            .as_deref()
+            .unwrap()
+            .contains("Browse failed"));
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.properties_view(260.0));
+        build_frame(&mut tree, app.properties_view(260.0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

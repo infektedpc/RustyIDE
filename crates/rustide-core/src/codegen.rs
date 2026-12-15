@@ -7,7 +7,9 @@
 //! live-compile test in this module). The v5 tree-schema generator
 //! ([`generate_ui_file`]) is further down.
 
-use crate::form::{Control, ControlKind, Form, FormMenu, MenuItem, Shortcut};
+use crate::form::{
+    default_bg, parse_hex_color, Control, ControlKind, Form, FormMenu, MenuItem, Shortcut,
+};
 use crate::ui_schema::{ButtonStyle, FormSchema, ParamValue, SizeRule, WidgetKind, WidgetNode};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -1237,6 +1239,125 @@ fn gen_child_layer(
     )
 }
 
+/// `cosmic::iced::Color::from_rgb(..)` for a `#RRGGBB`, or
+/// `None` when unparseable (hand-edited form — emit theme,
+/// never broken code).
+fn color_expr(hex: &str) -> Option<String> {
+    let (r, g, b) = parse_hex_color(hex)?;
+    Some(format!(
+        "cosmic::iced::Color::from_rgb({:.4}, {:.4}, {:.4})",
+        r as f32 / 255.0,
+        g as f32 / 255.0,
+        b as f32 / 255.0
+    ))
+}
+
+/// Authored bg differs from the kind default. The default
+/// itself emits nothing: an untouched form keeps the theme
+/// look it always generated (Tier 2 property editors —
+/// before this, control bg/fg were not emitted at all).
+fn authored_bg(c: &Control) -> Option<String> {
+    if c.bg.eq_ignore_ascii_case(&default_bg(c.kind)) {
+        None
+    } else {
+        color_expr(&c.bg)
+    }
+}
+
+/// Authored fg differs from the default white.
+fn authored_fg(c: &Control) -> Option<String> {
+    if c.fg.eq_ignore_ascii_case("#FFFFFF") {
+        None
+    } else {
+        color_expr(&c.fg)
+    }
+}
+
+/// `.size(..).font(..).class(Text::Color(..))` suffix for a
+/// `widget::text(..)` we construct (Label, Panel, Frame
+/// title, ScrollArea, Tabs page, Radio items, Button
+/// caption). Empty when font and fg are both default.
+/// Family is emitted as a name: it must be installed where
+/// the generated program runs, else iced falls back.
+fn text_style_suffix(form: &Form, c: &Control) -> String {
+    let font = form.effective_font(c);
+    let mut out = String::new();
+    if font.size > 0 {
+        out.push_str(&format!("\n                    .size({}.0)", font.size));
+    }
+    if !font.family.trim().is_empty() || font.bold || font.italic {
+        let family = if font.family.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "family: cosmic::iced::font::Family::Name({:?}), ",
+                font.family.trim()
+            )
+        };
+        let weight = if font.bold {
+            "weight: cosmic::iced::font::Weight::Bold, "
+        } else {
+            ""
+        };
+        let style = if font.italic {
+            "style: cosmic::iced::font::Style::Italic, "
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "\n                    .font(cosmic::iced::Font {{ {family}{weight}{style}..cosmic::font::default() }})"
+        ));
+    }
+    if let Some(fg) = authored_fg(c) {
+        out.push_str(&format!(
+            "\n                    .class(cosmic::theme::Text::Color({fg}))"
+        ));
+    }
+    out
+}
+
+/// Kinds whose authored text we construct as `widget::text`,
+/// so font size/family/bold/italic really emit. Other kinds'
+/// text is drawn inside a libcosmic widget with no font
+/// hook; their font emits a NOTE instead of pretending.
+fn font_emits(kind: ControlKind) -> bool {
+    matches!(
+        kind,
+        ControlKind::Button
+            | ControlKind::Label
+            | ControlKind::Panel
+            | ControlKind::Frame
+            | ControlKind::ScrollArea
+            | ControlKind::Tabs
+            | ControlKind::RadioGroup
+    )
+}
+
+/// Wrap a widget in a container painting authored bg and
+/// cascading authored fg as the container text colour
+/// (iced container `text_color` inherits to children, so
+/// this covers kinds with no text hook of their own).
+/// No wrap when both are default.
+fn wrap_appearance(c: &Control, widget: String) -> String {
+    let bg = authored_bg(c);
+    let fg = authored_fg(c);
+    if bg.is_none() && fg.is_none() {
+        return widget;
+    }
+    let background = bg
+        .map(|bg| format!("background: Some(cosmic::iced::Background::Color({bg})), "))
+        .unwrap_or_default();
+    let text_color = fg
+        .map(|fg| format!("text_color: Some({fg}), "))
+        .unwrap_or_default();
+    format!(
+        "widget::container({widget})\n                    \
+         .width(Length::Fill)\n                    \
+         .height(Length::Fill)\n                    \
+         .class(cosmic::theme::Container::custom(|_| cosmic::iced::widget::container::Style {{ {background}{text_color}..Default::default() }}))"
+    )
+}
+
 /// The widget expression for one control. A Panel/Frame/
 /// Tabs with embedded children becomes a `stack`: the
 /// container's own base widget underneath, each child
@@ -1275,13 +1396,42 @@ fn gen_widget_expr(
             } else {
                 String::new()
             };
-            format!(
-                "widget::button::standard({text}){press}\n                    \
-                 .width(Length::Fill)\n                    \
-                 .height(Length::Fill)"
-            )
+            let suffix = text_style_suffix(form, c);
+            if authored_bg(c).is_none() && suffix.is_empty() {
+                format!(
+                    "widget::button::standard({text}){press}\n                    \
+                     .width(Length::Fill)\n                    \
+                     .height(Length::Fill)"
+                )
+            } else {
+                // Authored bg/fg/font: a custom button whose
+                // caption is our own text widget and whose
+                // class paints bg in every state.
+                let bg = authored_bg(c)
+                    .unwrap_or_else(|| color_expr(&c.bg).unwrap_or_else(|| {
+                        "cosmic::iced::Color::from_rgb(0.2431, 0.5333, 1.0)".to_string()
+                    }));
+                let fg = authored_fg(c)
+                    .unwrap_or_else(|| "cosmic::iced::Color::WHITE".to_string());
+                let style = format!(
+                    "cosmic::widget::button::Style {{ background: Some(cosmic::iced::Background::Color({bg})), text_color: Some({fg}), border_radius: 4.0.into(), ..Default::default() }}"
+                );
+                format!(
+                    "widget::button::custom(widget::text({text}){suffix})\n                    \
+                     .class(cosmic::theme::Button::Custom {{\n                        \
+                     active: Box::new(|_, _| {style}),\n                        \
+                     hovered: Box::new(|_, _| {style}),\n                        \
+                     pressed: Box::new(|_, _| {style}),\n                        \
+                     disabled: Box::new(|_| {style}),\n                    \
+                     }}){press}\n                    \
+                     .width(Length::Fill)\n                    \
+                     .height(Length::Fill)"
+                )
+            }
         }
-        ControlKind::Label => format!("widget::text({text}).width(Length::Fill)"),
+        ControlKind::Label => {
+            format!("widget::text({text}){}.width(Length::Fill)", text_style_suffix(form, c))
+        }
         ControlKind::TextBox => {
             let input = if c.enabled {
                 format!("\n                    .on_input(Message::{variant})")
@@ -1347,7 +1497,8 @@ fn gen_widget_expr(
                 .enumerate()
                 .map(|(i, item)| {
                     format!(
-                        "widget::radio(widget::text({item:?}), {i}usize, self.{field}, Message::{variant}).into()"
+                        "widget::radio(widget::text({item:?}){}, {i}usize, self.{field}, Message::{variant}).into()",
+                        text_style_suffix(form, c)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1465,7 +1616,7 @@ fn gen_widget_expr(
                  match self.{field} {{\n                                \
                  {pages},\n                            \
                  }},\n                        \
-                 ))\n                        \
+                 ){tabs_suffix})\n                        \
                  .padding(8)\n                        \
                  .width(Length::Fill)\n                        \
                  .height(Length::Fill)\n                        \
@@ -1473,30 +1624,34 @@ fn gen_widget_expr(
                  ])\n                    \
                  .spacing(4)\n                    \
                  .width(Length::Fill)\n                    \
-                 .height(Length::Fill)"
+                 .height(Length::Fill)",
+                tabs_suffix = text_style_suffix(form, c)
             )
         }
         ControlKind::ScrollArea => format!(
-            "widget::scrollable(widget::text({text}))\n                    \
+            "widget::scrollable(widget::text({text}){})\n                    \
              .width(Length::Fill)\n                    \
-             .height(Length::Fill)"
+             .height(Length::Fill)",
+            text_style_suffix(form, c)
         ),
         ControlKind::Frame => format!(
             "widget::container(\n                        \
              widget::column(vec![\n                            \
-             widget::text({text}).into(),\n                            \
+             widget::text({text}){}.into(),\n                            \
              widget::divider::horizontal::default().into(),\n                        \
              ])\n                        \
              .spacing(4),\n                    \
              )\n                    \
              .padding(8)\n                    \
              .width(Length::Fill)\n                    \
-             .height(Length::Fill)"
+             .height(Length::Fill)",
+            text_style_suffix(form, c)
         ),
         ControlKind::Panel => format!(
-            "widget::container(widget::text({text}))\n                    \
+            "widget::container(widget::text({text}){})\n                    \
              .width(Length::Fill)\n                    \
-             .height(Length::Fill)"
+             .height(Length::Fill)",
+            text_style_suffix(form, c)
         ),
     };
     let child_indices: Vec<usize> = children
@@ -1509,6 +1664,23 @@ fn gen_widget_expr(
                 .collect()
         })
         .unwrap_or_default();
+    // Authored bg/fg paint for every kind (Button already
+    // painted its own above); a font on a kind with no font
+    // hook is flagged in the generated code, not dropped.
+    let widget = if c.kind == ControlKind::Button {
+        widget
+    } else {
+        wrap_appearance(c, widget)
+    };
+    let widget = if !form.effective_font(c).is_default() && !font_emits(c.kind) {
+        format!(
+            "/* NOTE: {} font (family/size/bold/italic) is designer-only — libcosmic {} has no font hook; bg/fg above do apply. */ {widget}",
+            c.name,
+            c.kind.label()
+        )
+    } else {
+        widget
+    };
     if child_indices.is_empty() || !c.kind.is_container() {
         return widget;
     }
@@ -2019,6 +2191,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn authored_bg_fg_font_emit_and_defaults_stay_theme() {
+        let mut form = Form::new("FMain", 640, 480);
+        let btn = form.add_control(ControlKind::Button, 10, 10).id.clone();
+        let lbl = form.add_control(ControlKind::Label, 10, 60).id.clone();
+        let chk = form.add_control(ControlKind::CheckBox, 10, 100).id.clone();
+        // Untouched: theme look, no appearance code at all.
+        let code = form_to_rust_code(&form);
+        assert!(code.contains("widget::button::standard"), "{code}");
+        assert!(!code.contains("Button::Custom"), "{code}");
+        assert!(!code.contains("Text::Color"), "{code}");
+        // Authored: button custom class, label text style,
+        // checkbox wrap + honest font NOTE.
+        let b = form.control_mut(&btn).unwrap();
+        b.bg = "#E5484D".into();
+        b.fg = "#000000".into();
+        b.font_size = 18;
+        b.font_bold = true;
+        let l = form.control_mut(&lbl).unwrap();
+        l.bg = "#30A46C".into();
+        l.fg = "#FF8A3D".into();
+        l.font_family = "DejaVu Sans".into();
+        l.font_italic = true;
+        let c = form.control_mut(&chk).unwrap();
+        c.bg = "#CF7DFF".into();
+        c.font_bold = true;
+        let code = form_to_rust_code(&form);
+        syn::parse_str::<syn::File>(&code).expect("styled program must parse");
+        assert!(code.contains("widget::button::custom"), "{code}");
+        assert!(code.contains("cosmic::theme::Button::Custom"), "{code}");
+        assert!(code.contains(".size(18.0)"), "{code}");
+        assert!(code.contains("Weight::Bold"), "{code}");
+        assert!(code.contains("Family::Name(\"DejaVu Sans\")"), "{code}");
+        assert!(code.contains("Style::Italic"), "{code}");
+        assert!(code.contains("cosmic::theme::Text::Color"), "{code}");
+        assert!(code.contains("NOTE: CheckBox1 font"), "{code}");
+        // Form font inherits into a control with no own font.
+        form.font_size = 22;
+        let code = form_to_rust_code(&form);
+        assert!(code.contains(".size(22.0)"), "{code}");
+    }
+
     /// Live compile proof (ignored; run explicitly): generate a
     /// program containing EVERY toolbox control — including a control
     /// name that needs sanitising and text with quotes — plus a
@@ -2039,6 +2253,24 @@ mod tests {
         let save = form.add_control(ControlKind::Button, 10, 260).id.clone();
         form.rename_control(&save, "Save Button!").unwrap();
         form.controls[0].text = "Say \"hi\" \\o/".to_string();
+        // Property editors (Tier 2): authored bg/fg/font on a
+        // Button (custom class), a Label (text style + wrap)
+        // and a CheckBox (wrap + font NOTE) must compile.
+        form.controls[0].bg = "#E5484D".into();
+        form.controls[0].fg = "#000000".into();
+        form.controls[0].font_size = 18;
+        form.controls[0].font_bold = true;
+        let styled_label = form.add_control(ControlKind::Label, 10, 300).id.clone();
+        let label = form.control_mut(&styled_label).unwrap();
+        label.bg = "#30A46C".into();
+        label.fg = "#FF8A3D".into();
+        label.font_family = "DejaVu Sans".into();
+        label.font_size = 20;
+        label.font_italic = true;
+        let styled_check = form.add_control(ControlKind::CheckBox, 200, 300).id.clone();
+        let check = form.control_mut(&styled_check).unwrap();
+        check.bg = "#CF7DFF".into();
+        check.font_bold = true;
         form.controls[2].text = "typed text".to_string();
         // Menus (Tier 2): submenu, separator, checkable,
         // disabled, character + named-key shortcuts, and an

@@ -199,6 +199,23 @@ impl ControlKind {
         self.has_items()
     }
 
+    /// Whether this kind shows authored text whose font the
+    /// designer/codegen can style (Tier 2 font editor).
+    /// Kinds whose text is drawn by a libcosmic widget with
+    /// no font hook (checkbox label, dropdown, spin button…)
+    /// still carry the fields — canvas shows size/bold —
+    /// but generated code flags the limit with a NOTE.
+    pub fn has_font(self) -> bool {
+        !matches!(
+            self,
+            ControlKind::Slider
+                | ControlKind::ProgressBar
+                | ControlKind::Spinner
+                | ControlKind::Image
+                | ControlKind::Divider
+        )
+    }
+
     /// Short label used in the toolbox and the tree.
     pub fn label(self) -> &'static str {
         match self {
@@ -328,6 +345,49 @@ pub struct Control {
     /// `items`); meaningless for other parents, kept 0.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub tab_page: usize,
+    /// Font editor (Tier 2 property editors, 2026-12-15):
+    /// family name (empty = theme/form font), size in pt
+    /// (0 = theme/form size), bold / italic. All
+    /// `serde(default)` + skip-when-default so older
+    /// `.form.json` files load and re-save without churn.
+    /// Family is a plain name: the generated program asks
+    /// libcosmic/iced for that family, so it must be
+    /// installed on the machine running it or iced falls
+    /// back to the theme font (flagged in Properties).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub font_family: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub font_size: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub font_bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub font_italic: bool,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Effective font for a control: its own fields win, then
+/// the form's, then theme defaults (size 0 = theme size).
+/// One definition shared by canvas paint, Properties and
+/// codegen so the three cannot drift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveFont {
+    pub family: String,
+    pub size: u32,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl EffectiveFont {
+    pub fn is_default(&self) -> bool {
+        self.family.is_empty() && self.size == 0 && !self.bold && !self.italic
+    }
 }
 
 fn is_zero_usize(value: &usize) -> bool {
@@ -402,6 +462,10 @@ impl Control {
             locked: false,
             parent: None,
             tab_page: 0,
+            font_family: String::new(),
+            font_size: 0,
+            font_bold: false,
+            font_italic: false,
         }
     }
 
@@ -460,6 +524,136 @@ pub fn parse_items(text: &str) -> Vec<String> {
 /// Inverse of [`parse_items`] for display in the field.
 pub fn format_items(items: &[String]) -> String {
     items.join(" | ")
+}
+
+// ---------------------------------------------------------------------
+// Colour math (Tier 2 property editors): pure hex <-> RGB <-> HSV,
+// shared by the Properties picker, canvas and codegen. Invalid input
+// is `None`, never a silently-wrong colour — callers show the reason.
+// ---------------------------------------------------------------------
+
+/// Parse `#RRGGBB`, `RRGGBB` or `#RGB` into (r, g, b) 0..=255.
+/// Anything else (wrong length, non-hex, empty) is `None`.
+pub fn parse_hex_color(text: &str) -> Option<(u8, u8, u8)> {
+    let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 => {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            Some((
+                ((v >> 16) & 0xff) as u8,
+                ((v >> 8) & 0xff) as u8,
+                (v & 0xff) as u8,
+            ))
+        }
+        3 => {
+            let mut it = hex.chars().map(|c| c.to_digit(16).unwrap() as u8);
+            let (r, g, b) = (it.next()?, it.next()?, it.next()?);
+            Some((r * 17, g * 17, b * 17))
+        }
+        _ => None,
+    }
+}
+
+/// Canonical `#RRGGBB` (uppercase, matching the swatches).
+pub fn format_hex_color(r: u8, g: u8, b: u8) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// RGB (0..=255) -> HSV: hue 0..360 degrees, saturation and
+/// value 0..=1. Grey/black/white have hue 0, saturation 0.
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let hue = if delta == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / delta) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    let hue = if hue < 0.0 { hue + 360.0 } else { hue };
+    let saturation = if max == 0.0 { 0.0 } else { delta / max };
+    (hue, saturation, max)
+}
+
+/// HSV -> RGB (0..=255). Hue wraps, saturation/value clamp,
+/// so slider input can never produce an invalid colour.
+pub fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> (u8, u8, u8) {
+    let hue = hue.rem_euclid(360.0);
+    let saturation = saturation.clamp(0.0, 1.0);
+    let value = value.clamp(0.0, 1.0);
+    let c = value * saturation;
+    let x = c * (1.0 - ((hue / 60.0) % 2.0 - 1.0).abs());
+    let m = value - c;
+    let (r, g, b) = match hue {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to_u8 = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    (to_u8(r), to_u8(g), to_u8(b))
+}
+
+// ---------------------------------------------------------------------
+// Items list editor ops (Tier 2): pure vec edits behind the
+// Properties rows (add / remove / move), so undo and the
+// Tabs page-text parallel list stay consistent. Each returns
+// whether anything changed — a refused op is visible, never
+// a silent nothing.
+// ---------------------------------------------------------------------
+
+/// Append a fresh item (`Item{n}`, first free number).
+pub fn items_add(items: &mut Vec<String>) -> usize {
+    let mut n = items.len() + 1;
+    while items.iter().any(|i| i == &format!("Item{n}")) {
+        n += 1;
+    }
+    items.push(format!("Item{n}"));
+    items.len() - 1
+}
+
+/// Remove item `index`; `false` when out of range.
+pub fn items_remove(items: &mut Vec<String>, index: usize) -> bool {
+    if index >= items.len() {
+        return false;
+    }
+    items.remove(index);
+    true
+}
+
+/// Move item `index` by `delta` (-1/+1); `false` at the edge.
+pub fn items_move(items: &mut [String], index: usize, delta: i32) -> bool {
+    let target = index as i32 + delta;
+    if index >= items.len() || target < 0 || target >= items.len() as i32 {
+        return false;
+    }
+    items.swap(index, target as usize);
+    true
+}
+
+/// Path to store for a picked file (Image Browse): relative
+/// to `project_root` when the file lives inside it (so the
+/// form travels with the project), else the path as picked.
+/// Pure string/path math — no filesystem access.
+pub fn stored_path_for(picked: &std::path::Path, project_root: Option<&std::path::Path>) -> String {
+    if let Some(root) = project_root {
+        if let Ok(relative) = picked.strip_prefix(root) {
+            if !relative.as_os_str().is_empty() {
+                return relative.to_string_lossy().into_owned();
+            }
+        }
+    }
+    picked.to_string_lossy().into_owned()
 }
 
 /// Compact number for property fields: `50`, not `50.0`;
@@ -761,6 +955,17 @@ pub struct Form {
     /// load with none.
     #[serde(default)]
     pub menus: Vec<FormMenu>,
+    /// Form-wide font defaults (Tier 2 font editor): a
+    /// control field left at its default inherits these.
+    /// Same serde rules as the control fields.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub font_family: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub font_size: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub font_bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub font_italic: bool,
     /// Next control number, so names stay unique even after deletes.
     #[serde(default)]
     pub next_id: u32,
@@ -776,7 +981,29 @@ impl Form {
             bg: String::new(),
             controls: Vec::new(),
             menus: Vec::new(),
+            font_family: String::new(),
+            font_size: 0,
+            font_bold: false,
+            font_italic: false,
             next_id: 1,
+        }
+    }
+
+    /// Effective font for `control` (control > form > theme).
+    pub fn effective_font(&self, control: &Control) -> EffectiveFont {
+        EffectiveFont {
+            family: if control.font_family.trim().is_empty() {
+                self.font_family.clone()
+            } else {
+                control.font_family.clone()
+            },
+            size: if control.font_size == 0 {
+                self.font_size
+            } else {
+                control.font_size
+            },
+            bold: control.font_bold || self.font_bold,
+            italic: control.font_italic || self.font_italic,
         }
     }
 
@@ -2750,5 +2977,99 @@ mod tests {
         assert_eq!(loaded.controls[0].tab_page, 0);
         // Re-saving an unembedded control adds no parent churn.
         assert!(!loaded.to_json().unwrap().contains("\"parent\""));
+    }
+
+    #[test]
+    fn colour_hex_rgb_hsv_round_trips_and_invalid() {
+        assert_eq!(parse_hex_color("#3E88FF"), Some((0x3E, 0x88, 0xFF)));
+        assert_eq!(parse_hex_color("3e88ff"), Some((0x3E, 0x88, 0xFF)));
+        assert_eq!(parse_hex_color("#38F"), Some((0x33, 0x88, 0xFF)));
+        for bad in [
+            "", "#", "#12", "#12345", "#1234567", "#GGGGGG", "blue", "#3E88FZ",
+        ] {
+            assert_eq!(parse_hex_color(bad), None, "{bad}");
+        }
+        assert_eq!(format_hex_color(0x3E, 0x88, 0xFF), "#3E88FF");
+        assert_eq!(format_hex_color(0, 0, 0), "#000000");
+        // HSV round trip within rounding for a spread of colours.
+        for (r, g, b) in [
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+            (62, 136, 255),
+            (128, 128, 128),
+            (0, 0, 0),
+            (255, 255, 255),
+            (229, 72, 77),
+            (48, 164, 108),
+        ] {
+            let (h, sat, v) = rgb_to_hsv(r, g, b);
+            let back = hsv_to_rgb(h, sat, v);
+            assert!(
+                (back.0 as i32 - r as i32).abs() <= 1,
+                "{r},{g},{b} -> {back:?}"
+            );
+            assert!(
+                (back.1 as i32 - g as i32).abs() <= 1,
+                "{r},{g},{b} -> {back:?}"
+            );
+            assert!(
+                (back.2 as i32 - b as i32).abs() <= 1,
+                "{r},{g},{b} -> {back:?}"
+            );
+        }
+        assert_eq!(rgb_to_hsv(255, 0, 0), (0.0, 1.0, 1.0));
+        assert_eq!(hsv_to_rgb(360.0, 1.0, 1.0), (255, 0, 0)); // hue wraps
+        assert_eq!(hsv_to_rgb(-120.0, 2.0, 2.0), (0, 0, 255)); // clamps
+    }
+
+    #[test]
+    fn items_ops_and_stored_path() {
+        let mut items = vec!["One".to_string(), "Item3".to_string()];
+        assert_eq!(items_add(&mut items), 2);
+        assert_eq!(items[2], "Item4"); // Item3 taken, first free wins
+        assert!(items_move(&mut items, 2, -1));
+        assert_eq!(items, vec!["One", "Item4", "Item3"]);
+        assert!(!items_move(&mut items, 0, -1)); // edge: refused
+        assert!(!items_move(&mut items, 9, 1));
+        assert!(items_remove(&mut items, 1));
+        assert!(!items_remove(&mut items, 9));
+        assert_eq!(items, vec!["One", "Item3"]);
+        use std::path::Path;
+        assert_eq!(
+            stored_path_for(Path::new("/proj/assets/icon.png"), Some(Path::new("/proj"))),
+            "assets/icon.png"
+        );
+        assert_eq!(
+            stored_path_for(Path::new("/else/icon.png"), Some(Path::new("/proj"))),
+            "/else/icon.png"
+        );
+        assert_eq!(stored_path_for(Path::new("/a/b.png"), None), "/a/b.png");
+    }
+
+    #[test]
+    fn font_fields_default_inherit_and_round_trip() {
+        let mut f = Form::new("FMain", 640, 480);
+        let id = f.add_control(ControlKind::Label, 10, 10).id.clone();
+        // Defaults: no font keys in JSON (no churn for old forms).
+        let json = f.to_json().unwrap();
+        assert!(!json.contains("font_"), "{json}");
+        assert!(f.effective_font(f.control(&id).unwrap()).is_default());
+        // Form font inherits; control fields win per-field.
+        f.font_family = "DejaVu Sans".into();
+        f.font_size = 16;
+        f.font_bold = true;
+        let eff = f.effective_font(f.control(&id).unwrap());
+        assert_eq!(
+            (eff.family.as_str(), eff.size, eff.bold, eff.italic),
+            ("DejaVu Sans", 16, true, false)
+        );
+        f.control_mut(&id).unwrap().font_size = 20;
+        f.control_mut(&id).unwrap().font_italic = true;
+        let eff = f.effective_font(f.control(&id).unwrap());
+        assert_eq!((eff.size, eff.bold, eff.italic), (20, true, true));
+        let back = Form::from_json(&f.to_json().unwrap()).unwrap();
+        assert_eq!(back, f);
+        assert!(ControlKind::Label.has_font() && !ControlKind::Image.has_font());
     }
 }
