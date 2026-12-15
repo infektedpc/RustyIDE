@@ -10,8 +10,10 @@
 //! if already open).
 //!
 //! * main window — header bar with RustyIDE + menu buttons
-//!   and code file tabs, left icon rail, Explorer tree +
-//!   Outline beside the code editor with breadcrumbs;
+//!   (no code tabs there — Erin, 2026-12-15), left icon
+//!   rail, Explorer tree + Outline beside the coding
+//!   window, whose top strip carries the code file tabs
+//!   (breadcrumb small at its end) above the editor;
 //!   bottom Terminal | Tasks | Breakpoints | Problems |
 //!   Debug | Profile | Translations | Search | Bookmarks
 //!   panel and status bar below. Tabs everywhere are only
@@ -1507,10 +1509,10 @@ pub enum Message {
     BookmarkPrevious,
     BookmarkJump(usize),
     BookmarkRemove(usize),
-    /// Gutter clicks (1-based line): toggle breakpoint /
-    /// bookmark, or jump the cursor to the line.
-    GutterBreakpoint(usize),
-    GutterBookmark(usize),
+    /// Gutter click (1-based line): jump the cursor to
+    /// the line. Breakpoint/bookmark toggles are F9 /
+    /// Ctrl+F2 and the buttons under the editor — the
+    /// circles column is gone (Erin, 2026-12-15).
     GutterJump(usize),
     LspDefinition,
     LspHover,
@@ -7716,14 +7718,23 @@ impl App {
         self.designer_focused = false;
     }
 
-    /// Title-bar tab fit budgets (Erin, 2026-12-15):
-    /// estimated room for the tab pill in each window —
-    /// window width minus the fixed header neighbours
-    /// (menus/heading left, buttons/window controls right).
-    /// Estimates, so arrows/fade may appear a tab early or
-    /// late; tabs themselves are content-sized regardless.
+    /// Tab fit budgets (Erin, 2026-12-15): estimated room
+    /// for the tab pill row. Designer: its title-bar width
+    /// minus fixed header neighbours. Main code tabs: the
+    /// strip across the coding window — window width minus
+    /// icon rail, Explorer column (when shown), strip
+    /// padding and the small breadcrumb at the strip's end
+    /// (when shown). Estimates, so arrows/fade may appear
+    /// a tab early or late; tabs themselves are
+    /// content-sized regardless.
     fn main_tab_budget(&self) -> f32 {
-        (self.main_window_width - 660.0).max(180.0)
+        let explorer = if self.explorer_collapsed { 0.0 } else { 292.0 };
+        let breadcrumb = if self.settings.show_breadcrumbs {
+            230.0
+        } else {
+            0.0
+        };
+        (self.main_window_width - ICON_RAIL_WIDTH - explorer - breadcrumb - 28.0).max(180.0)
     }
 
     fn designer_tab_budget(&self) -> f32 {
@@ -9009,7 +9020,7 @@ impl App {
                 }
             }
             // F9 toggles a breakpoint at the cursor line
-            // (code pane only; the gutter dot and the button
+            // (code pane only; F9 and the button
             // under the editor do the same).
             keyboard::Key::Named(keyboard::key::Named::F9)
                 if !in_designer && !dialog_open && self.code_pane_visible() =>
@@ -9728,7 +9739,7 @@ impl App {
     }
 
     /// Toggle a breakpoint at a 1-based line in the open file
-    /// (F9, gutter dot, the button under the editor, Edit
+    /// (F9, the button under the editor, Edit
     /// menu — one path, so the Breakpoints tab and the next
     /// Debug launch always agree).
     fn toggle_breakpoint_at(&mut self, line: usize) {
@@ -9761,7 +9772,7 @@ impl App {
     }
 
     /// Toggle a bookmark at a 1-based line in the open file
-    /// (Ctrl+F2, gutter flag), remembering the line text for
+    /// (Ctrl+F2), remembering the line text for
     /// stale-line relocation.
     fn toggle_bookmark_at(&mut self, line: usize) {
         let Some(path) = self.editor_path.clone() else {
@@ -13250,117 +13261,15 @@ impl Application for App {
         items
     }
 
-    /// File tabs in the main title bar (Erin, 2026-12-13):
-    /// the same pill tabs as the designer title bar — ext
-    /// chip, name, dirty dot, selected with a blue outline
-    /// around the whole tab — in the pill container, "+" after the last
-    /// tab opening the New Rust file / New text file menu.
-    /// Inactive tabs carry a × (the mockup's active tab shows
-    /// the dirty dot instead of a ×, so the active tab has
-    /// none): × closes a clean tab, and on a dirty tab
-    /// selects it instead of losing unsaved text. Tabs are
-    /// content-sized and never stretch (Erin, 2026-12-15);
-    /// when they no longer fit, Firefox-style ‹ › arrows
-    /// scroll the row and the clipped edge fades out — no
-    /// scrollbar. The Explorer always lists every file too.
+    /// No code tabs in the main title bar (Erin,
+    /// 2026-12-15, annotated photo): tabs from opening code
+    /// live in a strip across the top of the coding window
+    /// (`code_tabs_strip`), where the breadcrumb row was.
+    /// The title bar keeps RustyIDE + File/Edit/View left
+    /// and Build/Debug/Package/Designer/Run right. Designer
+    /// form tabs stay in the designer title bar.
     fn header_center(&self) -> Vec<Element<'_, Self::Message>> {
-        let palette = self.palette();
-        let active_idx = self
-            .editor_path
-            .as_ref()
-            .and_then(|active| self.open_files.iter().position(|p| p == active));
-        let _ = active_idx;
-        let widths = self.main_tab_widths();
-        // Budget minus "+" (and the arrows when overflowing).
-        let budget = self.main_tab_budget() - 40.0;
-        let overflow = widths.iter().sum::<f32>() > budget;
-        let tab_budget = if overflow { budget - 56.0 } else { budget };
-        let (start, end, can_left, can_right) =
-            tab_window(&widths, tab_budget, self.main_tab_scroll);
-        let mut tabs: Vec<Element<'_, Message>> = Vec::new();
-        for i in start..end {
-            let path = &self.open_files[i];
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            let active = Some(path) == self.editor_path.as_ref();
-            let dirty = if active {
-                self.editor_dirty
-            } else {
-                self.file_texts.get(path).map(|(_, d)| *d).unwrap_or(false)
-            };
-            let ext = path
-                .extension()
-                .map(|e| e.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let mut tab_items: Vec<Element<'_, Message>> = Vec::new();
-            if !ext.is_empty() {
-                tab_items.push(
-                    widget::text(ext)
-                        .size(11)
-                        .class(cosmic::theme::Text::Color(hex_color(palette.accent_text)))
-                        .into(),
-                );
-            }
-            tab_items.push(widget::text(truncate_middle(&name, 20)).size(13).into());
-            if dirty {
-                tab_items.push(
-                    widget::text("●")
-                        .size(9)
-                        .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
-                        .into(),
-                );
-            }
-            let close = if active {
-                None
-            } else {
-                Some(
-                    widget::button::custom(
-                        widget::text("×")
-                            .size(12)
-                            .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
-                    )
-                    .class(cosmic::theme::Button::Text)
-                    .padding([2, 5])
-                    .on_press(Message::FileTabClosed(path.clone()))
-                    .into(),
-                )
-            };
-            tabs.push(self.pill_tab(
-                tab_items,
-                active,
-                Message::FileTabSelected(path.clone()),
-                close,
-            ));
-        }
-        let add = self.add_menu(
-            "file-add-menu",
-            self.file_add_menu_open,
-            Message::ToggleFileAddMenu,
-            Message::CloseFileAddMenu,
-            vec![
-                (
-                    "rs",
-                    "New Rust file",
-                    Message::NewFileTab(NewFileKind::Rust),
-                ),
-                (
-                    "txt",
-                    "New text file",
-                    Message::NewFileTab(NewFileKind::Text),
-                ),
-            ],
-        );
-        vec![self.pill_tab_bar(
-            tabs,
-            add,
-            overflow.then_some((
-                can_left,
-                can_right,
-                Message::MainTabScroll as fn(i32) -> Message,
-            )),
-        )]
+        Vec::new()
     }
 
     /// Modal dialogs, in priority order: Explorer delete
@@ -14319,14 +14228,6 @@ impl Application for App {
                         bookmark.file, bookmark.line
                     ));
                 }
-                Task::none()
-            }
-            Message::GutterBreakpoint(line) => {
-                self.toggle_breakpoint_at(line);
-                Task::none()
-            }
-            Message::GutterBookmark(line) => {
-                self.toggle_bookmark_at(line);
                 Task::none()
             }
             Message::GutterJump(line) => {
@@ -18229,17 +18130,15 @@ impl Application for App {
         }
 
         // --- Code pane: Explorer tree + Outline
-        // (collapsible) beside breadcrumbs (Settings toggle)
+        // (collapsible) beside the code tab strip (across
+        // the top of the coding window, Erin 2026-12-15)
         // + editor, filling the content area. The designer
         // is in its own window, never here.
         if !self.explorer_collapsed {
             row_items.push(self.explorer_view());
         }
-        let mut centre_items: Vec<Element<'_, Message>> = Vec::new();
-        if self.settings.show_breadcrumbs {
-            centre_items.push(self.breadcrumbs_view());
-        }
-        centre_items.push(self.code_view());
+        let centre_items: Vec<Element<'_, Message>> =
+            vec![self.code_tabs_strip(), self.code_view()];
         let centre = widget::column(centre_items)
             .spacing(0)
             .padding(0)
@@ -19362,8 +19261,8 @@ impl App {
     }
 
     /// Pill tab (Erin, 2026-12-13): the one tab style for
-    /// BOTH title bars — designer form tabs and main-window
-    /// code tabs, mockup `.dtabs`/`.tabs`. Selected: raised
+    /// BOTH tab rows — designer title-bar form tabs and
+    /// the code tab strip across the coding window, mockup `.dtabs`/`.tabs`. Selected: raised
     /// `hover` fill (#434343 Pluto — the flat #2E2E2E
     /// background/surface/surface_alt would make a
     /// background-filled selected tab invisible inside the
@@ -19442,7 +19341,8 @@ impl App {
         .into()
     }
 
-    /// The pill container both title-bar tab rows sit in
+    /// The pill container both tab rows sit in (designer
+    /// title bar, code tab strip)
     /// (mockup `.tabs-wrap`/`.dtabs-wrap`): `surface_alt`
     /// fill, 1px border, radius 9, padding 3, tabs then the
     /// "+" add button — the "+" is immediately after the
@@ -22892,13 +22792,163 @@ impl App {
         .into()
     }
 
-    /// Breadcrumbs above the editor (UI restyle round, mockup):
-    /// `src > main.rs > fn main`. The path comes from the open
-    /// file (project-relative); the function comes from the
-    /// outline — the `fn` whose span contains the cursor line.
-    /// When the function cannot be derived (file does not parse,
-    /// cursor outside any fn), the path alone is shown, honestly.
-    fn breadcrumbs_view(&self) -> Element<'_, Message> {
+    /// Code tab strip across the top of the coding window
+    /// (Erin, 2026-12-15, annotated photo — moved out of
+    /// the main title bar into the old breadcrumb row):
+    /// the same pill tabs as the designer title bar — ext
+    /// chip, name, dirty dot, selected with a blue outline
+    /// around the whole tab — in the pill container, "+"
+    /// after the last tab opening the New Rust file / New
+    /// text file menu. Inactive tabs carry a × (the
+    /// mockup's active tab shows the dirty dot instead of
+    /// a ×, so the active tab has none): × closes a clean
+    /// tab, and on a dirty tab selects it instead of
+    /// losing unsaved text. Tabs are content-sized and
+    /// never stretch; when they no longer fit the strip,
+    /// Firefox-style ‹ › arrows scroll the row and the
+    /// clipped edge fades out — no scrollbar. The
+    /// breadcrumb survives small at the strip's end
+    /// (Settings toggle), not as its own row. The Explorer
+    /// always lists every file too.
+    fn code_tabs_strip(&self) -> Element<'_, Message> {
+        let palette = self.palette();
+        let active_idx = self
+            .editor_path
+            .as_ref()
+            .and_then(|active| self.open_files.iter().position(|p| p == active));
+        let _ = active_idx;
+        let widths = self.main_tab_widths();
+        // Budget minus "+" (and the arrows when overflowing).
+        let budget = self.main_tab_budget() - 40.0;
+        let overflow = widths.iter().sum::<f32>() > budget;
+        let tab_budget = if overflow { budget - 56.0 } else { budget };
+        let (start, end, can_left, can_right) =
+            tab_window(&widths, tab_budget, self.main_tab_scroll);
+        let mut tabs: Vec<Element<'_, Message>> = Vec::new();
+        for i in start..end {
+            let path = &self.open_files[i];
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let active = Some(path) == self.editor_path.as_ref();
+            let dirty = if active {
+                self.editor_dirty
+            } else {
+                self.file_texts.get(path).map(|(_, d)| *d).unwrap_or(false)
+            };
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut tab_items: Vec<Element<'_, Message>> = Vec::new();
+            if !ext.is_empty() {
+                tab_items.push(
+                    widget::text(ext)
+                        .size(11)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.accent_text)))
+                        .into(),
+                );
+            }
+            tab_items.push(widget::text(truncate_middle(&name, 20)).size(13).into());
+            if dirty {
+                tab_items.push(
+                    widget::text("●")
+                        .size(9)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
+                        .into(),
+                );
+            }
+            let close = if active {
+                None
+            } else {
+                Some(
+                    widget::button::custom(
+                        widget::text("×")
+                            .size(12)
+                            .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
+                    )
+                    .class(cosmic::theme::Button::Text)
+                    .padding([2, 5])
+                    .on_press(Message::FileTabClosed(path.clone()))
+                    .into(),
+                )
+            };
+            tabs.push(self.pill_tab(
+                tab_items,
+                active,
+                Message::FileTabSelected(path.clone()),
+                close,
+            ));
+        }
+        let add = self.add_menu(
+            "file-add-menu",
+            self.file_add_menu_open,
+            Message::ToggleFileAddMenu,
+            Message::CloseFileAddMenu,
+            vec![
+                (
+                    "rs",
+                    "New Rust file",
+                    Message::NewFileTab(NewFileKind::Rust),
+                ),
+                (
+                    "txt",
+                    "New text file",
+                    Message::NewFileTab(NewFileKind::Text),
+                ),
+            ],
+        );
+        let bar = self.pill_tab_bar(
+            tabs,
+            add,
+            overflow.then_some((
+                can_left,
+                can_right,
+                Message::MainTabScroll as fn(i32) -> Message,
+            )),
+        );
+        // Spacer + breadcrumb slots always present (empty
+        // label when breadcrumbs are off): toggling the
+        // setting must not change the strip's tree shape
+        // (stateless-state diff trap, 2026-12-13 lesson).
+        let breadcrumb = if self.settings.show_breadcrumbs {
+            truncate_middle(&self.breadcrumb_label(), 48)
+        } else {
+            String::new()
+        };
+        let row_items: Vec<Element<'_, Message>> = vec![
+            bar,
+            widget::Space::new().width(Length::Fill).into(),
+            widget::text(breadcrumb)
+                .size(12)
+                .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                .into(),
+        ];
+        widget::container(
+            widget::row(row_items)
+                .spacing(10)
+                .align_y(cosmic::iced::Alignment::Center)
+                .width(Length::Fill),
+        )
+        .padding([6, 10])
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.background, 0.0, false)
+        }))
+        .into()
+    }
+
+    /// Breadcrumb label shown small at the end of the code
+    /// tab strip (Settings toggle): `src › main.rs › fn
+    /// main`. The path comes from the open file
+    /// (project-relative); the function comes from the
+    /// outline — the `fn` whose span contains the cursor
+    /// line. When the function cannot be derived (file does
+    /// not parse, cursor outside any fn), the path alone is
+    /// shown, honestly. It no longer gets its own row:
+    /// Erin moved the code tabs into that row (2026-12-15).
+    fn breadcrumb_label(&self) -> String {
         let mut crumbs: Vec<String> = Vec::new();
         if let Some(path) = &self.editor_path {
             let rel = self
@@ -22910,26 +22960,11 @@ impl App {
         if let Some(f) = fn_at_line(&self.outline, cursor_line) {
             crumbs.push(format!("fn {}", f.name));
         }
-        let label = if crumbs.is_empty() {
+        if crumbs.is_empty() {
             "No file open".to_string()
         } else {
             crumbs.join(" › ")
-        };
-        // A long path used to wrap the old tab row onto two lines
-        // (see normal.png): truncate it in the middle so the row
-        // stays on one line.
-        let palette = self.palette();
-        widget::container(
-            widget::text(truncate_middle(&label, 72))
-                .size(12)
-                .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
-        )
-        .padding([8, 14])
-        .width(Length::Fill)
-        .class(cosmic::theme::Container::custom(move |_theme| {
-            surface_style(palette, palette.background, 0.0, false)
-        }))
-        .into()
+        }
     }
 
     /// Status bar (UI restyle round, mockup): branch, error /
@@ -23081,7 +23116,10 @@ impl App {
             // line below: the hint used to sit in the same row and
             // could push the row wider than the centre column after
             // a resize, overlapping the right panel.
-            items.push(
+            // Button rows centred in the blank space
+            // underneath the canvas (Erin, 2026-12-15),
+            // not left-aligned.
+            items.push(centred_row(
                 widget::row(vec![
                     widget::button::standard("Delete")
                         .on_press(Message::DeleteSelected)
@@ -23111,12 +23149,11 @@ impl App {
                         .on_press(Message::GenerateFormProgram)
                         .into(),
                 ])
-                .spacing(8)
-                .into(),
-            );
+                .spacing(8),
+            ));
             // Z-order row (Tier 1): PageUp/PageDown and
             // Ctrl+PageUp/PageDown do the same from keys.
-            items.push(
+            items.push(centred_row(
                 widget::row(vec![
                     widget::text("Z-order:").into(),
                     widget::button::standard("Front")
@@ -23132,26 +23169,21 @@ impl App {
                         .on_press(Message::ZOrderSelected(ZOrder::Back))
                         .into(),
                 ])
-                .spacing(8)
-                .into(),
-            );
+                .spacing(8),
+            ));
             if let Some(scale) = self.designer_zoom {
-                items.push(
-                    widget::text(format!(
+                items.push(centred_row(widget::row(vec![widget::text(format!(
                         "Canvas zoom {}% — wheel pans, Ctrl+wheel zooms at the cursor, Space-drag / middle-drag / ruler-drag pans, Fit in the status bar resets. Right-click a control for its menu.",
                         (scale * 100.0).round() as i32
                     ))
-                    .into(),
-                );
+                    .into()])));
             }
             if let Some(kind) = self.toolbox_pending {
-                items.push(
-                    widget::text(format!(
-                        "Placing {} — click the canvas, or drag a rectangle to size it.",
-                        kind.label()
-                    ))
-                    .into(),
-                );
+                items.push(centred_row(widget::row(vec![widget::text(format!(
+                    "Placing {} — click the canvas, or drag a rectangle to size it.",
+                    kind.label()
+                ))
+                .into()])));
             }
         }
         widget::column(items).spacing(8).height(Length::Fill).into()
@@ -23353,8 +23385,13 @@ impl App {
             )
         };
         let palette = self.palette();
+        // Count left, sync right, and the Grid snap / Undo /
+        // Redo / zoom group centred in the blank space
+        // underneath the canvas (Erin, 2026-12-15): spacers
+        // either side of the group.
         let mut status_items: Vec<Element<'_, Message>> = vec![
             widget::text(count_label).into(),
+            widget::Space::new().width(Length::Fill).into(),
             // Grid snap toggle where the state already showed
             // (Mockup Maker has it as a toggle button; the
             // same setting the View menu and Settings flip).
@@ -23571,50 +23608,78 @@ impl App {
         .into()
     }
 
-    /// Toolbox column for the designer (UI restyle round):
-    /// the left panel in the mockup. Real buttons, not bare
-    /// links: the one being placed is marked selected (accent
-    /// state). Absolute mode only — the flex canvas has no
-    /// placement, so it gets the schema picker instead.
+    /// Toolbox column for the designer: the left panel.
+    /// Two controls side by side running down the side
+    /// (Erin, 2026-12-15 — tighten it up), group headings
+    /// kept, items paired two-across within each group,
+    /// tighter spacing/padding. Real buttons: the one
+    /// being placed carries a ✓. Click-place, double-click
+    /// insert and drag-rect are unchanged (same
+    /// `ToolboxSelected` message). Absolute mode only —
+    /// the flex canvas has no placement, so it gets the
+    /// schema picker instead. The column scrolls, so every
+    /// control stays reachable.
     fn toolbox_view(&self, width: f32) -> Element<'_, Message> {
         let palette = self.palette();
         let mut items: Vec<Element<'_, Message>> =
             vec![widget::container(self.caps_head("Toolbox"))
-                .padding([12, 12, 6, 12])
+                .padding([10, 10, 4, 10])
                 .width(Length::Fill)
                 .into()];
-        // Twenty-eight controls, grouped Gambas-style under category
-        // headers (`ControlKind::ALL` is in category order), each
-        // with its glyph. The column scrolls, so no search
-        // filter is needed at this count.
+        // Twenty-eight controls, grouped Gambas-style under
+        // category headers (`ControlKind::ALL` is in
+        // category order), each with its glyph, paired
+        // two-across within the group.
         let mut last_category = "";
+        let mut group: Vec<ControlKind> = Vec::new();
+        let flush = |items: &mut Vec<Element<'_, Message>>, group: &mut Vec<ControlKind>| {
+            for (first, second) in toolbox_pairs(group) {
+                let kinds = [Some(first), second];
+                let mut cells: Vec<Element<'_, Message>> = kinds
+                    .iter()
+                    .flatten()
+                    .map(|kind| {
+                        let label = if self.toolbox_pending == Some(*kind) {
+                            format!("{} {} ✓", kind.glyph(), kind.label())
+                        } else {
+                            format!("{} {}", kind.glyph(), kind.label())
+                        };
+                        widget::button::custom(nowrap_text(label).size(12))
+                            .class(cosmic::theme::Button::Standard)
+                            .padding([5, 6])
+                            .width(Length::FillPortion(1))
+                            .on_press(Message::ToolboxSelected(*kind))
+                            .into()
+                    })
+                    .collect();
+                if cells.len() == 1 {
+                    // Odd last item: keep its column width,
+                    // blank space beside it.
+                    cells.push(widget::Space::new().width(Length::FillPortion(1)).into());
+                }
+                items.push(widget::row(cells).spacing(4).width(Length::Fill).into());
+            }
+            group.clear();
+        };
         for kind in ControlKind::ALL {
             if kind.category() != last_category {
+                flush(&mut items, &mut group);
                 last_category = kind.category();
                 items.push(
                     widget::container(self.caps_head(last_category))
-                        .padding([10, 12, 4, 12])
+                        .padding([8, 10, 2, 10])
                         .width(Length::Fill)
                         .into(),
                 );
             }
-            let label = if self.toolbox_pending == Some(kind) {
-                format!("{} {} ✓ placing", kind.glyph(), kind.label())
-            } else {
-                format!("{} {}", kind.glyph(), kind.label())
-            };
-            items.push(
-                widget::button::standard(label)
-                    .on_press(Message::ToolboxSelected(kind))
-                    .width(Length::Fill)
-                    .into(),
-            );
+            group.push(kind);
         }
+        flush(&mut items, &mut group);
         widget::container(
             widget::scrollable(
                 widget::column(items)
-                    .spacing(6)
-                    .padding([0, 10, 12, 10])
+                    .spacing(4)
+                    .padding([0, 8, 10, 8])
                     .width(Length::Fill),
             )
             .height(Length::Fill)
@@ -23628,18 +23693,22 @@ impl App {
         .into()
     }
 
-    /// The editor gutter (Tier 2 Stage 8): a narrow marker
-    /// strip left of the code editor — breakpoint dot (● set
-    /// / ○ unset, click toggles, same as F9), bookmark flag
-    /// (⚑ set / · unset, click toggles, same as Ctrl+F2),
-    /// and the line number (click jumps the cursor there;
-    /// the cursor line is accent-coloured). The pinned
-    /// TextEditor exposes no line numbers and no scroll
-    /// offset, so the gutter cannot pixel-align with the
-    /// editor's own scrolling: it shows a window of lines
-    /// centred on the cursor (±20) and follows it, in a
-    /// scrollable strip. Stated here and in the README
-    /// rather than pretending alignment it does not have.
+    /// The editor gutter: line numbers only (Erin,
+    /// 2026-12-15 — the breakpoint circles column beside
+    /// the line counter is removed). Breakpoint/bookmark
+    /// state stays visible in the number cell itself: a
+    /// breakpoint line's number is red, a bookmarked
+    /// line's number is purple with a ⚑, the cursor line
+    /// is accent (breakpoint/bookmark colour wins over
+    /// cursor). F9 / Ctrl+F2 and the buttons under the
+    /// editor still toggle them; clicking a number jumps
+    /// the cursor there. The pinned TextEditor exposes no
+    /// line numbers and no scroll offset, so the gutter
+    /// cannot pixel-align with the editor's own scrolling:
+    /// it shows a window of lines centred on the cursor
+    /// (±20) and follows it, in a scrollable strip. Stated
+    /// here and in the README rather than pretending
+    /// alignment it does not have.
     fn editor_gutter(&self) -> Element<'_, Message> {
         let palette = self.palette();
         let total = self.editor.line_count().max(1);
@@ -23656,41 +23725,39 @@ impl App {
         for line in start..=end {
             let has_bp = file.as_ref().is_some_and(|f| self.breakpoints.has(f, line));
             let has_mark = file.as_ref().is_some_and(|f| self.bookmarks.has(f, line));
+            let (label, colour) = gutter_number(line, line == cursor, has_bp, has_mark);
+            let colour = match colour {
+                GutterColour::Breakpoint => palette.stop_red,
+                GutterColour::Bookmark => palette.highlight,
+                GutterColour::Cursor => palette.accent,
+                GutterColour::Plain => palette.muted_text,
+            };
             let number: Element<'_, Message> = if line == cursor {
-                widget::text(format!("{line:>4}"))
+                widget::text(label)
                     .font(cosmic::iced::Font::MONOSPACE)
                     .size(font_size)
-                    .class(cosmic::theme::Text::Color(hex_color(palette.accent)))
+                    .class(cosmic::theme::Text::Color(hex_color(colour)))
                     .into()
             } else {
-                widget::button::text(format!("{line:>4}"))
-                    .on_press(Message::GutterJump(line))
-                    .padding([0, 2])
-                    .into()
+                widget::button::custom(
+                    widget::text(label)
+                        .font(cosmic::iced::Font::MONOSPACE)
+                        .size(font_size)
+                        .class(cosmic::theme::Text::Color(hex_color(colour))),
+                )
+                .class(cosmic::theme::Button::Text)
+                .on_press(Message::GutterJump(line))
+                .padding([0, 2])
+                .into()
             };
-            rows.push(
-                widget::row(vec![
-                    widget::button::text(if has_bp { "●" } else { "○" })
-                        .on_press(Message::GutterBreakpoint(line))
-                        .padding([0, 2])
-                        .into(),
-                    widget::button::text(if has_mark { "⚑" } else { "·" })
-                        .on_press(Message::GutterBookmark(line))
-                        .padding([0, 2])
-                        .into(),
-                    number,
-                ])
-                .spacing(2)
-                .align_y(cosmic::iced::Alignment::Center)
-                .into(),
-            );
+            rows.push(number);
         }
         widget::container(
             widget::scrollable(widget::column(rows).spacing(1))
                 .height(Length::Fill)
                 .width(Length::Fill),
         )
-        .width(Length::Fixed(86.0))
+        .width(Length::Fixed(58.0))
         .height(Length::Fill)
         .padding([8, 4])
         .class(cosmic::theme::Container::custom(move |_theme| {
@@ -25766,7 +25833,7 @@ impl App {
             }
             BottomTab::Breakpoints => {
                 let mut items: Vec<Element<'_, Message>> = vec![widget::text(
-                    "Breakpoints — F9 or a gutter dot toggles one at a line; Debug in the header builds and runs under gdb and execution stops here. Click a breakpoint to remove it.",
+                    "Breakpoints — F9 toggles one at the cursor line (its line number turns red); Debug in the header builds and runs under gdb and execution stops here. Click a breakpoint to remove it.",
                 )
                 .into()];
                 let sorted: Vec<_> = self.breakpoints.items.iter().cloned().collect();
@@ -25792,7 +25859,7 @@ impl App {
                 if sorted.is_empty() {
                     items.push(
                         widget::text(
-                            "No breakpoints — F9 at the cursor line, or click a gutter dot (○) in the Code tab.",
+                            "No breakpoints — F9 at the cursor line, or the Breakpoint (F9) button under the editor.",
                         )
                         .into(),
                     );
@@ -26291,12 +26358,12 @@ impl App {
             }
             BottomTab::Bookmarks => {
                 // Bookmarks (Tier 2 Stage 8): Ctrl+F2 toggles
-                // at the cursor (or the gutter flag), F2 /
+                // at the cursor, F2 /
                 // Shift+F2 step through them, click jumps,
                 // Remove deletes. Stored per project in
                 // rustide-bookmarks.json.
                 let mut items: Vec<Element<'_, Message>> = vec![widget::text(
-                    "Bookmarks — Ctrl+F2 toggles at the cursor line (or click the gutter flag); \
+                    "Bookmarks — Ctrl+F2 toggles at the cursor line (its line number turns purple with a ⚑); \
                      F2 next, Shift+F2 previous. Click a bookmark to jump to it.",
                 )
                 .into()];
@@ -26573,6 +26640,62 @@ fn form_tab_label(path: &std::path::Path) -> String {
 /// ~7px/char, icon/ext chip, padding, optional ×). Only
 /// used to decide title-bar overflow (arrows + edge fade);
 /// the tabs themselves size to content in layout.
+/// Line-number cell marker (Erin, 2026-12-15): no
+/// circles column — breakpoint/bookmark state shows in
+/// the number itself. Red number = breakpoint, purple
+/// number + ⚑ = bookmark (both: red + ⚑), accent =
+/// cursor line, muted = plain. Returns the label and
+/// which palette colour it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GutterColour {
+    Breakpoint,
+    Bookmark,
+    Cursor,
+    Plain,
+}
+
+fn gutter_number(
+    line: usize,
+    is_cursor: bool,
+    has_breakpoint: bool,
+    has_bookmark: bool,
+) -> (String, GutterColour) {
+    let label = if has_bookmark {
+        format!("{line:>4}⚑")
+    } else {
+        format!("{line:>5}")
+    };
+    let colour = if has_breakpoint {
+        GutterColour::Breakpoint
+    } else if has_bookmark {
+        GutterColour::Bookmark
+    } else if is_cursor {
+        GutterColour::Cursor
+    } else {
+        GutterColour::Plain
+    };
+    (label, colour)
+}
+
+/// Pair toolbox items two-across within a group (Erin,
+/// 2026-12-15): consecutive pairs, odd last item alone.
+/// A row centred horizontally in the space under the
+/// canvas (Erin, 2026-12-15): full-width container,
+/// row hugging its content in the middle.
+fn centred_row<'a>(row: widget::Row<'a, Message, cosmic::Theme>) -> Element<'a, Message> {
+    widget::container(row.width(Length::Shrink))
+        .width(Length::Fill)
+        .align_x(cosmic::iced::alignment::Horizontal::Center)
+        .into()
+}
+
+fn toolbox_pairs<T: Copy>(items: &[T]) -> Vec<(T, Option<T>)> {
+    items
+        .chunks(2)
+        .map(|pair| (pair[0], pair.get(1).copied()))
+        .collect()
+}
+
 fn est_tab_width(label_chars: usize, icon_chars: usize, close: bool) -> f32 {
     26.0 + label_chars as f32 * 7.0 + icon_chars as f32 * 7.0 + if close { 22.0 } else { 0.0 }
 }
@@ -26827,8 +26950,8 @@ mod tests {
 
     #[test]
     fn tabs_are_content_width_never_stretched() {
-        // Erin, 2026-12-15: tabs in BOTH windows (main
-        // title-bar code tabs, designer title-bar form tabs)
+        // Erin, 2026-12-15: tabs in BOTH windows (code tab
+        // strip, designer title-bar form tabs)
         // and the bottom panel are only as wide as their
         // text + icon (+ ×) — Shrink width, never Fill, so
         // they cannot stretch to fit their bar. The pill bar
@@ -26854,15 +26977,81 @@ mod tests {
             Message::BottomTabSelected(BottomTab::Breakpoints),
         );
         assert_eq!(underline.as_widget().size().width, Length::Shrink);
-        // Both title-bar tab bars (main code tabs via
-        // header_center, designer form tabs) shrink too.
-        for element in app.header_center() {
-            assert_eq!(element.as_widget().size().width, Length::Shrink);
-        }
+        // Designer title-bar tab bar shrinks too. Main code
+        // tabs are NOT in the title bar any more (Erin,
+        // 2026-12-15): header_center is empty and the strip
+        // across the coding window spans its pane (Fill)
+        // while the tabs inside it stay content-sized.
+        assert!(app.header_center().is_empty());
+        assert_eq!(app.code_tabs_strip().as_widget().size().width, Length::Fill);
         assert_eq!(
             app.designer_tab_bar().as_widget().size().width,
             Length::Shrink
         );
+    }
+
+    #[test]
+    fn code_tabs_live_in_strip_not_title_bar() {
+        // Erin, 2026-12-15 (annotated photo): code tabs
+        // across the top of the coding window, none in the
+        // main title bar; designer form tabs stay in the
+        // designer title bar.
+        let mut app = test_app();
+        app.open_files = vec![PathBuf::from("/tmp/repo/src/main.rs")];
+        app.editor_path = Some(PathBuf::from("/tmp/repo/src/main.rs"));
+        assert!(app.header_center().is_empty());
+        assert_eq!(app.code_tabs_strip().as_widget().size().width, Length::Fill);
+        // Breadcrumb survives as a label for the strip end
+        // (no project open in the test app, so the full
+        // path is shown, honestly).
+        assert_eq!(app.breadcrumb_label(), " › tmp › repo › src › main.rs");
+    }
+
+    #[test]
+    fn gutter_number_carries_breakpoint_and_bookmark() {
+        // Erin, 2026-12-15: circles column removed; state
+        // visible in the line number itself.
+        assert_eq!(
+            gutter_number(7, false, false, false),
+            ("    7".to_string(), GutterColour::Plain)
+        );
+        assert_eq!(gutter_number(7, true, false, false).1, GutterColour::Cursor);
+        assert_eq!(
+            gutter_number(7, false, true, false),
+            ("    7".to_string(), GutterColour::Breakpoint)
+        );
+        assert_eq!(
+            gutter_number(7, false, false, true),
+            ("   7⚑".to_string(), GutterColour::Bookmark)
+        );
+        // Both set: red wins, flag still shows; breakpoint
+        // colour also wins over the cursor accent.
+        assert_eq!(
+            gutter_number(7, true, true, true),
+            ("   7⚑".to_string(), GutterColour::Breakpoint)
+        );
+    }
+
+    #[test]
+    fn toolbox_items_pair_two_across() {
+        // Erin, 2026-12-15: two items side by side down
+        // the Toolbox, paired within each group.
+        assert_eq!(
+            toolbox_pairs(&[1, 2, 3, 4]),
+            vec![(1, Some(2)), (3, Some(4))]
+        );
+        assert_eq!(toolbox_pairs(&[1, 2, 3]), vec![(1, Some(2)), (3, None)]);
+        assert!(toolbox_pairs::<i32>(&[]).is_empty());
+        // Every control appears exactly once across pairs.
+        let paired: Vec<ControlKind> = toolbox_pairs(&ControlKind::ALL)
+            .into_iter()
+            .flat_map(|(a, b)| [Some(a), b])
+            .flatten()
+            .collect();
+        assert_eq!(paired, ControlKind::ALL.to_vec());
+        // Centred under-canvas row spans its space.
+        let row = centred_row(widget::row(vec![widget::text("Delete").into()]));
+        assert_eq!(row.as_widget().size().width, Length::Fill);
     }
 
     fn sample_form() -> Form {
@@ -29821,8 +30010,9 @@ mod tests {
         build_frame(&mut tree, app.view());
         app.git_mgr.confirm = None;
         build_frame(&mut tree, app.view());
-        // Header regions (interface mockup round): start /
-        // centre tabs / end, with many open files (overflow).
+        // Header regions: start / centre (empty — code tabs
+        // moved to the strip, Erin 2026-12-15) / end, plus
+        // the code tab strip with many open files (overflow).
         app.sidebar = Sidebar::Explorer;
         for i in 0..7 {
             app.open_files
@@ -29833,12 +30023,14 @@ mod tests {
         for _ in 0..2 {
             let mut parts = app.header_start();
             parts.extend(app.header_center());
+            parts.push(app.code_tabs_strip());
             parts.extend(app.header_end());
             build_frame(&mut header_tree, widget::row(parts).into());
         }
         app.editor_path = Some(PathBuf::from("/tmp/repo/src/file0.rs"));
         let mut parts = app.header_start();
         parts.extend(app.header_center());
+        parts.push(app.code_tabs_strip());
         parts.extend(app.header_end());
         build_frame(&mut header_tree, widget::row(parts).into());
         // Code-tab pill bar with the "+" add menu open, then
@@ -29847,12 +30039,14 @@ mod tests {
         for _ in 0..2 {
             let mut parts = app.header_start();
             parts.extend(app.header_center());
+            parts.push(app.code_tabs_strip());
             parts.extend(app.header_end());
             build_frame(&mut header_tree, widget::row(parts).into());
         }
         app.file_add_menu_open = false;
         let mut parts = app.header_start();
         parts.extend(app.header_center());
+        parts.push(app.code_tabs_strip());
         parts.extend(app.header_end());
         build_frame(&mut header_tree, widget::row(parts).into());
         // Designer frames (own cache in the real app): the
@@ -31166,7 +31360,7 @@ mod tests {
         ));
         app.load_code_file(&main);
         app.show_code_pane();
-        // Ctrl+F2 at line 2, gutter flag at line 3.
+        // Ctrl+F2 at line 2, bookmark message at line 3.
         app.editor.move_to(cosmic::widget::text_editor::Cursor {
             position: cosmic::widget::text_editor::Position { line: 1, column: 0 },
             selection: None,
@@ -31177,7 +31371,7 @@ mod tests {
             keyboard::Modifiers::CTRL,
         );
         assert!(app.bookmarks.has("src/main.rs", 2));
-        let _ = app.update(Message::GutterBookmark(3));
+        app.toggle_bookmark_at(3);
         assert!(app.bookmarks.has("src/main.rs", 3));
         // Persisted to the sidecar.
         assert_eq!(Bookmarks::load(&root).len(), 2);
@@ -31250,8 +31444,8 @@ mod tests {
         );
         assert!(app.breakpoints.has("src/main.rs", 2));
         assert_eq!(app.breakpoints.len(), 1, "Breakpoints tab list source");
-        // Gutter dot on another line, then F9 removes the first.
-        let _ = app.update(Message::GutterBreakpoint(3));
+        // Toggle on another line, then F9 removes the first.
+        app.toggle_breakpoint_at(3);
         assert!(app.breakpoints.has("src/main.rs", 3));
         let _ = app.handle_key(
             window::Id::unique(),
