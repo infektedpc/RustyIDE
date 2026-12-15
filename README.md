@@ -8,11 +8,21 @@ tasks and breakpoints. RustyIDE copies that shape, adapted to Rust: forms are
 `.form.json` files, code is real Rust, and Run builds and launches the
 project — with a form open, its window (see the Run rule below).
 
+
+**Help menu (Joel, 2026-12-15):** Help is the last top menu —
+**Help** opens the offline key-points reader (searchable, key points
+only), **Online Help** opens the full help wiki in the browser
+(<https://github.com/infektedpc/RustyIDE/wiki>; page content source:
+`docs/HELP.md` — the wiki's first page must be created once via the
+GitHub web UI), **About RustyIDE** shows version, year, licence
+(MIT OR Apache-2.0, as declared in `Cargo.toml`; no LICENSE file in
+the repo yet) and credits (Joel, Erin, Hello nurse, Dr Useful).
+
 ## What Gambas maps to what
 
 | Gambas IDE | RustyIDE |
 |---|---|
-| Menu + toolbar | Header bar (interface mockup): RustyIDE + File/Edit/Code/View dropdown menus left (native libcosmic menu widget, shortcut labels shown); no code tabs in the title bar (Erin, 2026-12-15 — they sit in a strip across the top of the coding window, below); Build, Debug, Package, Designer, and one Run/Stop toggle right (▶ Run accent, green on hover; while anything runs it reads ■ Stop in red — click or F5 stops it; no separate Stop button anywhere) |
+| Menu + toolbar | Header bar (interface mockup): RustyIDE + File/Edit/Code/View/Help dropdown menus left (native libcosmic menu widget, shortcut labels shown); no code tabs in the title bar (Erin, 2026-12-15 — they sit in a strip across the top of the coding window, below); Build, Debug, Package, Designer, and one Run/Stop toggle right (▶ Run accent, green on hover; while anything runs it reads ■ Stop in red — click or F5 stops it; no separate Stop button anywhere) |
 | Project Browser (Sources/Data tree) | Left panel: the whole project as a recursive tree (nested folders expand/collapse with indent; `src/`/`forms/` start expanded; hidden files and `target/` are not shown) with a text filter, New file/folder, rename and delete in place — click a `.rs` file to edit it, a `.form.json` (▦) to design it (opens/raises the designer window, relaunching it if closed); Outline below lists the open file's structs/fns — click one to jump the cursor there. Project Properties (Explorer header / File menu) sets the startup form, run arguments, environment variables and working directory for Run |
 | Form designer + Toolbox | **Designer** (its own separate window at launch — never docked, no redock/pop-in; closing it never quits the IDE and the Designer header button / Design rail icon / View > Open Designer relaunches it, or raises it if already open): form tabs as pill tabs in its title bar (one per opened form, Flex tab last; each tab only as wide as its text + icon), `+` immediately after the last tab opening a New window form / New dialog form menu, Toolbox on the left, two controls side by side running down the side (Erin, 2026-12-15; group headings kept, items paired two-across within each group, tighter spacing, column scrolls; 28 controls grouped: Basic / Input / Choice / Numeric / Status / Display / Containers — Button, Label, TextBox, SearchBox, CheckBox, Toggler, RadioGroup, Dropdown, ListBox, Slider, SpinBox, ProgressBar, Spinner, Image, Divider, Panel, Frame, ScrollArea, Tabs), dotted-grid canvas in the centre, Properties on the right; Flex tab shows the v5 tree-schema preview with its own inspector |
 | Properties panel (changed = bold) | Designer window, right panel: Name, Text/Label/Placeholder/Title/Content, Items / page titles + page texts (`|` separated), Value/Min/Max/Step, Selected index, Checked, Image path, X, Y, W, H, Bg colour, Visible, Enabled — only the fields the selected control actually has — edits apply live; properties that differ from a fresh control's default are shown **bold** |
@@ -66,7 +76,7 @@ space stays empty and `+` sits immediately after the last
 tab. Bottom tabs keep readable counts and scroll sideways
 when narrow instead of squeezing.
 
-- Main window: title bar with RustyIDE + File/Edit/Code/View menus left,
+- Main window: title bar with RustyIDE + File/Edit/Code/View/Help menus left,
   Build / Debug / Package / Designer / one Run/Stop toggle right
   (no code tabs in the title bar — Erin, 2026-12-15). Below:
   icon rail (Files / Source Control / Database / Icon / AI /
@@ -104,7 +114,7 @@ when narrow instead of squeezing.
 
 Not built (mockup shows them, the IDE does not fake them): Run/Help
 dropdown menus (Build/Debug/Package/Designer/Run are header buttons;
-File/Edit/Code/View menus are real); minimap (the
+File/Edit/Code/View/Help menus are real); minimap (the
 pinned text editor exposes no minimap); icon-rail Search / Extensions
 buttons (no search or extensions yet); an Output tab (no separate output
 channel — Terminal is the output). Keyboard shortcuts are
@@ -782,7 +792,7 @@ layout code:
 - New Project dialog creates a Graphical project that opens with FMain.
 - Open Folder portal picker opens a project.
 - **Resize check (v4 fix):** maximise, then un-maximise to ~1024x700 — the form's blue title bar and dot grid stop at the canvas column (never over Properties or the bottom rows), no panel is clipped, the Console spans the full window width with its scrollbar at the right edge, nothing overlaps; then maximise again, same. At ~800x600 the same must hold.
-- **Header check:** "RustyIDE" once, File/Edit/Code/View left, no code tabs in the title bar, Build/Debug/Package/Designer/▶ Run right; code pill tabs in the strip across the top of the coding window, readable at ~1024px; open 7+ files and check ‹ › overflow arrows + edge fade, no scrollbar; `+` after the last code tab offers New Rust file / New text file.
+- **Header check:** "RustyIDE" once, File/Edit/Code/View/Help left, no code tabs in the title bar, Build/Debug/Package/Designer/▶ Run right; code pill tabs in the strip across the top of the coding window, readable at ~1024px; open 7+ files and check ‹ › overflow arrows + edge fade, no scrollbar; `+` after the last code tab offers New Rust file / New text file.
 - **Designer window check (2026-12-15):** launches as two windows (main + designer separate, Toolbox left with two controls side by side down the side / canvas centre with under-canvas button rows centred / Properties right, form pill tabs + `+` in its title bar, no Pop in/Undock anywhere); tabs in the designer title bar, the code tab strip and the bottom panel are only as wide as their text + icon, `+` immediately after the last tab, leftover bar space empty; closing the designer window leaves the IDE running and Designer button / Design rail icon / View > Open Designer relaunches it with the same form (already open: raises it, no duplicate). Git/Database/Icon/AI panels cover the main code pane and collapsing them returns it.
 - **Palette check (2026-12-13):** flat `#2E2E2E` everywhere including header chrome, `#434343` on hover (tabs, `+` menus, header/toolbox buttons) and on the selected pill tab, white text, `#3E88FF` accent, `#A1C0EB` secondary, `#CF7DFF` highlight; no Ubuntu purple/orange.
 - **Right-panel check (v4):** Toolbox and Properties are visibly two sections with a divider between them; Properties inputs shrink with the panel, no input is clipped at the right edge.

@@ -1,6 +1,7 @@
 mod app;
 mod dap;
 mod flex;
+mod help;
 mod lsp;
 
 use std::path::PathBuf;

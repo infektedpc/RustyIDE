@@ -1147,7 +1147,7 @@ impl Default for AiPanelState {
     }
 }
 
-/// One File/Edit/Code/View menu entry's action (menu round). The
+/// One File/Edit/Code/View/Help menu entry's action (menu round). The
 /// native libcosmic menu widget (`widget::menu`, present in
 /// the pinned rev) needs a `MenuAction` type separate from
 /// `Message`; each variant maps to the message that does the
@@ -1198,6 +1198,10 @@ enum MenuAction {
     Theme(ThemeId),
     ToggleMaximize,
     ProjectProperties,
+    HelpKeyPoints,
+    HelpOnline,
+    HelpAbout,
+    Settings,
 }
 
 impl cosmic::widget::menu::action::MenuAction for MenuAction {
@@ -1246,6 +1250,10 @@ impl cosmic::widget::menu::action::MenuAction for MenuAction {
             MenuAction::Theme(theme) => Message::SettingsThemeSelected(*theme),
             MenuAction::ToggleMaximize => Message::ViewToggleMaximize,
             MenuAction::ProjectProperties => Message::ProjectPropertiesOpen,
+            MenuAction::HelpKeyPoints => Message::HelpOpen,
+            MenuAction::HelpOnline => Message::HelpOnlineOpen,
+            MenuAction::HelpAbout => Message::AboutOpen,
+            MenuAction::Settings => Message::SettingsOpen,
         }
     }
 }
@@ -1530,6 +1538,13 @@ pub enum Message {
     ViewZoomOut,
     ViewZoomReset,
     ViewToggleMaximize,
+    // Help menu (Joel, 2026-12-15): offline key-points
+    // reader, online full help, About.
+    HelpOpen,
+    HelpOnlineOpen,
+    AboutOpen,
+    HelpClose,
+    HelpQueryChanged(String),
     /// Run/Stop single toggle button (Joel): idle -> run,
     /// running/debugging/profiling -> stop. F5 same path.
     RunStopToggle,
@@ -4905,6 +4920,11 @@ pub struct App {
     explorer_delete_confirm: Option<PathBuf>,
     /// Project Properties dialog draft; `Some` = open.
     project_dialog: Option<ProjectDialogState>,
+    /// Help dialog (Joel, 2026-12-15): `Some` = open,
+    /// key-points reader or About. Offline reader carries
+    /// key points only; full help is online.
+    help_dialog: Option<crate::help::HelpDialog>,
+    help_query: String,
 }
 
 use std::fs;
@@ -9031,7 +9051,8 @@ impl App {
             || self.show_save_as_fallback
             || self.project_dialog.is_some()
             || self.rename_dialog.is_some()
-            || self.explorer_delete_confirm.is_some();
+            || self.explorer_delete_confirm.is_some()
+            || self.help_dialog.is_some();
         match key {
             // Tier 1 designer shortcuts: F4 Properties panel,
             // F6 Toolbox panel (same Settings fields as the
@@ -9210,6 +9231,9 @@ impl App {
             }
             keyboard::Key::Named(keyboard::key::Named::Escape) if self.rename_dialog.is_some() => {
                 return self.update(Message::RenameCancel);
+            }
+            keyboard::Key::Named(keyboard::key::Named::Escape) if self.help_dialog.is_some() => {
+                return self.update(Message::HelpClose);
             }
             keyboard::Key::Named(keyboard::key::Named::Escape)
                 if self.hover_text.is_some() && !in_designer =>
@@ -12107,7 +12131,7 @@ impl App {
         self.code_pane_visible()
     }
 
-    /// File/Edit/Code/View dropdowns. Every item is real; disabled
+    /// File/Edit/Code/View/Help dropdowns. Every item is real; disabled
     /// items are dimmed by the menu widget (no dead entries),
     /// toggles carry checkmarks from live state, and View
     /// toggles send the same messages as Settings (one source
@@ -12138,6 +12162,11 @@ impl App {
                 MenuAction::ProjectProperties,
                 self.project.is_some(),
             ),
+            menu::Item::Divider,
+            // Settings also on the rail gear (Joel,
+            // 2026-12-15: "settings either under file or
+            // under help" — File, conventional, near Quit).
+            entry("Settings…", MenuAction::Settings, true),
             menu::Item::Divider,
             entry("Quit RustyIDE", MenuAction::Quit, true),
         ];
@@ -12306,6 +12335,15 @@ impl App {
             entry("Toggle Maximize", MenuAction::ToggleMaximize, true),
         ];
 
+        // Help menu (Joel, 2026-12-15), last in line:
+        // offline key points, full help online, About.
+        let help_items = vec![
+            entry("Help", MenuAction::HelpKeyPoints, true),
+            entry("Online Help", MenuAction::HelpOnline, true),
+            menu::Item::Divider,
+            entry("About RustyIDE", MenuAction::HelpAbout, true),
+        ];
+
         let root = |label: &'static str, items: Vec<menu::Item<MenuAction, &'static str>>| {
             menu::Tree::with_children(
                 RcElementWrapper::new(Element::from(menu::root(label))),
@@ -12318,6 +12356,7 @@ impl App {
             root(roots[1], edit_items),
             root(roots[2], code_items),
             root(roots[3], view_items),
+            root(roots[4], help_items),
         ])
         .item_height(ItemHeight::Dynamic(36))
         .item_width(ItemWidth::Uniform(260))
@@ -12370,6 +12409,90 @@ impl App {
             .padding([6, 12])
             .on_press(Message::RunStopToggle)
             .into()
+    }
+
+    /// Help dialog (Joel, 2026-12-15): offline key-points
+    /// reader (searchable, scrollable — key points only,
+    /// full help is online) or About RustyIDE with credits.
+    fn help_dialog_view(&self) -> Element<'_, Message> {
+        use crate::help::{self, HelpDialog};
+        let palette = self.palette();
+        match self.help_dialog {
+            Some(HelpDialog::About) => {
+                let mut items: Vec<Element<'_, Message>> = vec![
+                    widget::text(format!("{} {}", help::ABOUT_NAME, help::ABOUT_VERSION))
+                        .size(22)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.accent)))
+                        .into(),
+                    widget::text(help::ABOUT_TAGLINE).into(),
+                    widget::text(format!(
+                        "© {} · Licence: {} (as declared in Cargo.toml)",
+                        help::ABOUT_YEAR,
+                        help::ABOUT_LICENSE
+                    ))
+                    .into(),
+                    widget::text("Credits").size(16).into(),
+                ];
+                for credit in help::ABOUT_CREDITS {
+                    items.push(widget::text(format!("• {credit}")).into());
+                }
+                items.push(
+                    widget::text(format!("Full help online: {}", help::ONLINE_HELP_URL))
+                        .size(12)
+                        .into(),
+                );
+                widget::dialog::dialog()
+                    .title("About RustyIDE")
+                    .control(widget::column(items).spacing(8))
+                    .primary_action(widget::button::suggested("Close").on_press(Message::HelpClose))
+                    .max_width(520.0)
+                    .into()
+            }
+            _ => {
+                let sections = help::filter_sections(&self.help_query);
+                let mut items: Vec<Element<'_, Message>> = vec![
+                    widget::text("Key points only — the full help is online (Help > Online Help).")
+                        .size(12)
+                        .into(),
+                    widget::text_input("Search key points…", self.help_query.clone())
+                        .on_input(Message::HelpQueryChanged)
+                        .width(Length::Fill)
+                        .into(),
+                ];
+                if sections.is_empty() {
+                    items.push(
+                        widget::text(format!(
+                            "No key points match {:?}. Clear the search to see all.",
+                            self.help_query
+                        ))
+                        .into(),
+                    );
+                }
+                for section in sections {
+                    items.push(
+                        widget::text(section.title)
+                            .size(16)
+                            .class(cosmic::theme::Text::Color(hex_color(palette.accent)))
+                            .into(),
+                    );
+                    for point in section.points {
+                        items.push(widget::text(format!("• {point}")).into());
+                    }
+                }
+                widget::dialog::dialog()
+                    .title("Help — key points")
+                    .control(
+                        widget::scrollable(widget::column(items).spacing(8))
+                            .height(Length::Fixed(520.0)),
+                    )
+                    .primary_action(widget::button::suggested("Close").on_press(Message::HelpClose))
+                    .secondary_action(
+                        widget::button::text("Online Help").on_press(Message::HelpOnlineOpen),
+                    )
+                    .max_width(640.0)
+                    .into()
+            }
+        }
     }
 
     /// Rename Symbol dialog (Tier 2 Stage 8): new name for
@@ -13198,6 +13321,8 @@ impl Application for App {
             explorer_notice: None,
             explorer_delete_confirm: None,
             project_dialog: None,
+            help_dialog: None,
+            help_query: String::new(),
         };
         // IDE settings (Settings round; the file and its
         // rules date from the icon round): loaded once. A
@@ -13335,6 +13460,9 @@ impl Application for App {
     /// never in-flow, so opening one cannot squeeze the IDE
     /// underneath (2026-12-08 lesson).
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        if self.help_dialog.is_some() {
+            return Some(self.help_dialog_view());
+        }
         if self.explorer_delete_confirm.is_some() {
             return Some(self.explorer_delete_dialog());
         }
@@ -15106,6 +15234,36 @@ impl Application for App {
             }
             Message::AiIncludeDiagnosticsToggled(v) => {
                 self.ai_panel.include_diagnostics = v;
+                Task::none()
+            }
+            Message::HelpOpen => {
+                self.help_dialog = Some(crate::help::HelpDialog::KeyPoints);
+                self.help_query.clear();
+                Task::none()
+            }
+            Message::AboutOpen => {
+                self.help_dialog = Some(crate::help::HelpDialog::About);
+                Task::none()
+            }
+            Message::HelpClose => {
+                self.help_dialog = None;
+                Task::none()
+            }
+            Message::HelpQueryChanged(query) => {
+                self.help_query = query;
+                Task::none()
+            }
+            Message::HelpOnlineOpen => {
+                // Full help online (Joel, 2026-12-15): open
+                // the wiki in the browser; URL + result are
+                // logged visibly either way.
+                let (program, url) = crate::help::online_help_command();
+                match std::process::Command::new(program).arg(url).spawn() {
+                    Ok(_) => self.log(format!("Online Help: opening {url} in your browser.")),
+                    Err(err) => self.log(format!(
+                        "Online Help: could not run {program} ({err}). Open this URL yourself: {url}"
+                    )),
+                }
                 Task::none()
             }
             Message::SettingsOpen => {
@@ -24329,8 +24487,8 @@ impl App {
 
     /// Menu roots in header_start, in mockup order. New/Open/
     /// Save header buttons retired into the File menu.
-    fn header_menu_roots() -> [&'static str; 4] {
-        ["File", "Edit", "Code", "View"]
+    fn header_menu_roots() -> [&'static str; 5] {
+        ["File", "Edit", "Code", "View", "Help"]
     }
 
     /// Header-end buttons before the Run/Stop toggle. There
@@ -27208,7 +27366,10 @@ mod tests {
         // separate Stop control exists in either list, and
         // the centre title stays empty (single "RustyIDE").
         assert!(App::HEADER_TITLE.is_empty());
-        assert_eq!(App::header_menu_roots(), ["File", "Edit", "Code", "View"]);
+        assert_eq!(
+            App::header_menu_roots(),
+            ["File", "Edit", "Code", "View", "Help"]
+        );
         let end: Vec<&str> = App::header_end_items()
             .iter()
             .map(|(label, _)| *label)
@@ -27742,6 +27903,8 @@ mod tests {
             explorer_notice: None,
             explorer_delete_confirm: None,
             project_dialog: None,
+            help_dialog: None,
+            help_query: String::new(),
         }
     }
 
@@ -29941,6 +30104,19 @@ mod tests {
             MenuAction::ToggleBreakpoint.message(),
             Message::AddBreakpoint
         ));
+        // Help menu last (Joel, 2026-12-15).
+        assert!(matches!(
+            MenuAction::HelpKeyPoints.message(),
+            Message::HelpOpen
+        ));
+        assert!(matches!(
+            MenuAction::HelpOnline.message(),
+            Message::HelpOnlineOpen
+        ));
+        assert!(matches!(
+            MenuAction::HelpAbout.message(),
+            Message::AboutOpen
+        ));
         // View toggles carry the negated current value into
         // the same Settings messages the dialog sends.
         assert!(matches!(
@@ -29956,6 +30132,23 @@ mod tests {
         assert!(binds.values().any(|a| *a == MenuAction::Find));
         assert!(binds.values().any(|a| *a == MenuAction::Quit));
         assert!(binds.values().any(|a| *a == MenuAction::SaveAs));
+    }
+
+    #[test]
+    fn help_menu_dialogs_open_search_and_close() {
+        let mut app = test_app();
+        assert!(app.help_dialog.is_none());
+        let _ = app.update(Message::HelpOpen);
+        assert_eq!(app.help_dialog, Some(crate::help::HelpDialog::KeyPoints));
+        let _ = app.update(Message::HelpQueryChanged("flex".to_string()));
+        assert_eq!(app.help_query, "flex");
+        assert!(!crate::help::filter_sections(&app.help_query).is_empty());
+        let _ = app.update(Message::HelpClose);
+        assert!(app.help_dialog.is_none());
+        let _ = app.update(Message::AboutOpen);
+        assert_eq!(app.help_dialog, Some(crate::help::HelpDialog::About));
+        let _ = app.update(Message::HelpClose);
+        assert!(app.help_dialog.is_none());
     }
 
     #[test]

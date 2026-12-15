@@ -1,0 +1,191 @@
+# RustyIDE Help
+
+RustyIDE is a Gambas-style visual Rust IDE, written in Rust with libcosmic
+(Wayland + X11, forced client-side decorations). Forms are `.form.json`
+files, code is real Rust, and Run builds and launches the project.
+
+This is the full help. It is the source for the online wiki page
+(<https://github.com/infektedpc/RustyIDE/wiki>); the IDE's offline
+**Help** reader deliberately carries only the key points, and
+**Help → Online Help** opens the wiki in your browser.
+
+## Getting started
+
+- RustyIDE opens as **two windows**: the main window (Explorer + code)
+  and the form designer in its own separate window. There is no docked
+  designer and no redock/pop-in. Closing the designer leaves the IDE
+  running; the **Designer** header button, the Design rail icon, or
+  **View → Open Designer** relaunches it (or raises it if already open).
+- **File → New Project…** opens the Gambas-style project wizard:
+  Graphical (COSMIC, default), KDE (Qt 6), GNOME (GTK 4), Command-line,
+  Database, or Library, with location, license, README, git and
+  toolchain steps. KDE/GNOME projects are honest code projects — the
+  form designer/codegen targets COSMIC today — and need their system
+  dev libraries installed to compile.
+- **File → Open Folder…** opens an existing project. The Explorer shows
+  the whole project as a recursive tree (`src/` and `forms/` start
+  expanded; hidden files and `target/` are not shown) with a text
+  filter, New file/folder, and rename/delete in place.
+- Click a `.rs` file to edit it; click a `.form.json` to design it
+  (opens/raises the designer window). The Outline under the Explorer
+  lists the open file's structs and functions — click one to jump there.
+- **File → Project Properties…** sets the startup form, run arguments,
+  environment variables and working directory used by Run.
+
+## The designer
+
+- Form tabs sit in the designer window's title bar, one per opened
+  form, with **+** immediately after the last tab for a new window or
+  dialog form. Tabs are only as wide as their text + icon.
+- **Toolbox** (left, two controls side by side down the side, grouped:
+  Basic / Input / Choice / Numeric / Status / Display / Containers /
+  Bars & Menus / Non-visual): click a control, then click the canvas to
+  place it. Controls include Button, Label, TextBox, SearchBox,
+  TextArea, PasswordBox, DateBox, FileChooser, CheckBox, Toggler,
+  RadioGroup, Dropdown, ListBox, ColorButton, Slider, SpinBox,
+  ProgressBar, Spinner, Image, Divider, Panel, Frame, ScrollArea,
+  Tabs, MenuButton, Toolbar, StatusBar and Timer.
+- **Canvas** (centre): drag to move, drag handles to resize (snap to
+  grid and to other controls, with alignment guides), Ctrl-click for
+  multi-select, arrow keys nudge, Delete/Duplicate/Copy/Cut/Paste/Lock
+  and Z-order (Front/Forward/Backward/Back) in the square menu-style
+  rows centred under the canvas, plus Grid snap, Undo/Redo and
+  zoom −/Fit/+ in the status row. Zoom with the buttons or
+  Ctrl+mouse-wheel; rulers track the zoom.
+- **Double-click a control** to open its event handler: the code file
+  opens and the handler stub is inserted if missing, cursor on the stub.
+- **Properties** (right): with a control selected, edit Name, Text,
+  geometry, colours (with swatches and a picker), font, visibility,
+  enabled state and control-specific values. With nothing selected it
+  edits the form itself (title, size, background, font). Changed-from-
+  default labels are bold. The panel also lists the form's events and
+  control hierarchy, and the menu editor for form menus.
+- **Generate program → src/bin** writes a standalone program for the
+  form. Run (below) regenerates what it needs automatically.
+- Containers (Panel/Frame/ScrollArea/Tabs) really contain: drop a
+  control onto one to embed it; drag it out to un-embed.
+
+## Code editor
+
+- Code tabs sit in a strip across the top of the coding window
+  (content-sized pills, blue outline on the selected tab, Firefox-style
+  ‹ › overflow arrows + edge fade when they no longer fit, **+** after
+  the last tab for a new file, breadcrumb small at the strip's end).
+- Line numbers live inside the coding window: a breakpoint line number
+  is red, a bookmark is purple + ⚑.
+- **Code menu**: Go to Definition (F12 in code), Hover, Rename…,
+  Format, Toggle Bookmark (Ctrl+F2), Toggle Breakpoint (F9). These are
+  rust-analyzer backed — diagnostics and completions are live when
+  rust-analyzer is connected (status bar shows it; Problems tab lists
+  diagnostics, click a row to jump).
+- Autocomplete appears under the editor on `.` / `::`; Enter or click
+  accepts. Find/Replace is Ctrl+F / Ctrl+H; project-wide Search and
+  Bookmarks live in the bottom panel tabs.
+- Save is Ctrl+S. Tasks (TODO/FIXME/NOTE) are rescanned on save and
+  listed in the Tasks tab.
+
+## Run, Build, Debug, Package
+
+- **▶ Run** (header, or F5) is a single Run/Stop toggle: while
+  anything runs it reads **■ Stop** in red; click or F5 stops it. There
+  is no separate Stop button anywhere.
+- The Run rule, logged in the Terminal before the exact cargo command:
+  no form open → `cargo run`; a form open in a Graphical project → the
+  form's generated UI module is regenerated, missing handler stubs are
+  added to `src/main.rs`, then `cargo run` opens the window; a form
+  open in any other project → `src/bin/<form>.rs` is regenerated and
+  run with `cargo run --bin <form>`. A hand-written file at a generated
+  path is run as-is, never overwritten.
+- **Build** runs `cargo check`-style building with output in the
+  Terminal. **Debug** builds then runs the binary under gdb: set
+  breakpoints first (F9), then F5 continue, F10 step over, F11 step
+  into, Shift+F11 step out; watches live in the Debug tab.
+- **Package** builds a release binary and assembles a `.deb`.
+- The bottom panel tabs are Terminal | Tasks | Breakpoints | Problems |
+  Debug | Profile | Translations | Search | Bookmarks, with readable
+  counts; the status bar shows branch, change/diagnostic counts,
+  rust-analyzer state, Ln/Col, Spaces, UTF-8 and language.
+
+## Flex designer
+
+- The **Flex** tab in the designer window edits tree-schema forms
+  (`.form.ron` in `forms/`). If the project has none yet, a labelled
+  sample login is shown — it is not saved to the project until you
+  choose "Save sample as project form".
+- **Design** mode: click a node to select it, edit it in the Flex
+  Properties inspector; edits go through undo history and save to the
+  `.form.ron`.
+- **Preview** mode: live widgets at Mobile 390×844, Tablet 768×1024,
+  Desktop 1280×800 or Fluid sizes. Preview state is ephemeral and
+  never saved; button handlers are reported, not run. Reset preview
+  clears the state.
+
+## Git panel
+
+- The Source Control rail icon opens the Git manager: branch, staged /
+  changed / untracked files with diffs, stage/unstage, commit, and
+  history. `.gitignore` is honoured; untracked folders collapse to one
+  row; un-ignored `target/` build output is summarised on one visible
+  line (`target/ — N build output files hidden`) and is never staged
+  by Stage-all.
+
+## Where files live
+
+- Forms: `forms/<Name>.form.json` (flat designer) and
+  `forms/<Name>.form.ron` (Flex). Generated UI: `src/<form>_ui.rs` in
+  Graphical projects, `src/bin/<form>.rs` otherwise. Your handlers
+  live in `src/main.rs` and are never overwritten.
+- Breakpoints: `rustide-breakpoints.json` in the project. Bookmarks:
+  `rustide-bookmarks.json`.
+- Settings: `~/.config/rustide/settings.ron` (theme — Pluto Dark,
+  Pluto Light, Pluto Purple, High Contrast Dark — editor font size,
+  tab width, panel visibility, AI provider, MCP servers).
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+N / Ctrl+O | New Project / Open Folder |
+| Ctrl+S / Ctrl+Shift+S | Save / Save As |
+| Ctrl+Q | Quit |
+| Ctrl+Z / Ctrl+Shift+Z | Undo / Redo (editor or designer, by window) |
+| Ctrl+X / C / V / A | Cut / Copy / Paste / Select All |
+| Ctrl+F / Ctrl+H | Find / Find and Replace |
+| Ctrl+Shift+F | Search in Project |
+| F5 | Run / Stop (continue while debugging) |
+| F9 | Toggle breakpoint |
+| F12 | Go to Definition (code) / form ↔ code switch (designer) |
+| Ctrl+F2 / F2 | Toggle bookmark / Next bookmark |
+| F10 / F11 / Shift+F11 | Step over / into / out (debugging) |
+| F4 / F6 | Properties / Toolbox panel (designer) |
+| Ctrl+ + / − / 0 | Editor zoom in / out / reset |
+| Arrow keys | Nudge selected control(s) (designer) |
+| Ctrl+A / Esc | Select all controls / clear selection (designer) |
+| Delete | Delete selected control(s) (designer) |
+
+## FAQ / troubleshooting
+
+- **The designer disappeared.** It is its own window; closing it never
+  quits the IDE. Click **Designer** in the header (or View → Open
+  Designer) to relaunch/raise it.
+- **Run opened a window instead of my program** (or vice versa). That
+  is the Run rule above: it depends on whether a form is open and the
+  project type. The Terminal logs which rule fired and the exact
+  command before running.
+- **No completions / diagnostics.** Check the status bar: rust-analyzer
+  must be connected. It needs to be installed and the project must be a
+  Cargo project it can load.
+- **Git panel shows thousands of files.** It should not: `target/` is
+  summarised on one line. Adding `target/` to `.gitignore` silences it
+  entirely.
+- **KDE/GNOME project will not compile.** Those templates need Qt 6 /
+  GTK 4 development libraries (and CMake for KDE) installed on the
+  system; the generated README lists the packages.
+- **Flex shows a sample login.** The project has no `.form.ron` yet.
+  Save the sample as a project form, or add one under `forms/`.
+
+## About
+
+RustyIDE — a Gambas-style visual Rust IDE.
+Credits: Joel, Erin, Hello nurse, and Dr Useful (Joel's Muse).
+Licence: MIT OR Apache-2.0 (as declared in `Cargo.toml`).
