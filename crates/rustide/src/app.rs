@@ -214,6 +214,34 @@ fn nowrap_text<'a>(
         .width(Length::Shrink)
 }
 
+/// Standard button whose label never wraps (Erin photo,
+/// 2026-12-15): `button::standard`'s wrapping label broke
+/// "Generate program → src/bin" onto two clipped lines
+/// when its centred row was squeezed. Same Standard class
+/// and roughly the builder's metrics ([6, 16] padding
+/// keeps the 32px height), label at natural width; rows
+/// hosting these scroll instead of squeezing.
+fn nowrap_standard_button<'a>(
+    label: impl Into<std::borrow::Cow<'a, str>> + 'a,
+) -> widget::button::Button<'a, Message> {
+    widget::button::custom(nowrap_text(label))
+        .class(cosmic::theme::Button::Standard)
+        .padding([6, 16])
+        .width(Length::Shrink)
+}
+
+/// Text button whose label never wraps — same fix as
+/// `nowrap_standard_button`, Text class, for the editor
+/// status row (Definition/Hover/Rename/…).
+fn nowrap_text_button<'a>(
+    label: impl Into<std::borrow::Cow<'a, str>> + 'a,
+) -> widget::button::Button<'a, Message> {
+    widget::button::custom(nowrap_text(label))
+        .class(cosmic::theme::Button::Text)
+        .padding([6, 16])
+        .width(Length::Shrink)
+}
+
 /// Thin horizontal scrollbar for the tab / status rows: it
 /// only appears when the row actually overflows, floats over
 /// the row's bottom edge (no layout space, so placement and
@@ -19222,6 +19250,39 @@ impl App {
     /// blue line/bar (Erin, 2026-12-15). Unselected tabs
     /// carry a transparent outline so nothing jumps.
     fn underline_tab(&self, label: String, active: bool, msg: Message) -> Element<'_, Message> {
+        self.bottom_menu_item_inner(label, active, Some(msg), false)
+    }
+
+    /// Bottom-row menu item, shared by BOTH windows
+    /// (Erin, 2026-12-15): main bottom-panel tabs
+    /// (Terminal/Tasks/Breakpoints/…) and designer
+    /// under-canvas rows (Delete/…/Generate, Z-order,
+    /// Grid snap/Undo/Redo/Fit) — compact, squarer
+    /// corners (6px radius), menu-like, not big round
+    /// pills. Active/toggled gets raised fill + blue
+    /// outline; `None` message renders disabled
+    /// (Undo/Redo with empty history).
+    /// Designer-window bottom item: same square menu
+    /// style, plus a thin greyed-out outline when
+    /// unselected (Erin mockup, 2026-12-15). Designer
+    /// window ONLY — the main window bottom row keeps
+    /// its existing style (transparent unselected).
+    fn designer_menu_item(
+        &self,
+        label: String,
+        active: bool,
+        msg: Option<Message>,
+    ) -> Element<'_, Message> {
+        self.bottom_menu_item_inner(label, active, msg, true)
+    }
+
+    fn bottom_menu_item_inner(
+        &self,
+        label: String,
+        active: bool,
+        msg: Option<Message>,
+        grey_unselected: bool,
+    ) -> Element<'_, Message> {
         let palette = self.palette();
         // NOT `button::text`: that builder gives the button a
         // fixed height and a wrapping label, so a squeezed
@@ -19235,7 +19296,7 @@ impl App {
             widget::button::custom(nowrap_text(label))
                 .class(cosmic::theme::Button::Text)
                 .padding([6, 6])
-                .on_press(msg),
+                .on_press_maybe(msg),
         )
         .width(Length::Shrink)
         .class(cosmic::theme::Container::custom(move |_theme| {
@@ -19246,12 +19307,17 @@ impl App {
                     None
                 },
                 border: cosmic::iced::Border {
+                    // Selected: blue. Designer unselected:
+                    // thin greyed-out. Main unselected:
+                    // transparent (unchanged).
                     color: if active {
                         hex_color(palette.accent)
+                    } else if grey_unselected {
+                        hex_color(palette.hover)
                     } else {
                         cosmic::iced::Color::TRANSPARENT
                     },
-                    width: 1.5,
+                    width: if active || !grey_unselected { 1.5 } else { 1.0 },
                     radius: 6.0.into(),
                 },
                 ..Default::default()
@@ -23121,55 +23187,67 @@ impl App {
             // not left-aligned.
             items.push(centred_row(
                 widget::row(vec![
-                    widget::button::standard("Delete")
-                        .on_press(Message::DeleteSelected)
-                        .into(),
-                    widget::button::standard("Duplicate")
-                        .on_press(Message::DuplicateSelected)
-                        .into(),
-                    widget::button::standard("Copy")
-                        .on_press(Message::CopySelected)
-                        .into(),
-                    widget::button::standard("Cut")
-                        .on_press(Message::CutSelected)
-                        .into(),
-                    widget::button::standard("Paste")
-                        .on_press(Message::PasteControls)
-                        .into(),
-                    widget::button::standard(
+                    self.designer_menu_item(
+                        "Delete".to_string(),
+                        false,
+                        Some(Message::DeleteSelected),
+                    ),
+                    self.designer_menu_item(
+                        "Duplicate".to_string(),
+                        false,
+                        Some(Message::DuplicateSelected),
+                    ),
+                    self.designer_menu_item("Copy".to_string(), false, Some(Message::CopySelected)),
+                    self.designer_menu_item("Cut".to_string(), false, Some(Message::CutSelected)),
+                    self.designer_menu_item(
+                        "Paste".to_string(),
+                        false,
+                        Some(Message::PasteControls),
+                    ),
+                    self.designer_menu_item(
                         if self.selected_control().is_some_and(|c| c.locked) {
-                            "Unlock"
+                            "Unlock".to_string()
                         } else {
-                            "Lock"
+                            "Lock".to_string()
                         },
-                    )
-                    .on_press(Message::ToggleLockSelected)
-                    .into(),
-                    widget::button::standard("Generate program → src/bin")
-                        .on_press(Message::GenerateFormProgram)
-                        .into(),
+                        self.selected_control().is_some_and(|c| c.locked),
+                        Some(Message::ToggleLockSelected),
+                    ),
+                    self.designer_menu_item(
+                        "Generate program → src/bin".to_string(),
+                        false,
+                        Some(Message::GenerateFormProgram),
+                    ),
                 ])
-                .spacing(8),
+                .spacing(2),
             ));
             // Z-order row (Tier 1): PageUp/PageDown and
             // Ctrl+PageUp/PageDown do the same from keys.
             items.push(centred_row(
                 widget::row(vec![
-                    widget::text("Z-order:").into(),
-                    widget::button::standard("Front")
-                        .on_press(Message::ZOrderSelected(ZOrder::Front))
-                        .into(),
-                    widget::button::standard("Forward")
-                        .on_press(Message::ZOrderSelected(ZOrder::Forward))
-                        .into(),
-                    widget::button::standard("Backward")
-                        .on_press(Message::ZOrderSelected(ZOrder::Backward))
-                        .into(),
-                    widget::button::standard("Back")
-                        .on_press(Message::ZOrderSelected(ZOrder::Back))
-                        .into(),
+                    nowrap_text("Z-order:").into(),
+                    self.designer_menu_item(
+                        "Front".to_string(),
+                        false,
+                        Some(Message::ZOrderSelected(ZOrder::Front)),
+                    ),
+                    self.designer_menu_item(
+                        "Forward".to_string(),
+                        false,
+                        Some(Message::ZOrderSelected(ZOrder::Forward)),
+                    ),
+                    self.designer_menu_item(
+                        "Backward".to_string(),
+                        false,
+                        Some(Message::ZOrderSelected(ZOrder::Backward)),
+                    ),
+                    self.designer_menu_item(
+                        "Back".to_string(),
+                        false,
+                        Some(Message::ZOrderSelected(ZOrder::Back)),
+                    ),
                 ])
-                .spacing(8),
+                .spacing(2),
             ));
             if let Some(scale) = self.designer_zoom {
                 items.push(centred_row(widget::row(vec![widget::text(format!(
@@ -23390,21 +23468,22 @@ impl App {
         // underneath the canvas (Erin, 2026-12-15): spacers
         // either side of the group.
         let mut status_items: Vec<Element<'_, Message>> = vec![
-            widget::text(count_label).into(),
+            nowrap_text(count_label).into(),
             widget::Space::new().width(Length::Fill).into(),
             // Grid snap toggle where the state already showed
             // (Mockup Maker has it as a toggle button; the
             // same setting the View menu and Settings flip).
-            widget::button::standard(if self.settings.designer_grid_snap {
-                "Grid snap on"
-            } else {
-                "Grid snap off"
-            })
-            .padding([2, 8])
-            .on_press(Message::SettingsGridSnapToggled(
-                !self.settings.designer_grid_snap,
-            ))
-            .into(),
+            self.designer_menu_item(
+                if self.settings.designer_grid_snap {
+                    "Grid snap on".to_string()
+                } else {
+                    "Grid snap off".to_string()
+                },
+                self.settings.designer_grid_snap,
+                Some(Message::SettingsGridSnapToggled(
+                    !self.settings.designer_grid_snap,
+                )),
+            ),
         ];
         // Flex undo/redo (Milestone 3) lives in the status
         // bar now (Erin, 2026-12-13) so the "+" stays last in
@@ -23430,52 +23509,47 @@ impl App {
                 Message::FormRedo,
             )
         };
-        status_items.push(
-            widget::button::standard("Undo")
-                .padding([2, 8])
-                .on_press_maybe(can_undo.then_some(undo_msg))
-                .into(),
-        );
-        status_items.push(
-            widget::button::standard("Redo")
-                .padding([2, 8])
-                .on_press_maybe(can_redo.then_some(redo_msg))
-                .into(),
-        );
+        status_items.push(self.designer_menu_item(
+            "Undo".to_string(),
+            false,
+            can_undo.then_some(undo_msg),
+        ));
+        status_items.push(self.designer_menu_item(
+            "Redo".to_string(),
+            false,
+            can_redo.then_some(redo_msg),
+        ));
         // Canvas zoom (Tier 2 Stage 6) in the existing
         // designer status bar: − / % / + / Fit. Ctrl+wheel
         // zooms at the cursor, wheel/middle-drag/Space-drag
         // pans, Ctrl+=/−/0 step/reset. Flex untouched.
         if !flex_active {
+            status_items.push(self.designer_menu_item(
+                "\u{2212}".to_string(),
+                false,
+                Some(Message::DesignerZoomStep(-1)),
+            ));
             status_items.push(
-                widget::button::standard("\u{2212}")
-                    .padding([2, 8])
-                    .on_press(Message::DesignerZoomStep(-1))
-                    .into(),
-            );
-            status_items.push(
-                widget::text(match self.designer_zoom {
+                nowrap_text(match self.designer_zoom {
                     Some(scale) => format!("{}%", (scale * 100.0).round() as i32),
                     None => "Fit".to_string(),
                 })
                 .into(),
             );
-            status_items.push(
-                widget::button::standard("+")
-                    .padding([2, 8])
-                    .on_press(Message::DesignerZoomStep(1))
-                    .into(),
-            );
-            status_items.push(
-                widget::button::standard("Fit")
-                    .padding([2, 8])
-                    .on_press(Message::DesignerZoomFit)
-                    .into(),
-            );
+            status_items.push(self.designer_menu_item(
+                "+".to_string(),
+                false,
+                Some(Message::DesignerZoomStep(1)),
+            ));
+            status_items.push(self.designer_menu_item(
+                "Fit".to_string(),
+                self.designer_zoom.is_none(),
+                Some(Message::DesignerZoomFit),
+            ));
         }
         status_items.push(widget::text("").width(Length::Fill).into());
         status_items.push(
-            widget::text(sync_label)
+            nowrap_text(sync_label)
                 .class(cosmic::theme::Text::Color(
                     if self.flex_codegen_dirty || self.form_dirty {
                         hex_color(self.palette().highlight)
@@ -23815,7 +23889,7 @@ impl App {
                         .on_input(Message::FindChanged)
                         .width(Length::Fixed(240.0))
                         .into(),
-                    widget::text(count_label).into(),
+                    nowrap_text(count_label).into(),
                     widget::button::text("↑")
                         .on_press_maybe((!matches.is_empty()).then_some(Message::FindPrevious))
                         .into(),
@@ -24048,30 +24122,41 @@ impl App {
                     .into(),
             );
         }
+        // No-wrap status + buttons (Erin photo,
+        // 2026-12-15): the status used to be Fill width
+        // squeezed by the buttons into a word-per-line
+        // stack. Now natural widths, spacer keeps buttons
+        // right, row scrolls instead of squeezing.
         column_items.push(
-            widget::row(vec![
-                widget::text(status).width(Length::Fill).into(),
-                widget::button::text("Definition (F12)")
-                    .on_press(Message::LspDefinition)
-                    .into(),
-                widget::button::text("Hover")
-                    .on_press(Message::LspHover)
-                    .into(),
-                widget::button::text("Rename…")
-                    .on_press(Message::RenameOpen)
-                    .into(),
-                widget::button::text("Format")
-                    .on_press(Message::FormatDocument)
-                    .into(),
-                widget::button::text("Bookmark (Ctrl+F2)")
-                    .on_press(Message::BookmarkToggle)
-                    .into(),
-                widget::button::standard("Breakpoint (F9)")
-                    .on_press(Message::AddBreakpoint)
-                    .into(),
-            ])
-            .spacing(8)
-            .align_y(cosmic::iced::Alignment::Center)
+            widget::scrollable(
+                widget::row(vec![
+                    nowrap_text(status).into(),
+                    widget::Space::new().width(Length::Fill).into(),
+                    nowrap_text_button("Definition (F12)")
+                        .on_press(Message::LspDefinition)
+                        .into(),
+                    nowrap_text_button("Hover")
+                        .on_press(Message::LspHover)
+                        .into(),
+                    nowrap_text_button("Rename…")
+                        .on_press(Message::RenameOpen)
+                        .into(),
+                    nowrap_text_button("Format")
+                        .on_press(Message::FormatDocument)
+                        .into(),
+                    nowrap_text_button("Bookmark (Ctrl+F2)")
+                        .on_press(Message::BookmarkToggle)
+                        .into(),
+                    nowrap_standard_button("Breakpoint (F9)")
+                        .on_press(Message::AddBreakpoint)
+                        .into(),
+                ])
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center)
+                .width(Length::Fill),
+            )
+            .direction(thin_h_scrollbar())
+            .width(Length::Fill)
             .into(),
         );
         if let Some(notice) = &self.editor_notice {
@@ -26683,10 +26768,18 @@ fn gutter_number(
 /// canvas (Erin, 2026-12-15): full-width container,
 /// row hugging its content in the middle.
 fn centred_row<'a>(row: widget::Row<'a, Message, cosmic::Theme>) -> Element<'a, Message> {
-    widget::container(row.width(Length::Shrink))
-        .width(Length::Fill)
-        .align_x(cosmic::iced::alignment::Horizontal::Center)
-        .into()
+    // Centred when it fits; when the centre column is
+    // narrower than the row, scroll horizontally (thin
+    // bar, only on overflow) instead of squeezing labels
+    // into wrapping/clipping (Erin photo, 2026-12-15).
+    widget::scrollable(
+        widget::container(row.width(Length::Shrink))
+            .width(Length::Fill)
+            .align_x(cosmic::iced::alignment::Horizontal::Center),
+    )
+    .direction(thin_h_scrollbar())
+    .width(Length::Fill)
+    .into()
 }
 
 fn toolbox_pairs<T: Copy>(items: &[T]) -> Vec<(T, Option<T>)> {
