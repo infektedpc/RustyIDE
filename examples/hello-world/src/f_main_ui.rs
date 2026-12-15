@@ -82,8 +82,7 @@ impl Application for FMain {
 
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
-            Message::Button1Click => crate::button1_click(),
+            Message::Button1Click => { crate::button1_click(); Task::none() },
         }
-        Task::none()
     }
 }

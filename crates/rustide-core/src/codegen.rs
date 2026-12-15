@@ -8,7 +8,8 @@
 //! ([`generate_ui_file`]) is further down.
 
 use crate::form::{
-    default_bg, parse_hex_color, Control, ControlKind, Form, FormMenu, MenuItem, Shortcut,
+    default_bg, filter_globs, parse_hex_color, parse_iso_date, Control, ControlKind, Form,
+    FormMenu, MenuItem, Shortcut,
 };
 use crate::ui_schema::{ButtonStyle, FormSchema, ParamValue, SizeRule, WidgetKind, WidgetNode};
 use proc_macro2::TokenStream;
@@ -89,6 +90,30 @@ fn handler_signature(control: &Control) -> (&'static str, String) {
                 format!("{name} selected: {{}}")
             ),
         ),
+        // Toolbox batch 1: text-valued changes. The
+        // password stub deliberately never prints the value.
+        ControlKind::TextArea
+        | ControlKind::DateBox
+        | ControlKind::ColorButton
+        | ControlKind::FileChooser => (
+            "value: &str",
+            format!("println!({:?}, value);", format!("{name} changed: {{}}")),
+        ),
+        ControlKind::PasswordBox => (
+            "value: &str",
+            format!(
+                "let _ = value; println!({:?});",
+                format!("{name} changed (password hidden)")
+            ),
+        ),
+        ControlKind::MenuButton | ControlKind::Toolbar => (
+            "selected: usize",
+            format!(
+                "println!({:?}, selected);",
+                format!("{name} item {{}} clicked")
+            ),
+        ),
+        ControlKind::Timer => ("", format!("println!({:?});", format!("{name} timer"))),
         _ => ("", format!("println!({:?});", format!("{name} clicked"))),
     }
 }
@@ -106,6 +131,13 @@ fn default_event_label(kind: ControlKind) -> &'static str {
         | ControlKind::RadioGroup
         | ControlKind::ListBox
         | ControlKind::Tabs => "selection changed",
+        ControlKind::TextArea
+        | ControlKind::DateBox
+        | ControlKind::ColorButton
+        | ControlKind::FileChooser
+        | ControlKind::PasswordBox => "changed",
+        ControlKind::MenuButton | ControlKind::Toolbar => "item clicked",
+        ControlKind::Timer => "timer",
         ControlKind::Label
         | ControlKind::Panel
         | ControlKind::ProgressBar
@@ -113,6 +145,7 @@ fn default_event_label(kind: ControlKind) -> &'static str {
         | ControlKind::Image
         | ControlKind::Divider
         | ControlKind::ScrollArea
+        | ControlKind::StatusBar
         | ControlKind::Frame => "clicked",
     }
 }
@@ -258,12 +291,20 @@ pub fn form_ui_module_file_name(form: &Form) -> String {
 /// One visible control, with the generated identifiers resolved.
 struct GenControl<'a> {
     control: &'a Control,
-    /// State field name (TextBox / CheckBox / Slider only).
+    /// State field name (kinds carrying state only).
     field: Option<String>,
     /// `Message` variant name (interactive kinds only).
     variant: Option<String>,
     /// Handler function name, v1 stub style (`button1_click`).
     handler: String,
+    /// Extra state fields `(name, type, init)` — DateBox
+    /// calendar/open, PasswordBox visibility (batch 1).
+    extra_fields: Vec<(String, String, String)>,
+    /// Extra `Message` variants `(name, payload)` where
+    /// payload includes its parentheses or is empty —
+    /// DateBox picked/toggle/prev/next/close, PasswordBox
+    /// visibility, FileChooser press (batch 1).
+    extra_variants: Vec<(String, String)>,
 }
 
 /// Generate a complete, compilable libcosmic program for the flat
@@ -417,12 +458,15 @@ impl GenSets {
 }
 
 /// Resolve the generated identifiers for every visible control.
+/// A Timer is included even when `visible` is off: it is
+/// non-visual, so hiding its designer chip must not stop
+/// the generated program ticking (Gambas behaviour).
 fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'a>> {
     let mut gen: Vec<GenControl<'_>> = Vec::new();
     for control in form
         .controls
         .iter()
-        .filter(|c| form.is_visible_in_tree(&c.id))
+        .filter(|c| c.kind.is_non_visual() || form.is_visible_in_tree(&c.id))
     {
         let field = match control.kind {
             ControlKind::TextBox
@@ -435,7 +479,14 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
             | ControlKind::Dropdown
             | ControlKind::RadioGroup
             | ControlKind::ListBox
-            | ControlKind::Tabs => Some(unique_ident(snake_ident(&control.name), &mut sets.fields)),
+            | ControlKind::Tabs
+            | ControlKind::TextArea
+            | ControlKind::DateBox
+            | ControlKind::ColorButton
+            | ControlKind::FileChooser
+            | ControlKind::PasswordBox => {
+                Some(unique_ident(snake_ident(&control.name), &mut sets.fields))
+            }
             _ => None,
         };
         let variant = match control.kind {
@@ -449,13 +500,23 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
             | ControlKind::Dropdown
             | ControlKind::RadioGroup
             | ControlKind::ListBox
-            | ControlKind::Tabs => Some(unique_ident(
+            | ControlKind::Tabs
+            | ControlKind::TextArea
+            | ControlKind::Timer
+            | ControlKind::DateBox
+            | ControlKind::ColorButton
+            | ControlKind::FileChooser
+            | ControlKind::MenuButton
+            | ControlKind::Toolbar
+            | ControlKind::PasswordBox => Some(unique_ident(
                 format!(
                     "{}{}",
                     pascal_ident(&control.name),
                     match control.kind {
-                        ControlKind::Button => "Click",
+                        ControlKind::Button | ControlKind::MenuButton | ControlKind::Toolbar =>
+                            "Click",
                         ControlKind::CheckBox | ControlKind::Toggler => "Toggle",
+                        ControlKind::Timer => "Timer",
                         _ => "Change",
                     }
                 ),
@@ -468,14 +529,82 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
             | ControlKind::Image
             | ControlKind::Divider
             | ControlKind::ScrollArea
-            | ControlKind::Frame => None,
+            | ControlKind::Frame
+            | ControlKind::StatusBar => None,
         };
         let handler = unique_ident(stub_fn_name(control), &mut sets.handlers);
+        // Batch-1 companion state/messages. Names derive
+        // from the already-unique field/variant, then still
+        // pass through the dedupe sets.
+        let mut extra_fields: Vec<(String, String, String)> = Vec::new();
+        let mut extra_variants: Vec<(String, String)> = Vec::new();
+        if let Some(field) = &field {
+            match control.kind {
+                ControlKind::DateBox => {
+                    let calendar_init = match parse_iso_date(&control.text) {
+                        Some((year, month, day)) => format!(
+                            "{{ let today = cosmic::widget::calendar::CalendarModel::now(); \
+                             let date = today.selected.with().year({year}).month({month}).day({day}).build().unwrap_or(today.selected); \
+                             cosmic::widget::calendar::CalendarModel::new(date, date) }}"
+                        ),
+                        None => "cosmic::widget::calendar::CalendarModel::now()".to_string(),
+                    };
+                    extra_fields.push((
+                        unique_ident(format!("{field}_calendar"), &mut sets.fields),
+                        "cosmic::widget::calendar::CalendarModel".to_string(),
+                        calendar_init,
+                    ));
+                    extra_fields.push((
+                        unique_ident(format!("{field}_open"), &mut sets.fields),
+                        "bool".to_string(),
+                        "false".to_string(),
+                    ));
+                }
+                ControlKind::PasswordBox => {
+                    extra_fields.push((
+                        unique_ident(format!("{field}_visible"), &mut sets.fields),
+                        "bool".to_string(),
+                        "false".to_string(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if let Some(variant) = &variant {
+            let stem = variant
+                .strip_suffix("Change")
+                .or_else(|| variant.strip_suffix("Click"))
+                .unwrap_or(variant)
+                .to_string();
+            let mut extra = |suffix: &str, payload: &str, sets: &mut GenSets| {
+                extra_variants.push((
+                    unique_ident(format!("{stem}{suffix}"), &mut sets.variants),
+                    payload.to_string(),
+                ));
+            };
+            match control.kind {
+                ControlKind::DateBox => {
+                    extra("Picked", "(String)", sets);
+                    extra("Toggle", "", sets);
+                    extra("Close", "", sets);
+                    extra("Prev", "", sets);
+                    extra("Next", "", sets);
+                }
+                ControlKind::PasswordBox => extra("Visibility", "", sets),
+                // The main variant is the picked-path Change;
+                // the button press that opens the portal is
+                // the extra.
+                ControlKind::FileChooser => extra("Click", "", sets),
+                _ => {}
+            }
+        }
         gen.push(GenControl {
             control,
             field,
             variant,
             handler,
+            extra_fields,
+            extra_variants,
         });
     }
     gen
@@ -589,6 +718,36 @@ fn hex_rgb(hex: &str) -> Option<(f32, f32, f32)> {
     ))
 }
 
+/// The FileChooser press arm: a portal dialog future
+/// resolving to the control's Change message. Kept as its
+/// own function so the generated text stays readable here.
+fn return_arm_file_chooser(variant: &str, title: &str, filter: &str, name: &str) -> String {
+    let mut out = String::from("cosmic::task::future(async move { ");
+    out.push_str("use cosmic::dialog::file_chooser; ");
+    out.push_str(&format!(
+        "let dialog = file_chooser::open::Dialog::new().title({title:?}){filter}; "
+    ));
+    out.push_str("match dialog.open_file().await { ");
+    out.push_str("Ok(response) => match response.url().to_file_path() { ");
+    out.push_str(&format!(
+        "Ok(path) => Message::{variant}(Some(path.to_string_lossy().into_owned())), "
+    ));
+    out.push_str(&format!(
+        "Err(()) => {{ eprintln!(\"{name}: {{}} is not a local file\", response.url()); \
+         Message::{variant}(None) }} "
+    ));
+    out.push_str("}, ");
+    out.push_str(&format!(
+        "Err(file_chooser::Error::Cancelled) => Message::{variant}(None), "
+    ));
+    out.push_str(&format!(
+        "Err(why) => {{ eprintln!(\"{name}: file dialog failed: {{why}}\"); \
+         Message::{variant}(None) }} "
+    ));
+    out.push_str("} })");
+    out
+}
+
 fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
     let mut struct_name = pascal_ident(&form.name);
     if matches!(
@@ -602,6 +761,14 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
     let menu_actions = gen_menu_actions(form, &mut sets);
     let has_menus = !form.menus.is_empty();
     let has_shortcuts = menu_actions.iter().any(|a| a.shortcut.is_some());
+    let has_menu_buttons = gen
+        .iter()
+        .any(|g| g.control.kind == ControlKind::MenuButton);
+    let has_date_boxes = gen.iter().any(|g| g.control.kind == ControlKind::DateBox);
+    let timers: Vec<&GenControl<'_>> = gen
+        .iter()
+        .filter(|g| g.control.kind == ControlKind::Timer && g.control.enabled)
+        .collect();
 
     let mut out = String::new();
     match mode {
@@ -628,9 +795,9 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
          use cosmic::widget;\n\
          use cosmic::{executor, Application, Element};\n",
     );
-    if has_menus {
-        // Menu bar in the header; keyboard only when a
-        // shortcut actually dispatches.
+    if has_menus || has_menu_buttons {
+        // Menu bar in the header / MenuButton dropdown;
+        // keyboard only when a shortcut actually dispatches.
         if has_shortcuts {
             out.push_str("use cosmic::iced::keyboard;\n");
         }
@@ -655,16 +822,25 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
     for g in &gen {
         if let Some(field) = &g.field {
             let ty = match g.control.kind {
-                ControlKind::TextBox | ControlKind::SearchBox => "String",
+                ControlKind::TextBox
+                | ControlKind::SearchBox
+                | ControlKind::DateBox
+                | ControlKind::FileChooser
+                | ControlKind::PasswordBox => "String",
                 ControlKind::CheckBox | ControlKind::Toggler => "bool",
                 ControlKind::Dropdown | ControlKind::RadioGroup | ControlKind::ListBox => {
                     "Option<usize>"
                 }
                 ControlKind::Tabs => "usize",
                 ControlKind::SpinBox => "f64",
+                ControlKind::TextArea => "cosmic::widget::text_editor::Content<cosmic::Renderer>",
+                ControlKind::ColorButton => "cosmic::widget::color_picker::ColorPickerModel",
                 _ => "f32",
             };
             out.push_str(&format!("    {field}: {ty},\n"));
+        }
+        for (name, ty, _) in &g.extra_fields {
+            out.push_str(&format!("    {name}: {ty},\n"));
         }
     }
     // Tick state for checkable menu items.
@@ -682,17 +858,28 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
     for g in &gen {
         if let Some(variant) = &g.variant {
             let payload = match g.control.kind {
-                ControlKind::TextBox | ControlKind::SearchBox => "(String)",
+                ControlKind::TextBox
+                | ControlKind::SearchBox
+                | ControlKind::DateBox
+                | ControlKind::PasswordBox => "(String)",
                 ControlKind::CheckBox | ControlKind::Toggler => "(bool)",
                 ControlKind::Slider => "(f32)",
                 ControlKind::SpinBox => "(f64)",
                 ControlKind::Dropdown
                 | ControlKind::RadioGroup
                 | ControlKind::ListBox
-                | ControlKind::Tabs => "(usize)",
+                | ControlKind::Tabs
+                | ControlKind::MenuButton
+                | ControlKind::Toolbar => "(usize)",
+                ControlKind::TextArea => "(cosmic::widget::text_editor::Action)",
+                ControlKind::ColorButton => "(cosmic::widget::color_picker::ColorPickerUpdate)",
+                ControlKind::FileChooser => "(Option<String>)",
                 _ => "",
             };
             out.push_str(&format!("    {variant}{payload},\n"));
+        }
+        for (name, payload) in &g.extra_variants {
+            out.push_str(&format!("    {name}{payload},\n"));
         }
     }
     for action in &menu_actions {
@@ -731,6 +918,48 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
         out.push_str("        }\n    }\n}\n\n");
     }
 
+    if has_menu_buttons {
+        // MenuButton dropdowns share one action type; each
+        // entry maps to the control's Click message with
+        // the item index (same menu widget as the header
+        // menu bar, placed at the control's rect).
+        out.push_str(
+            "/// MenuButton entries, mapped to `Message` for the\n\
+             /// native menu widget.\n\
+             #[derive(Debug, Clone, Copy, PartialEq, Eq)]\n\
+             #[allow(dead_code)] // disabled menu buttons\n\
+             enum MenuButtonAction {\n",
+        );
+        for g in gen
+            .iter()
+            .filter(|g| g.control.kind == ControlKind::MenuButton)
+        {
+            let variant = g.variant.as_deref().unwrap_or_default();
+            for i in 0..g.control.items.len() {
+                out.push_str(&format!("    {variant}Item{i},\n"));
+            }
+        }
+        out.push_str(
+            "}\n\n\
+             impl cosmic::widget::menu::action::MenuAction for MenuButtonAction {\n    \
+             type Message = Message;\n\n    \
+             fn message(&self) -> Message {\n        \
+             match self {\n",
+        );
+        for g in gen
+            .iter()
+            .filter(|g| g.control.kind == ControlKind::MenuButton)
+        {
+            let variant = g.variant.as_deref().unwrap_or_default();
+            for i in 0..g.control.items.len() {
+                out.push_str(&format!(
+                    "            MenuButtonAction::{variant}Item{i} => Message::{variant}({i}),\n"
+                ));
+            }
+        }
+        out.push_str("        }\n    }\n}\n\n");
+    }
+
     // Application impl: init / view / update.
     out.push_str(&format!(
         "impl Application for {struct_name} {{\n    \
@@ -761,9 +990,24 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
         if let Some(field) = &g.field {
             let c = g.control;
             let init = match c.kind {
-                ControlKind::TextBox => format!("{:?}.to_string()", c.text),
-                // SearchBox text is the placeholder, not the value.
-                ControlKind::SearchBox => "String::new()".to_string(),
+                ControlKind::TextBox | ControlKind::DateBox => {
+                    format!("{:?}.to_string()", c.text)
+                }
+                ControlKind::FileChooser => format!("{:?}.to_string()", c.path),
+                ControlKind::TextArea => format!(
+                    "cosmic::widget::text_editor::Content::with_text({:?})",
+                    c.text
+                ),
+                ControlKind::ColorButton => {
+                    let color =
+                        color_expr(&c.color).unwrap_or_else(|| color_expr("#3E88FF").unwrap());
+                    format!(
+                        "cosmic::widget::color_picker::ColorPickerModel::new(\"Hex\", \"RGB\", Some({color}), Some({color}))"
+                    )
+                }
+                // SearchBox text is the placeholder, not the
+                // value; a password never starts authored.
+                ControlKind::SearchBox | ControlKind::PasswordBox => "String::new()".to_string(),
                 ControlKind::CheckBox | ControlKind::Toggler => {
                     if c.checked { "true" } else { "false" }.to_string()
                 }
@@ -777,7 +1021,15 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                 ControlKind::SpinBox => format!("{:?}", c.clamped_value()),
                 _ => format!("{:?}", c.clamped_value() as f32),
             };
+            if c.kind == ControlKind::DateBox && parse_iso_date(&c.text).is_none() {
+                out.push_str(
+                    "            // NOTE: no valid authored YYYY-MM-DD date — calendar opens on today.\n",
+                );
+            }
             out.push_str(&format!("            {field}: {init},\n"));
+        }
+        for (name, _, init) in &g.extra_fields {
+            out.push_str(&format!("            {name}: {init},\n"));
         }
     }
     for action in &menu_actions {
@@ -790,14 +1042,37 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
     if has_menus {
         out.push_str(&gen_menu_header(form, &menu_actions));
     }
-    if has_shortcuts {
-        out.push_str(&gen_menu_subscription(&menu_actions));
+    if has_shortcuts || !timers.is_empty() {
+        out.push_str(&gen_subscription(&menu_actions, &timers));
     }
 
     out.push_str(
         "    fn view(&self) -> Element<'_, Self::Message> {\n        \
          let mut layers: Vec<Element<'_, Message>> = Vec::new();\n",
     );
+    if has_menu_buttons {
+        out.push_str(
+            "        // MenuButton dropdowns have no shortcuts; the\n        \
+             // menu widget still wants a key-bind table.\n        \
+             let menu_button_binds: HashMap<cosmic::widget::menu::key_bind::KeyBind, MenuButtonAction> = HashMap::new();\n",
+        );
+    }
+    for g in gen.iter().filter(|g| g.control.kind == ControlKind::Timer) {
+        // Non-visual: no layer, but the generated source
+        // says where the tick comes from (or why not).
+        if g.control.enabled {
+            out.push_str(&format!(
+                "        // Timer `{}`: non-visual — ticks every {} ms via subscription().\n",
+                g.control.name,
+                g.control.effective_interval_ms()
+            ));
+        } else {
+            out.push_str(&format!(
+                "        // NOTE: Timer `{}` is disabled in the designer — no subscription, it never ticks.\n",
+                g.control.name
+            ));
+        }
+    }
     // Form background layer, sized to the designed form.
     // Authored form bg (Tier 1) paints it; empty keeps the
     // theme surface.
@@ -822,9 +1097,10 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
     // hand-edited form leaves leftovers, emitted as roots
     // so no control silently vanishes from the program.
     let children = gen_children_map(&gen);
-    let mut emitted = vec![false; gen.len()];
+    // Timers emit no layer; mark them emitted up front.
+    let mut emitted: Vec<bool> = gen.iter().map(|g| g.control.kind.is_non_visual()).collect();
     for (index, g) in gen.iter().enumerate() {
-        if gen_parent_index(&gen, g).is_none() {
+        if !emitted[index] && gen_parent_index(&gen, g).is_none() {
             out.push_str(&gen_control_layer(
                 form,
                 &gen,
@@ -852,6 +1128,10 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
          .into()\n    }\n\n",
     );
 
+    // update(): each arm returns its Task (most are
+    // Task::none(); FileChooser press spawns the portal
+    // dialog, ColorButton forwards the picker's task so
+    // its copy-to-clipboard really runs).
     out.push_str(
         "    fn update(&mut self, message: Self::Message) -> Task<Self::Message> {\n        \
          match message {\n",
@@ -863,49 +1143,199 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
             ProgramMode::Standalone => g.handler.clone(),
             ProgramMode::UiModule => format!("crate::{}", g.handler),
         };
-        let arm = match g.control.kind {
-            ControlKind::Button => format!("{handler}()"),
-            ControlKind::TextBox | ControlKind::SearchBox => {
-                if g.control.enabled {
-                    format!("{{ self.{field} = value; {handler}(&self.{field}) }}")
+        let enabled = g.control.enabled;
+        // Arm body as statements; wrapped with Task::none()
+        // below unless the kind returns its own task.
+        let (body, own_task) = match g.control.kind {
+            ControlKind::Button | ControlKind::Timer => (format!("{handler}();"), false),
+            ControlKind::TextBox
+            | ControlKind::SearchBox
+            | ControlKind::DateBox
+            | ControlKind::PasswordBox => {
+                if enabled {
+                    (
+                        format!("self.{field} = value; {handler}(&self.{field});"),
+                        false,
+                    )
                 } else {
-                    "{}".to_string()
+                    (String::new(), false)
                 }
             }
             ControlKind::CheckBox
             | ControlKind::Toggler
             | ControlKind::Slider
-            | ControlKind::SpinBox => {
-                if g.control.enabled {
-                    format!("{{ self.{field} = value; {handler}(value) }}")
+            | ControlKind::SpinBox
+            | ControlKind::Tabs => {
+                if enabled {
+                    (format!("self.{field} = value; {handler}(value);"), false)
                 } else {
                     // Disabled: the widget still reports, the
                     // state deliberately does not move.
-                    "{}".to_string()
+                    (String::new(), false)
                 }
             }
             ControlKind::Dropdown | ControlKind::RadioGroup | ControlKind::ListBox => {
-                if g.control.enabled {
-                    format!("{{ self.{field} = Some(value); {handler}(value) }}")
+                if enabled {
+                    (
+                        format!("self.{field} = Some(value); {handler}(value);"),
+                        false,
+                    )
                 } else {
-                    "{}".to_string()
+                    (String::new(), false)
                 }
             }
-            ControlKind::Tabs => {
-                if g.control.enabled {
-                    format!("{{ self.{field} = value; {handler}(value) }}")
+            ControlKind::MenuButton | ControlKind::Toolbar => {
+                if enabled {
+                    (format!("{handler}(value);"), false)
                 } else {
-                    "{}".to_string()
+                    (String::new(), false)
+                }
+            }
+            ControlKind::TextArea => {
+                if enabled {
+                    (
+                        format!(
+                            "let edited = value.is_edit(); self.{field}.perform(value); \
+                             if edited {{ {handler}(&self.{field}.text()); }}"
+                        ),
+                        false,
+                    )
+                } else {
+                    (String::new(), false)
+                }
+            }
+            ControlKind::ColorButton => {
+                if enabled {
+                    (
+                        format!(
+                            "let applied = matches!(value, \
+                             cosmic::widget::color_picker::ColorPickerUpdate::AppliedColor \
+                             | cosmic::widget::color_picker::ColorPickerUpdate::ActionFinished); \
+                             let task = self.{field}.update(value); \
+                             if applied {{ if let Some(color) = self.{field}.get_applied_color() {{ \
+                             {handler}(&format!(\"#{{:02X}}{{:02X}}{{:02X}}\", \
+                             (color.r * 255.0).round() as u8, \
+                             (color.g * 255.0).round() as u8, \
+                             (color.b * 255.0).round() as u8)); }} }} \
+                             task.map(cosmic::Action::App)"
+                        ),
+                        true,
+                    )
+                } else {
+                    (String::new(), false)
+                }
+            }
+            ControlKind::FileChooser => {
+                if enabled {
+                    (
+                        format!(
+                            "if let Some(path) = value {{ self.{field} = path; \
+                             {handler}(&self.{field}); }}"
+                        ),
+                        false,
+                    )
+                } else {
+                    (String::new(), false)
                 }
             }
             _ => unreachable!(),
         };
-        let pattern = if g.control.kind == ControlKind::Button {
+        let pattern = if matches!(g.control.kind, ControlKind::Button | ControlKind::Timer) {
             format!("Message::{variant}")
         } else {
             format!("Message::{variant}(value)")
         };
+        let arm = if own_task {
+            format!("{{ {body} }}")
+        } else if body.is_empty() {
+            "Task::none()".to_string()
+        } else {
+            format!("{{ {body} Task::none() }}")
+        };
         out.push_str(&format!("            {pattern} => {arm},\n"));
+        // Extra-variant arms (batch 1 companions).
+        for (name, payload) in &g.extra_variants {
+            let extra_pattern = if payload.is_empty() {
+                format!("Message::{name}")
+            } else {
+                format!("Message::{name}(value)")
+            };
+            let extra_body = match g.control.kind {
+                ControlKind::DateBox if name.ends_with("Picked") => {
+                    let calendar = &g.extra_fields[0].0;
+                    let open = &g.extra_fields[1].0;
+                    if enabled {
+                        format!(
+                            "self.{field} = value; \
+                             set_calendar_date(&mut self.{calendar}, &self.{field}); \
+                             self.{open} = false; {handler}(&self.{field});"
+                        )
+                    } else {
+                        String::new()
+                    }
+                }
+                ControlKind::DateBox if name.ends_with("Toggle") => {
+                    let open = &g.extra_fields[1].0;
+                    if enabled {
+                        format!("self.{open} = !self.{open};")
+                    } else {
+                        String::new()
+                    }
+                }
+                ControlKind::DateBox if name.ends_with("Close") => {
+                    let open = &g.extra_fields[1].0;
+                    format!("self.{open} = false;")
+                }
+                ControlKind::DateBox if name.ends_with("Prev") => {
+                    let calendar = &g.extra_fields[0].0;
+                    format!("self.{calendar}.show_prev_month();")
+                }
+                ControlKind::DateBox if name.ends_with("Next") => {
+                    let calendar = &g.extra_fields[0].0;
+                    format!("self.{calendar}.show_next_month();")
+                }
+                ControlKind::PasswordBox => {
+                    let visible = &g.extra_fields[0].0;
+                    format!("self.{visible} = !self.{visible};")
+                }
+                ControlKind::FileChooser => {
+                    // Press: open the real xdg-portal file
+                    // dialog. Cancel leaves the path as-is
+                    // and does not call the handler; other
+                    // errors are printed, never silent.
+                    let globs = filter_globs(&g.control.filter);
+                    let filter = if globs.is_empty() {
+                        String::new()
+                    } else {
+                        let chain = globs
+                            .iter()
+                            .map(|glob| format!(".glob({glob:?})"))
+                            .collect::<Vec<_>>()
+                            .join("");
+                        format!(
+                            ".filter(cosmic::dialog::file_chooser::FileFilter::new(\"Files\"){chain})"
+                        )
+                    };
+                    let title = if g.control.text.trim().is_empty() {
+                        "Choose file".to_string()
+                    } else {
+                        g.control.text.clone()
+                    };
+                    return_arm_file_chooser(variant, &title, &filter, &g.control.name)
+                }
+                _ => String::new(),
+            };
+            // FileChooser press returns its future task
+            // directly; every other extra arm is Task::none.
+            let extra_arm = if g.control.kind == ControlKind::FileChooser {
+                extra_body
+            } else if extra_body.is_empty() {
+                "Task::none()".to_string()
+            } else {
+                format!("{{ {extra_body} Task::none() }}")
+            };
+            out.push_str(&format!("            {extra_pattern} => {extra_arm},\n"));
+        }
     }
     for action in &menu_actions {
         let handler = match mode {
@@ -914,15 +1344,43 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
         };
         let arm = match &action.field {
             // Checkable: flip the tick, tell the handler.
-            Some(field) => format!("{{ self.{field} = !self.{field}; {handler}(self.{field}) }}"),
-            None => format!("{handler}()"),
+            Some(field) => {
+                format!("{{ self.{field} = !self.{field}; {handler}(self.{field}); Task::none() }}")
+            }
+            None => format!("{{ {handler}(); Task::none() }}"),
         };
         out.push_str(&format!(
             "            Message::{} => {arm},\n",
             action.variant
         ));
     }
-    out.push_str("        }\n        Task::none()\n    }\n}\n");
+    out.push_str("        }\n    }\n}\n");
+    if has_date_boxes {
+        // libcosmic does not re-export jiff's Date, so the
+        // generated program sets the calendar through the
+        // model's own date builder instead of naming types.
+        out.push_str(
+            "\n/// Point a DateBox calendar at a `YYYY-MM-DD` string;\n\
+             /// anything unparseable leaves the calendar where it is.\n\
+             fn set_calendar_date(\n    \
+             model: &mut cosmic::widget::calendar::CalendarModel,\n    \
+             text: &str,\n\
+             ) {\n    \
+             let mut parts = text.split('-');\n    \
+             if let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) {\n        \
+             if let (Ok(year), Ok(month), Ok(day)) = (\n            \
+             year.parse::<i16>(),\n            \
+             month.parse::<i8>(),\n            \
+             day.parse::<i8>(),\n        \
+             ) {\n            \
+             if let Ok(date) = model.selected.with().year(year).month(month).day(day).build() {\n                \
+             model.set_selected_visible(date);\n            \
+             }\n        \
+             }\n    \
+             }\n\
+             }\n",
+        );
+    }
 
     // Handler functions, v1 stub style. The UI module calls the
     // crate-root handlers instead, so it defines none.
@@ -1074,14 +1532,37 @@ fn gen_menu_items(items: &[MenuItem], path: &[usize], actions: &[GenMenuAction<'
     exprs.join(",\n                ")
 }
 
-/// `subscription()` dispatching menu shortcuts. Only
-/// Ignored key events arrive (`keyboard::listen`), so
-/// typing in a text field never fires a shortcut; modifier
-/// state must match exactly.
-fn gen_menu_subscription(actions: &[GenMenuAction<'_>]) -> String {
+/// `subscription()` dispatching menu shortcuts and Timer
+/// ticks. Only Ignored key events arrive
+/// (`keyboard::listen`), so typing in a text field never
+/// fires a shortcut; modifier state must match exactly.
+/// Each enabled Timer ticks on its own interval; a
+/// disabled Timer gets no subscription at all (flagged in
+/// `view()`), so design-time Enabled is the whole story.
+fn gen_subscription(actions: &[GenMenuAction<'_>], timers: &[&GenControl<'_>]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for timer in timers {
+        let variant = timer.variant.as_deref().unwrap_or_default();
+        parts.push(format!(
+            "cosmic::iced::time::every(std::time::Duration::from_millis({}))\
+             .map(|_| Message::{variant})",
+            timer.control.effective_interval_ms()
+        ));
+    }
+    if actions.iter().any(|a| a.shortcut.is_some()) {
+        parts.push(gen_shortcut_subscription(actions));
+    }
+    format!(
+        "    fn subscription(&self) -> cosmic::iced::Subscription<Self::Message> {{\n        \
+         cosmic::iced::Subscription::batch(vec![{}])\n    }}\n\n",
+        parts.join(",\n            ")
+    )
+}
+
+/// The keyboard-shortcut subscription expression.
+fn gen_shortcut_subscription(actions: &[GenMenuAction<'_>]) -> String {
     let mut out = String::from(
-        "    fn subscription(&self) -> cosmic::iced::Subscription<Self::Message> {\n        \
-         keyboard::listen().filter_map(|event| {\n            \
+        "keyboard::listen().filter_map(|event| {\n            \
          let keyboard::Event::KeyPressed {\n                \
          key, modifiers, ..\n            \
          } = event\n            \
@@ -1125,7 +1606,7 @@ fn gen_menu_subscription(actions: &[GenMenuAction<'_>]) -> String {
     out.push_str(
         "                _ => None,\n            \
          }\n        \
-         })\n    }\n\n",
+         })",
     );
     out
 }
@@ -1144,6 +1625,9 @@ fn gen_parent_index(gen: &[GenControl<'_>], g: &GenControl<'_>) -> Option<usize>
 fn gen_children_map(gen: &[GenControl<'_>]) -> std::collections::HashMap<String, Vec<usize>> {
     let mut map: std::collections::HashMap<String, Vec<usize>> = Default::default();
     for (index, g) in gen.iter().enumerate() {
+        if g.control.kind.is_non_visual() {
+            continue;
+        }
         if let Some(parent) = gen_parent_index(gen, g) {
             map.entry(gen[parent].control.id.clone())
                 .or_default()
@@ -1330,6 +1814,9 @@ fn font_emits(kind: ControlKind) -> bool {
             | ControlKind::ScrollArea
             | ControlKind::Tabs
             | ControlKind::RadioGroup
+            | ControlKind::TextArea
+            | ControlKind::ColorButton
+            | ControlKind::StatusBar
     )
 }
 
@@ -1356,6 +1843,53 @@ fn wrap_appearance(c: &Control, widget: String) -> String {
          .height(Length::Fill)\n                    \
          .class(cosmic::theme::Container::custom(|_| cosmic::iced::widget::container::Style {{ {background}{text_color}..Default::default() }}))"
     )
+}
+
+/// Extra-variant name by suffix (`Picked`, `Toggle`, …)
+/// for batch-1 companion messages.
+fn extra_variant<'a>(g: &'a GenControl<'_>, suffix: &str) -> &'a str {
+    g.extra_variants
+        .iter()
+        .find(|(name, _)| name.ends_with(suffix))
+        .map(|(name, _)| name.as_str())
+        .unwrap_or_default()
+}
+
+/// `.size(..).font(..)` suffix for a `text_editor`, whose
+/// builder takes size/font directly (unlike the other
+/// libcosmic inputs). Fg has no editor hook — the
+/// container wrap paints bg, and an authored fg is
+/// flagged by the caller.
+fn editor_font_suffix(form: &Form, c: &Control) -> String {
+    let font = form.effective_font(c);
+    let mut out = String::new();
+    if font.size > 0 {
+        out.push_str(&format!("\n                    .size({}.0)", font.size));
+    }
+    if !font.family.trim().is_empty() || font.bold || font.italic {
+        let family = if font.family.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "family: cosmic::iced::font::Family::Name({:?}), ",
+                font.family.trim()
+            )
+        };
+        let weight = if font.bold {
+            "weight: cosmic::iced::font::Weight::Bold, "
+        } else {
+            ""
+        };
+        let style = if font.italic {
+            "style: cosmic::iced::font::Style::Italic, "
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "\n                    .font(cosmic::iced::Font {{ {family}{weight}{style}..cosmic::font::default() }})"
+        ));
+    }
+    out
 }
 
 /// The widget expression for one control. A Panel/Frame/
@@ -1653,6 +2187,261 @@ fn gen_widget_expr(
              .height(Length::Fill)",
             text_style_suffix(form, c)
         ),
+        ControlKind::TextArea => {
+            let action = if c.enabled {
+                format!("\n                    .on_action(Message::{variant})")
+            } else {
+                // No on_action: the editor is read-only.
+                String::new()
+            };
+            format!(
+                "widget::text_editor::text_editor(&self.{field})\n                    \
+                 .placeholder({:?}){action}{}\n                    \
+                 .height(Length::Fill)",
+                c.placeholder,
+                editor_font_suffix(form, c)
+            )
+        }
+        ControlKind::Timer => {
+            // Never layered (view skips non-visual kinds);
+            // this arm only keeps the match total for a
+            // hand-edited form that embeds a Timer.
+            "widget::container(widget::text(\"\"))".to_string()
+        }
+        ControlKind::DateBox => {
+            let calendar = &g.extra_fields[0].0;
+            let open = &g.extra_fields[1].0;
+            let picked = extra_variant(g, "Picked");
+            let toggle = extra_variant(g, "Toggle");
+            let close = extra_variant(g, "Close");
+            let prev = extra_variant(g, "Prev");
+            let next = extra_variant(g, "Next");
+            let input = if c.enabled {
+                format!("\n                        .on_input(Message::{variant})")
+            } else {
+                String::new()
+            };
+            let press = if c.enabled {
+                format!("\n                        .on_press(Message::{toggle})")
+            } else {
+                String::new()
+            };
+            // libcosmic does not re-export jiff's Weekday,
+            // so Monday is derived from the visible date's
+            // own offset (documented jiff API) instead of
+            // naming the type.
+            format!(
+                "if self.{open} {{\n                        \
+                 Element::from(\n                            \
+                 widget::popover(\n                                \
+                 widget::row(vec![\n                                    \
+                 widget::text_input(\"YYYY-MM-DD\", &self.{field}){input}\n                                        \
+                 .width(Length::Fill)\n                                        \
+                 .into(),\n                                    \
+                 widget::button::standard(\"Calendar\"){press}.into(),\n                                \
+                 ])\n                                \
+                 .spacing(4),\n                            \
+                 )\n                            \
+                 .popup(widget::container({{\n                                \
+                 let mut day = self.{calendar}.visible;\n                                \
+                 for _ in 0..7 {{\n                                    \
+                 if day.weekday().to_monday_zero_offset() == 0 {{ break; }}\n                                    \
+                 day = day.tomorrow().unwrap_or(day);\n                                \
+                 }}\n                                \
+                 widget::calendar::calendar(\n                                    \
+                 &self.{calendar},\n                                    \
+                 |date| Message::{picked}(date.to_string()),\n                                    \
+                 || Message::{prev},\n                                    \
+                 || Message::{next},\n                                    \
+                 day.weekday(),\n                                \
+                 )\n                            \
+                 }})\n                            \
+                 .padding(8))\n                            \
+                 .on_close(Message::{close})\n                            \
+                 .position(widget::popover::Position::Bottom),\n                        \
+                 )\n                    \
+                 }} else {{\n                        \
+                 Element::from(\n                            \
+                 widget::row(vec![\n                                \
+                 widget::text_input(\"YYYY-MM-DD\", &self.{field}){input}\n                                    \
+                 .width(Length::Fill)\n                                    \
+                 .into(),\n                                \
+                 widget::button::standard(\"Calendar\"){press}.into(),\n                            \
+                 ])\n                            \
+                 .spacing(4),\n                        \
+                 )\n                    \
+                 }}"
+            )
+        }
+        ControlKind::ColorButton => {
+            let suffix = text_style_suffix(form, c);
+            if c.enabled {
+                format!(
+                    "if self.{field}.get_is_active() {{\n                        \
+                     Element::from(\n                            \
+                     widget::popover(\n                                \
+                     widget::row(vec![\n                                    \
+                     self.{field}.picker_button(Message::{variant}, None).into(),\n                                    \
+                     widget::text({text}){suffix}.into(),\n                                \
+                     ])\n                                \
+                     .spacing(6)\n                                \
+                     .align_y(cosmic::iced::Alignment::Center),\n                            \
+                     )\n                            \
+                     .popup(\n                                \
+                     self.{field}\n                                    \
+                     .builder(Message::{variant})\n                                    \
+                     .build(\"Recent colours\", \"Copy\", \"Copied\"),\n                            \
+                     )\n                            \
+                     .on_close(Message::{variant}(\n                                \
+                     cosmic::widget::color_picker::ColorPickerUpdate::Cancel,\n                            \
+                     ))\n                            \
+                     .position(widget::popover::Position::Bottom),\n                        \
+                     )\n                    \
+                     }} else {{\n                        \
+                     Element::from(\n                            \
+                     widget::row(vec![\n                                \
+                     self.{field}.picker_button(Message::{variant}, None).into(),\n                                \
+                     widget::text({text}){suffix}.into(),\n                            \
+                     ])\n                            \
+                     .spacing(6)\n                            \
+                     .align_y(cosmic::iced::Alignment::Center),\n                        \
+                     )\n                    \
+                     }}"
+                )
+            } else {
+                format!(
+                    "widget::row(vec![\n                        \
+                     widget::color_picker::color_button(\n                            \
+                     None,\n                            \
+                     self.{field}.get_applied_color(),\n                            \
+                     Length::Fixed(32.0),\n                        \
+                     )\n                        \
+                     .into(),\n                        \
+                     widget::text({text}){suffix}.into(),\n                    \
+                     ])\n                    \
+                     .spacing(6)\n                    \
+                     .align_y(cosmic::iced::Alignment::Center)"
+                )
+            }
+        }
+        ControlKind::FileChooser => {
+            let click = extra_variant(g, "Click");
+            let press = if c.enabled {
+                format!("\n                        .on_press(Message::{click})")
+            } else {
+                String::new()
+            };
+            format!(
+                "widget::row(vec![\n                        \
+                 widget::button::standard({text}){press}.into(),\n                        \
+                 widget::text(if self.{field}.is_empty() {{\n                            \
+                 \"(no file chosen)\".to_string()\n                        \
+                 }} else {{\n                            \
+                 self.{field}.clone()\n                        \
+                 }})\n                        \
+                 .into(),\n                    \
+                 ])\n                    \
+                 .spacing(6)\n                    \
+                 .align_y(cosmic::iced::Alignment::Center)"
+            )
+        }
+        ControlKind::MenuButton => {
+            let entries = c
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    format!(
+                        "widget::menu::Item::Entry(\n                                \
+                         widget::menu::Entry::new({item:?}, MenuButtonAction::{variant}Item{i})\
+                         .enabled({}),\n                            \
+                         )",
+                        c.enabled
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",\n                            ");
+            format!(
+                "widget::menu::bar(vec![widget::menu::Tree::with_children(\n                        \
+                 widget::RcElementWrapper::new(Element::from(widget::menu::root({text}))),\n                        \
+                 widget::menu::items::<MenuButtonAction, &'static str, Message>(\n                            \
+                 &menu_button_binds,\n                            \
+                 vec![{entries}],\n                        \
+                 ),\n                    \
+                 )])\n                    \
+                 .item_height(widget::menu::ItemHeight::Dynamic(36))\n                    \
+                 .item_width(widget::menu::ItemWidth::Uniform(220))\n                    \
+                 .spacing(1.0)"
+            )
+        }
+        ControlKind::Toolbar => {
+            if c.items.is_empty() {
+                "widget::container(widget::text(\"(no toolbar items)\"))\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)"
+                    .to_string()
+            } else {
+                let buttons = c
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let press = if c.enabled {
+                            format!("\n                                .on_press(Message::{variant}({i}))")
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "widget::button::standard({item:?}){press}\n                                \
+                             .into()"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",\n                            ");
+                format!(
+                    "widget::row(vec![{buttons}])\n                    \
+                     .spacing(4)\n                    \
+                     .align_y(cosmic::iced::Alignment::Center)"
+                )
+            }
+        }
+        ControlKind::StatusBar => format!(
+            "widget::container(\n                        \
+             widget::column(vec![\n                            \
+             widget::divider::horizontal::default().into(),\n                            \
+             widget::text({text}){}.into(),\n                        \
+             ])\n                        \
+             .spacing(2),\n                    \
+             )\n                    \
+             .padding([2, 8])\n                    \
+             .width(Length::Fill)\n                    \
+             .height(Length::Fill)",
+            text_style_suffix(form, c)
+        ),
+        ControlKind::PasswordBox => {
+            let visible = &g.extra_fields[0].0;
+            let visibility = extra_variant(g, "Visibility");
+            let input = if c.enabled {
+                format!("\n                    .on_input(Message::{variant})")
+            } else {
+                String::new()
+            };
+            let toggle = if c.enabled {
+                format!("Some(Message::{visibility})")
+            } else {
+                "None".to_string()
+            };
+            format!(
+                "widget::text_input::secure_input(\n                        \
+                 {:?},\n                        \
+                 &self.{field},\n                        \
+                 {toggle},\n                        \
+                 !self.{visible},\n                    \
+                 ){input}\n                    \
+                 .width(Length::Fill)",
+                c.placeholder
+            )
+        }
     };
     let child_indices: Vec<usize> = children
         .get(&c.id)
@@ -1791,8 +2580,9 @@ mod tests {
         assert!(out.contains("fn button1_click()"));
     }
 
-    /// A form with EVERY toolbox control (the v1 set plus the
-    /// thirteen from the toolbox expansion), as the
+    /// A form with EVERY toolbox control (the v1 set, the
+    /// thirteen from the toolbox expansion, and the nine
+    /// from toolbox batch 1), as the
     /// live-compile test and the parse tests use it. The first
     /// six keep their historical positions/names — older
     /// assertions name them and their coordinates.
@@ -1818,6 +2608,15 @@ mod tests {
             ControlKind::Tabs,
             ControlKind::ScrollArea,
             ControlKind::Frame,
+            ControlKind::TextArea,
+            ControlKind::Timer,
+            ControlKind::DateBox,
+            ControlKind::ColorButton,
+            ControlKind::FileChooser,
+            ControlKind::MenuButton,
+            ControlKind::Toolbar,
+            ControlKind::StatusBar,
+            ControlKind::PasswordBox,
         ]
         .iter()
         .enumerate()
@@ -1862,6 +2661,15 @@ mod tests {
             "Tabs1",
             "ScrollArea1",
             "Frame1",
+            "TextArea1",
+            "Timer1",
+            "DateBox1",
+            "ColorButton1",
+            "FileChooser1",
+            "MenuButton1",
+            "Toolbar1",
+            "StatusBar1",
+            "PasswordBox1",
         ] {
             assert!(code.contains(name), "{name} missing:\n{code}");
         }
@@ -1919,6 +2727,173 @@ mod tests {
         assert!(
             code.contains(GENERATED_PROGRAM_MARKER),
             "marker missing:\n{code}"
+        );
+    }
+
+    #[test]
+    fn toolbox_batch1_codegen_is_honest_and_wired() {
+        let mut form = Form::new("FMain", 900, 700);
+        for (i, kind) in [
+            ControlKind::TextArea,
+            ControlKind::Timer,
+            ControlKind::DateBox,
+            ControlKind::ColorButton,
+            ControlKind::FileChooser,
+            ControlKind::MenuButton,
+            ControlKind::Toolbar,
+            ControlKind::StatusBar,
+            ControlKind::PasswordBox,
+        ]
+        .iter()
+        .enumerate()
+        {
+            form.add_control(*kind, 10, 10 + i as i32 * 60);
+        }
+        // Authored values that must reach the program.
+        form.controls[0].text = "Dear diary".into();
+        form.controls[1].interval_ms = 250;
+        form.controls[2].text = "2026-12-15".into();
+        form.controls[3].color = "#CF7DFF".into();
+        form.controls[4].filter = "*.png, jpg".into();
+        form.controls[4].path = "/tmp/initial.png".into();
+        let code = form_to_rust_code(&form);
+        syn::parse_str::<syn::File>(&code).expect("generated program must parse");
+        // TextArea: real text_editor over Content state.
+        assert!(
+            code.contains("text_editor::Content<cosmic::Renderer>"),
+            "{code}"
+        );
+        assert!(
+            code.contains("Content::with_text(\"Dear diary\")"),
+            "{code}"
+        );
+        assert!(
+            code.contains("widget::text_editor::text_editor(&self.text_area1)"),
+            "{code}"
+        );
+        assert!(code.contains("fn text_area1_change(value: &str)"), "{code}");
+        // Timer: subscription tick, no view layer.
+        assert!(
+            code.contains("time::every(std::time::Duration::from_millis(250))"),
+            "{code}"
+        );
+        assert!(code.contains("Message::Timer1Timer"), "{code}");
+        assert!(code.contains("fn timer1_timer()"), "{code}");
+        assert!(code.contains("non-visual — ticks every 250 ms"), "{code}");
+        // DateBox: calendar popover + authored date init.
+        assert!(code.contains("widget::calendar::calendar("), "{code}");
+        assert!(code.contains(".year(2026).month(12).day(15)"), "{code}");
+        assert!(code.contains("fn date_box1_change(value: &str)"), "{code}");
+        assert!(code.contains("fn set_calendar_date("), "{code}");
+        // ColorButton: real picker model + applied hex.
+        assert!(
+            code.contains("ColorPickerModel::new(\"Hex\", \"RGB\""),
+            "{code}"
+        );
+        assert!(
+            code.contains("picker_button(Message::ColorButton1Change, None)"),
+            "{code}"
+        );
+        assert!(
+            code.contains(".builder(Message::ColorButton1Change)"),
+            "{code}"
+        );
+        assert!(
+            code.contains("fn color_button1_change(value: &str)"),
+            "{code}"
+        );
+        // FileChooser: portal dialog + filter globs + path.
+        assert!(code.contains("file_chooser::open::Dialog::new()"), "{code}");
+        assert!(code.contains(".glob(\"*.png\").glob(\"*.jpg\")"), "{code}");
+        assert!(code.contains("open_file().await"), "{code}");
+        assert!(code.contains("\"/tmp/initial.png\".to_string()"), "{code}");
+        assert!(
+            code.contains("fn file_chooser1_change(value: &str)"),
+            "{code}"
+        );
+        // MenuButton: native menu widget + action mapping.
+        assert!(code.contains("enum MenuButtonAction"), "{code}");
+        assert!(
+            code.contains(
+                "MenuButtonAction::MenuButton1ClickItem0 => Message::MenuButton1Click(0)"
+            ),
+            "{code}"
+        );
+        assert!(
+            code.contains("fn menu_button1_click(selected: usize)"),
+            "{code}"
+        );
+        // Toolbar / StatusBar / PasswordBox.
+        assert!(code.contains("Message::Toolbar1Click(0)"), "{code}");
+        assert!(
+            code.contains("fn toolbar1_click(selected: usize)"),
+            "{code}"
+        );
+        assert!(code.contains("widget::text(\"Ready\")"), "{code}");
+        assert!(code.contains("widget::text_input::secure_input("), "{code}");
+        assert!(
+            code.contains("fn password_box1_change(value: &str)"),
+            "{code}"
+        );
+        // The password stub must not print the value.
+        assert!(code.contains("changed (password hidden)"), "{code}");
+        assert!(!code.contains("PasswordBox1 changed: {}"), "{code}");
+        // Handler stubs for the UI module include batch 1.
+        let stubs: Vec<String> = form_handler_stubs(&form)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        for name in [
+            "text_area1_change",
+            "timer1_timer",
+            "date_box1_change",
+            "color_button1_change",
+            "file_chooser1_change",
+            "menu_button1_click",
+            "toolbar1_click",
+            "password_box1_change",
+        ] {
+            assert!(
+                stubs.iter().any(|n| n == name),
+                "{name} stub missing: {stubs:?}"
+            );
+        }
+        assert!(
+            !stubs.iter().any(|n| n == "status_bar1_click"),
+            "StatusBar is display-only like Label: {stubs:?}"
+        );
+        // UI module parses too (handlers in crate root).
+        let module = form_to_ui_module(&form);
+        syn::parse_str::<syn::File>(&module).expect("ui module must parse");
+        assert!(module.contains("crate::timer1_timer()"), "{module}");
+    }
+
+    #[test]
+    fn batch1_disabled_and_empty_states_are_flagged_not_faked() {
+        let mut form = Form::new("FMain", 640, 480);
+        let timer = form.add_control(ControlKind::Timer, 10, 10).id.clone();
+        form.control_mut(&timer).unwrap().enabled = false;
+        // Hidden timer still ticks (non-visual); disabled does not.
+        form.control_mut(&timer).unwrap().visible = false;
+        let toolbar = form.add_control(ControlKind::Toolbar, 10, 60).id.clone();
+        form.control_mut(&toolbar).unwrap().items.clear();
+        let date = form.add_control(ControlKind::DateBox, 10, 120).id.clone();
+        form.control_mut(&date).unwrap().text = "next Tuesday".into();
+        let code = form_to_rust_code(&form);
+        syn::parse_str::<syn::File>(&code).expect("generated program must parse");
+        assert!(
+            !code.contains("time::every"),
+            "disabled timer must not tick:\n{code}"
+        );
+        assert!(code.contains("NOTE: Timer `Timer1` is disabled"), "{code}");
+        assert!(code.contains("(no toolbar items)"), "{code}");
+        assert!(code.contains("no valid authored YYYY-MM-DD date"), "{code}");
+        // Re-enable: hidden timer ticks again.
+        form.control_mut(&timer).unwrap().enabled = true;
+        let code = form_to_rust_code(&form);
+        assert!(
+            code.contains("time::every"),
+            "hidden timer must tick:\n{code}"
         );
     }
 
@@ -2032,7 +3007,9 @@ mod tests {
         // No menus -> no menu machinery at all.
         let plain = form_to_rust_code(&full_form());
         assert!(!plain.contains("header_start"), "{plain}");
-        assert!(!plain.contains("MenuAction"), "{plain}");
+        // (MenuButtonAction from full_form's MenuButton is
+        // fine; the header-menu enum must not appear.)
+        assert!(!plain.contains("enum MenuAction"), "{plain}");
     }
 
     #[test]
@@ -2300,6 +3277,56 @@ mod tests {
         let page_two = form.add_control(ControlKind::TextBox, 340, 330).id.clone();
         form.embed(&page_one, &tabs, 0).unwrap();
         form.embed(&page_two, &tabs, 1).unwrap();
+        // Toolbox batch 1 (Tier 2 Stage 5): full_form already
+        // carries all nine; author values that exercise the
+        // calendar init, portal filter and picker colour, add
+        // a disabled second timer, and embed a MenuButton +
+        // Toolbar in a panel so the menu bar / row compile
+        // inside a container stack too.
+        for control in &mut form.controls {
+            match control.kind {
+                ControlKind::DateBox => control.text = "2026-12-15".into(),
+                ControlKind::ColorButton => control.color = "#CF7DFF".into(),
+                ControlKind::FileChooser => {
+                    control.filter = "*.png, jpg".into();
+                    control.path = "/tmp/initial.png".into();
+                }
+                ControlKind::TextArea => control.text = "Dear diary\nline two".into(),
+                _ => {}
+            }
+        }
+        let off_timer = form.add_control(ControlKind::Timer, 500, 420).id.clone();
+        form.control_mut(&off_timer).unwrap().enabled = false;
+        // Disabled batch-1 set: the unwired widget paths
+        // (read-only editor, plain colour swatch, entry
+        // .enabled(false)…) must compile too.
+        for (i, kind) in [
+            ControlKind::TextArea,
+            ControlKind::DateBox,
+            ControlKind::ColorButton,
+            ControlKind::FileChooser,
+            ControlKind::MenuButton,
+            ControlKind::Toolbar,
+            ControlKind::StatusBar,
+            ControlKind::PasswordBox,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = form
+                .add_control(*kind, 10 + (i as i32 % 3) * 210, 440 + (i as i32 / 3) * 50)
+                .id
+                .clone();
+            form.control_mut(&id).unwrap().enabled = false;
+        }
+        let bar_panel = form.add_control(ControlKind::Panel, 350, 380).id.clone();
+        let embedded_menu = form
+            .add_control(ControlKind::MenuButton, 360, 390)
+            .id
+            .clone();
+        let embedded_toolbar = form.add_control(ControlKind::Toolbar, 360, 430).id.clone();
+        form.embed(&embedded_menu, &bar_panel, 0).unwrap();
+        form.embed(&embedded_toolbar, &bar_panel, 0).unwrap();
         let program = form_to_rust_code(&form);
 
         let leaf = |id: &str, kind: WidgetKind| WidgetNode {

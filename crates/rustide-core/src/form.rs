@@ -28,6 +28,16 @@ pub enum ControlKind {
     Tabs,
     ScrollArea,
     Frame,
+    // Toolbox batch 1 (Tier 2 Stage 5, 2026-12-15).
+    TextArea,
+    Timer,
+    DateBox,
+    ColorButton,
+    FileChooser,
+    MenuButton,
+    Toolbar,
+    StatusBar,
+    PasswordBox,
 }
 
 impl ControlKind {
@@ -53,6 +63,16 @@ impl ControlKind {
             ControlKind::Tabs => (320, 200),
             ControlKind::ScrollArea => (240, 180),
             ControlKind::Frame => (240, 180),
+            ControlKind::TextArea => (240, 120),
+            // Non-visual: the chip size is designer-only.
+            ControlKind::Timer => (120, 36),
+            ControlKind::DateBox => (200, 36),
+            ControlKind::ColorButton => (160, 36),
+            ControlKind::FileChooser => (260, 36),
+            ControlKind::MenuButton => (140, 36),
+            ControlKind::Toolbar => (320, 40),
+            ControlKind::StatusBar => (320, 28),
+            ControlKind::PasswordBox => (180, 32),
         }
     }
 
@@ -78,21 +98,47 @@ impl ControlKind {
             ControlKind::Tabs => "",
             ControlKind::ScrollArea => "Scroll area content\nLine two\nLine three\nLine four\nLine five\nLine six\nLine seven\nLine eight",
             ControlKind::Frame => "Frame",
+            ControlKind::TextArea => "",
+            ControlKind::Timer => "",
+            // Empty date = generated calendar opens on today.
+            ControlKind::DateBox => "",
+            ControlKind::ColorButton => "Colour",
+            ControlKind::FileChooser => "Choose file…",
+            ControlKind::MenuButton => "Menu",
+            ControlKind::Toolbar => "",
+            ControlKind::StatusBar => "Ready",
+            // Never an authored initial password.
+            ControlKind::PasswordBox => "",
+        }
+    }
+
+    /// Default placeholder for a fresh control of this kind
+    /// (TextArea / PasswordBox; empty for the rest).
+    pub fn default_placeholder(self) -> &'static str {
+        match self {
+            ControlKind::TextArea => "Type here…",
+            ControlKind::PasswordBox => "Password",
+            _ => "",
         }
     }
 
     /// Every toolbox kind, in toolbox order (grouped by
     /// [`ControlKind::category`]).
-    pub const ALL: [ControlKind; 19] = [
+    pub const ALL: [ControlKind; 28] = [
         ControlKind::Button,
         ControlKind::Label,
         ControlKind::TextBox,
         ControlKind::SearchBox,
+        ControlKind::TextArea,
+        ControlKind::PasswordBox,
+        ControlKind::DateBox,
+        ControlKind::FileChooser,
         ControlKind::CheckBox,
         ControlKind::Toggler,
         ControlKind::RadioGroup,
         ControlKind::Dropdown,
         ControlKind::ListBox,
+        ControlKind::ColorButton,
         ControlKind::Slider,
         ControlKind::SpinBox,
         ControlKind::ProgressBar,
@@ -103,18 +149,28 @@ impl ControlKind {
         ControlKind::Frame,
         ControlKind::ScrollArea,
         ControlKind::Tabs,
+        ControlKind::MenuButton,
+        ControlKind::Toolbar,
+        ControlKind::StatusBar,
+        ControlKind::Timer,
     ];
 
     /// Toolbox category header this kind sits under.
     pub fn category(self) -> &'static str {
         match self {
             ControlKind::Button | ControlKind::Label => "Basic",
-            ControlKind::TextBox | ControlKind::SearchBox => "Input",
+            ControlKind::TextBox
+            | ControlKind::SearchBox
+            | ControlKind::TextArea
+            | ControlKind::PasswordBox
+            | ControlKind::DateBox
+            | ControlKind::FileChooser => "Input",
             ControlKind::CheckBox
             | ControlKind::Toggler
             | ControlKind::RadioGroup
             | ControlKind::Dropdown
-            | ControlKind::ListBox => "Choice",
+            | ControlKind::ListBox
+            | ControlKind::ColorButton => "Choice",
             ControlKind::Slider | ControlKind::SpinBox => "Numeric",
             ControlKind::ProgressBar | ControlKind::Spinner => "Status",
             ControlKind::Image | ControlKind::Divider => "Display",
@@ -122,11 +178,15 @@ impl ControlKind {
             | ControlKind::Frame
             | ControlKind::ScrollArea
             | ControlKind::Tabs => "Containers",
+            ControlKind::MenuButton | ControlKind::Toolbar | ControlKind::StatusBar => {
+                "Bars & Menus"
+            }
+            ControlKind::Timer => "Non-visual",
         }
     }
 
     /// Small glyph shown before the toolbox label, so the
-    /// nineteen items scan by shape as well as by name.
+    /// items scan by shape as well as by name.
     pub fn glyph(self) -> &'static str {
         match self {
             ControlKind::Button => "▭",
@@ -148,6 +208,15 @@ impl ControlKind {
             ControlKind::Frame => "⊞",
             ControlKind::ScrollArea => "⇕",
             ControlKind::Tabs => "▤",
+            ControlKind::TextArea => "≣",
+            ControlKind::Timer => "◷",
+            ControlKind::DateBox => "▦",
+            ControlKind::ColorButton => "●",
+            ControlKind::FileChooser => "⇪",
+            ControlKind::MenuButton => "☰▾",
+            ControlKind::Toolbar => "⊟",
+            ControlKind::StatusBar => "▁",
+            ControlKind::PasswordBox => "•••",
         }
     }
 
@@ -159,6 +228,8 @@ impl ControlKind {
                 vec!["One".into(), "Two".into(), "Three".into()]
             }
             ControlKind::Tabs => vec!["First".into(), "Second".into()],
+            ControlKind::MenuButton => vec!["One".into(), "Two".into(), "Three".into()],
+            ControlKind::Toolbar => vec!["New".into(), "Open".into(), "Save".into()],
             _ => Vec::new(),
         }
     }
@@ -171,7 +242,17 @@ impl ControlKind {
                 | ControlKind::RadioGroup
                 | ControlKind::ListBox
                 | ControlKind::Tabs
+                | ControlKind::MenuButton
+                | ControlKind::Toolbar
         )
+    }
+
+    /// Whether this kind is non-visual at runtime (Timer):
+    /// the canvas chip is designer-only, generated code
+    /// wires behaviour (a subscription) with no view layer,
+    /// and it cannot be embedded in a container.
+    pub fn is_non_visual(self) -> bool {
+        matches!(self, ControlKind::Timer)
     }
 
     /// Whether this kind can hold child controls (Tier 2
@@ -196,7 +277,15 @@ impl ControlKind {
 
     /// Whether this kind carries a selected-item index.
     pub fn has_selected(self) -> bool {
-        self.has_items()
+        // MenuButton / Toolbar carry items but no selected
+        // index — their Click handler receives the index.
+        matches!(
+            self,
+            ControlKind::Dropdown
+                | ControlKind::RadioGroup
+                | ControlKind::ListBox
+                | ControlKind::Tabs
+        )
     }
 
     /// Whether this kind shows authored text whose font the
@@ -213,6 +302,7 @@ impl ControlKind {
                 | ControlKind::Spinner
                 | ControlKind::Image
                 | ControlKind::Divider
+                | ControlKind::Timer
         )
     }
 
@@ -238,6 +328,15 @@ impl ControlKind {
             ControlKind::Tabs => "Tabs",
             ControlKind::ScrollArea => "ScrollArea",
             ControlKind::Frame => "Frame",
+            ControlKind::TextArea => "TextArea",
+            ControlKind::Timer => "Timer",
+            ControlKind::DateBox => "DateBox",
+            ControlKind::ColorButton => "ColorButton",
+            ControlKind::FileChooser => "FileChooser",
+            ControlKind::MenuButton => "MenuButton",
+            ControlKind::Toolbar => "Toolbar",
+            ControlKind::StatusBar => "StatusBar",
+            ControlKind::PasswordBox => "PasswordBox",
         }
     }
 
@@ -266,6 +365,15 @@ impl ControlKind {
             }
             ControlKind::ProgressBar | ControlKind::Spinner | ControlKind::Divider => &["Click"],
             ControlKind::Image => &["Click", "MouseEnter", "MouseLeave"],
+            ControlKind::TextArea | ControlKind::PasswordBox => {
+                &["Change", "Activate", "KeyPress", "GotFocus", "LostFocus"]
+            }
+            ControlKind::Timer => &["Timer"],
+            ControlKind::DateBox => &["Change", "Click", "GotFocus", "LostFocus"],
+            ControlKind::ColorButton | ControlKind::FileChooser => &["Change", "Click"],
+            ControlKind::MenuButton | ControlKind::Toolbar | ControlKind::StatusBar => {
+                &["Click", "MouseEnter", "MouseLeave"]
+            }
         }
     }
 }
@@ -362,6 +470,26 @@ pub struct Control {
     pub font_bold: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub font_italic: bool,
+    /// Toolbox batch 1 (Tier 2 Stage 5): placeholder text
+    /// (TextArea / PasswordBox). Skip-when-empty so older
+    /// `.form.json` files re-save without churn.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub placeholder: String,
+    /// Chosen colour as `#RRGGBB` (ColorButton only; empty
+    /// for other kinds). Distinct from `bg`, which styles
+    /// the control chrome.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
+    /// File filter (FileChooser only): comma/space separated
+    /// globs or extensions, e.g. `*.png, *.jpg` or `png jpg`.
+    /// Empty means any file. See [`filter_globs`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub filter: String,
+    /// Tick interval in milliseconds (Timer only; 0 in a
+    /// hand-edited/older file means the 1000 ms default —
+    /// see [`Control::effective_interval_ms`]).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub interval_ms: u32,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -466,6 +594,25 @@ impl Control {
             font_size: 0,
             font_bold: false,
             font_italic: false,
+            placeholder: kind.default_placeholder().to_string(),
+            color: if kind == ControlKind::ColorButton {
+                "#3E88FF".to_string()
+            } else {
+                String::new()
+            },
+            filter: String::new(),
+            interval_ms: if kind == ControlKind::Timer { 1000 } else { 0 },
+        }
+    }
+
+    /// Timer interval actually generated: 0 (older or
+    /// hand-edited file) means 1000 ms, anything under
+    /// 10 ms clamps to 10 ms so a typo cannot spin a core.
+    pub fn effective_interval_ms(&self) -> u32 {
+        if self.interval_ms == 0 {
+            1000
+        } else {
+            self.interval_ms.max(10)
         }
     }
 
@@ -500,9 +647,12 @@ impl Control {
 pub fn default_bg(kind: ControlKind) -> String {
     match kind {
         ControlKind::Button => "#3E88FF".to_string(),
-        ControlKind::Panel | ControlKind::Frame | ControlKind::ScrollArea | ControlKind::Tabs => {
-            "#2E2E2E".to_string()
-        }
+        ControlKind::Panel
+        | ControlKind::Frame
+        | ControlKind::ScrollArea
+        | ControlKind::Tabs
+        | ControlKind::Toolbar
+        | ControlKind::StatusBar => "#2E2E2E".to_string(),
         ControlKind::Slider | ControlKind::ProgressBar => "#A1C0EB".to_string(),
         _ => "#4A4A4A".to_string(),
     }
@@ -524,6 +674,62 @@ pub fn parse_items(text: &str) -> Vec<String> {
 /// Inverse of [`parse_items`] for display in the field.
 pub fn format_items(items: &[String]) -> String {
     items.join(" | ")
+}
+
+/// Parse an authored DateBox date, strictly `YYYY-MM-DD`
+/// with a real calendar day (leap years honoured).
+/// `None` for anything else — empty, free text, or an
+/// impossible day like 2026-02-29. Shared by Properties
+/// (the warning), canvas and codegen (the calendar's
+/// initial month) so the three cannot drift.
+pub fn parse_iso_date(text: &str) -> Option<(i32, u32, u32)> {
+    let mut parts = text.trim().split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    if day == 0 || day > days {
+        return None;
+    }
+    // Strict shape: 4-digit year, 2-digit month/day, so
+    // `2026-1-5` is flagged in Properties instead of
+    // silently differing from what the calendar emits.
+    let trimmed = text.trim();
+    if trimmed.len() != 10 {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+/// FileChooser filter text -> portal glob patterns.
+/// Accepts `*.png, *.jpg`, `png jpg`, `.png;.jpg` alike:
+/// a bare extension becomes `*.ext`, a pattern containing
+/// `*` passes through. Empty/invalid entries are dropped;
+/// an empty result means "any file".
+pub fn filter_globs(filter: &str) -> Vec<String> {
+    filter
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            if entry.contains('*') {
+                entry.to_string()
+            } else if let Some(ext) = entry.strip_prefix('.') {
+                format!("*.{ext}")
+            } else {
+                format!("*.{entry}")
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------
@@ -1616,6 +1822,12 @@ impl Form {
                 parent_control.kind.label()
             ));
         }
+        if child_control.kind.is_non_visual() {
+            return Err(format!(
+                "{} is a Timer — non-visual controls live on the form and cannot be embedded",
+                child_control.name
+            ));
+        }
         if self.is_descendant_of(parent, child) {
             return Err(format!(
                 "{} is inside {} — a container cannot be embedded into its own child",
@@ -2102,6 +2314,12 @@ impl Form {
             if c.w == 0 || c.h == 0 {
                 errors.push(format!("control '{}' has zero size", c.name));
             }
+            if c.kind.is_non_visual() && c.parent.is_some() {
+                errors.push(format!(
+                    "control '{}' is a Timer — non-visual controls cannot be embedded",
+                    c.name
+                ));
+            }
             if let Some(parent_id) = &c.parent {
                 match self.control(parent_id) {
                     None => errors.push(format!(
@@ -2395,8 +2613,8 @@ mod tests {
     }
 
     #[test]
-    fn toolbox_has_all_nineteen_kinds_grouped() {
-        assert_eq!(ControlKind::ALL.len(), 19);
+    fn toolbox_has_all_twenty_eight_kinds_grouped() {
+        assert_eq!(ControlKind::ALL.len(), 28);
         let mut seen = std::collections::HashSet::new();
         for kind in ControlKind::ALL {
             assert!(seen.insert(kind.label()), "duplicate {}", kind.label());
@@ -2420,7 +2638,9 @@ mod tests {
                 "Numeric",
                 "Status",
                 "Display",
-                "Containers"
+                "Containers",
+                "Bars & Menus",
+                "Non-visual"
             ]
         );
     }
@@ -2437,6 +2657,129 @@ mod tests {
         assert_eq!(tabs.items.len(), tabs.page_texts.len());
         let spin = Control::new("c4", ControlKind::SpinBox, "SpinBox1", 0, 0);
         assert_eq!((spin.min, spin.max, spin.step), (0.0, 100.0, 1.0));
+    }
+
+    #[test]
+    fn toolbox_batch1_defaults() {
+        let area = Control::new("c1", ControlKind::TextArea, "TextArea1", 0, 0);
+        assert_eq!((area.w, area.h), (240, 120));
+        assert_eq!(area.placeholder, "Type here…");
+        assert!(area.text.is_empty());
+        let timer = Control::new("c2", ControlKind::Timer, "Timer1", 0, 0);
+        assert_eq!(timer.interval_ms, 1000);
+        assert_eq!(timer.effective_interval_ms(), 1000);
+        assert!(timer.kind.is_non_visual());
+        assert!(!timer.kind.has_font());
+        let date = Control::new("c3", ControlKind::DateBox, "DateBox1", 0, 0);
+        assert!(date.text.is_empty(), "empty date = today at runtime");
+        let colour = Control::new("c4", ControlKind::ColorButton, "ColorButton1", 0, 0);
+        assert_eq!(colour.color, "#3E88FF");
+        assert_eq!(colour.text, "Colour");
+        let chooser = Control::new("c5", ControlKind::FileChooser, "FileChooser1", 0, 0);
+        assert_eq!(chooser.text, "Choose file…");
+        assert!(chooser.path.is_empty() && chooser.filter.is_empty());
+        let menu = Control::new("c6", ControlKind::MenuButton, "MenuButton1", 0, 0);
+        assert_eq!(menu.items, vec!["One", "Two", "Three"]);
+        assert!(menu.kind.has_items() && !menu.kind.has_selected());
+        let toolbar = Control::new("c7", ControlKind::Toolbar, "Toolbar1", 0, 0);
+        assert_eq!(toolbar.items, vec!["New", "Open", "Save"]);
+        let status = Control::new("c8", ControlKind::StatusBar, "StatusBar1", 0, 0);
+        assert_eq!(status.text, "Ready");
+        let password = Control::new("c9", ControlKind::PasswordBox, "PasswordBox1", 0, 0);
+        assert_eq!(password.placeholder, "Password");
+        assert!(password.text.is_empty(), "no authored initial password");
+        for kind in [
+            ControlKind::TextArea,
+            ControlKind::Timer,
+            ControlKind::DateBox,
+            ControlKind::ColorButton,
+            ControlKind::FileChooser,
+            ControlKind::MenuButton,
+            ControlKind::Toolbar,
+            ControlKind::StatusBar,
+            ControlKind::PasswordBox,
+        ] {
+            assert!(!kind.is_container(), "{kind:?} must not hold children");
+            assert!(!kind.events().is_empty(), "{kind:?} needs events");
+        }
+        assert_eq!(ControlKind::Timer.events(), &["Timer"]);
+        assert_eq!(ControlKind::TextArea.events()[0], "Change");
+        assert_eq!(ControlKind::MenuButton.events()[0], "Click");
+    }
+
+    #[test]
+    fn batch1_kinds_round_trip_and_old_json_loads() {
+        let mut form = Form::new("FMain", 800, 600);
+        for kind in ControlKind::ALL {
+            form.add_control(kind, 10, 10);
+        }
+        let json = form.to_json().unwrap();
+        let back = Form::from_json(&json).unwrap();
+        assert_eq!(back.controls.len(), 28);
+        for (a, b) in form.controls.iter().zip(&back.controls) {
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.placeholder, b.placeholder);
+            assert_eq!(a.color, b.color);
+            assert_eq!(a.interval_ms, b.interval_ms);
+        }
+        // A pre-batch form file (no placeholder/color/
+        // filter/interval keys) still loads.
+        let old = r##"{"name":"FMain","width":640,"height":480,"controls":[
+            {"id":"c1","kind":"Button","name":"Button1","text":"Go","x":1,"y":2,
+             "w":120,"h":36,"visible":true,"enabled":true,"bg":"#3E88FF","fg":"#FFFFFF"}
+        ],"next_id":2}"##;
+        let loaded = Form::from_json(old).unwrap();
+        assert_eq!(loaded.controls[0].placeholder, "");
+        assert_eq!(loaded.controls[0].interval_ms, 0);
+        // Untouched batch-1 defaults do not churn old files:
+        // a fresh Button serialises without the new keys.
+        let mut plain = Form::new("FMain", 640, 480);
+        plain.add_control(ControlKind::Button, 10, 10);
+        let json = plain.to_json().unwrap();
+        assert!(!json.contains("placeholder"), "{json}");
+        assert!(!json.contains("interval_ms"), "{json}");
+    }
+
+    #[test]
+    fn parse_iso_date_and_filter_globs() {
+        assert_eq!(parse_iso_date("2026-12-15"), Some((2026, 12, 15)));
+        assert_eq!(parse_iso_date("2024-02-29"), Some((2024, 2, 29)));
+        assert_eq!(parse_iso_date("2026-02-29"), None, "not a leap year");
+        assert_eq!(parse_iso_date("2026-13-01"), None);
+        assert_eq!(parse_iso_date("2026-1-5"), None, "strict shape");
+        assert_eq!(parse_iso_date(""), None);
+        assert_eq!(parse_iso_date("next Tuesday"), None);
+        assert_eq!(
+            filter_globs("*.png, *.jpg"),
+            vec!["*.png".to_string(), "*.jpg".to_string()]
+        );
+        assert_eq!(
+            filter_globs("png jpg;.gif"),
+            vec![
+                "*.png".to_string(),
+                "*.jpg".to_string(),
+                "*.gif".to_string()
+            ]
+        );
+        assert!(filter_globs("").is_empty());
+        assert!(filter_globs("  , ; ").is_empty());
+    }
+
+    #[test]
+    fn timer_cannot_embed_but_toolbar_can() {
+        let mut form = Form::new("FMain", 640, 480);
+        let panel = form.add_control(ControlKind::Panel, 10, 10).id.clone();
+        let timer = form.add_control(ControlKind::Timer, 20, 20).id.clone();
+        let err = form.embed(&timer, &panel, 0).unwrap_err();
+        assert!(err.contains("non-visual"), "{err}");
+        let toolbar = form.add_control(ControlKind::Toolbar, 20, 60).id.clone();
+        assert!(form.embed(&toolbar, &panel, 0).unwrap());
+        // Effective interval: 0 = default, tiny clamps.
+        let mut t = Control::new("cx", ControlKind::Timer, "Timer9", 0, 0);
+        t.interval_ms = 0;
+        assert_eq!(t.effective_interval_ms(), 1000);
+        t.interval_ms = 1;
+        assert_eq!(t.effective_interval_ms(), 10);
     }
 
     #[test]

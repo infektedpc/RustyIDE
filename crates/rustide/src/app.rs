@@ -54,8 +54,8 @@ use rustide_core::db::{
 };
 use rustide_core::form::{
     format_hex_color, format_number, hsv_to_rgb, items_add, items_move, items_remove,
-    parse_hex_color, parse_items, rgb_to_hsv, stored_path_for, Control, ControlKind, DropOutcome,
-    EffectiveFont, Form,
+    parse_hex_color, parse_iso_date, parse_items, rgb_to_hsv, stored_path_for, Control,
+    ControlKind, DropOutcome, EffectiveFont, Form,
 };
 use rustide_core::git::{
     self, BlameLine, Branch, CommitInfo, DiffFile, DiffLineKind, FileStat, GitError, GitSnapshot,
@@ -1247,6 +1247,8 @@ pub enum ColourField {
     Bg,
     Fg,
     FormBg,
+    /// ColorButton's chosen colour (batch 1).
+    ControlColor,
 }
 
 impl ColourField {
@@ -1255,6 +1257,7 @@ impl ColourField {
             ColourField::Bg => "Bg",
             ColourField::Fg => "Fg",
             ColourField::FormBg => "Form Bg",
+            ColourField::ControlColor => "Colour",
         }
     }
     fn key(self) -> &'static str {
@@ -1262,6 +1265,7 @@ impl ColourField {
             ColourField::Bg => "picker-bg",
             ColourField::Fg => "picker-fg",
             ColourField::FormBg => "picker-form-bg",
+            ColourField::ControlColor => "picker-control-colour",
         }
     }
 }
@@ -1758,6 +1762,14 @@ pub enum Message {
     PropSelectedChanged(String),
     PropCheckedToggled(bool),
     PropPathChanged(String),
+    // Toolbox batch 1 (Tier 2 Stage 5): placeholder
+    // (TextArea/PasswordBox), Timer interval, FileChooser
+    // filter, ColorButton colour.
+    PropPlaceholderChanged(String),
+    PropIntervalChanged(String),
+    PropFilterChanged(String),
+    PropColorChanged(String),
+    PropSwatchColor(String),
     // Tier 1 stage 3: Fg + colour swatches, form
     // properties (nothing selected), Events list.
     PropFgChanged(String),
@@ -2506,6 +2518,237 @@ fn paint_form_control(
                         alignment::Horizontal::Left,
                     );
                 }
+            }
+        }
+        // Toolbox batch 1 (Tier 2 Stage 5) previews.
+        ControlKind::TextArea => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            if show_text {
+                let (content, color) = if c.text.is_empty() {
+                    (c.placeholder.clone(), muted)
+                } else {
+                    (c.text.clone(), fg)
+                };
+                for (i, line) in content.lines().take(12).enumerate() {
+                    let ly = y + text_size + i as f32 * text_size * 1.4;
+                    if ly > y + h - 4.0 {
+                        break;
+                    }
+                    canvas_text_font(
+                        frame,
+                        font,
+                        line.to_string(),
+                        x + 8.0,
+                        ly,
+                        small_size,
+                        color,
+                        alignment::Horizontal::Left,
+                    );
+                }
+            }
+            canvas_fill_rect(frame, x + w - 8.0, y + 4.0, 4.0, h - 8.0, track);
+            canvas_fill_rect(frame, x + w - 8.0, y + 4.0, 4.0, (h - 8.0) * 0.4, accent);
+        }
+        ControlKind::Timer => {
+            // Non-visual chip: dashed-feel accent outline
+            // (two strokes) + interval, so it never reads
+            // as a runtime widget.
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            canvas_stroke_rect(frame, x + 2.0, y + 2.0, w - 4.0, h - 4.0, accent, 1.0);
+            if show_text {
+                canvas_text_font(
+                    frame,
+                    font,
+                    format!(
+                        "◷ {} ms{}",
+                        c.effective_interval_ms(),
+                        if c.enabled { "" } else { " (off)" }
+                    ),
+                    x + w / 2.0,
+                    y + h / 2.0,
+                    small_size,
+                    fg,
+                    alignment::Horizontal::Center,
+                );
+            }
+        }
+        ControlKind::DateBox => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            if show_text {
+                let (label, color) = if c.text.trim().is_empty() {
+                    ("YYYY-MM-DD".to_string(), muted)
+                } else {
+                    (c.text.clone(), fg)
+                };
+                canvas_text_font(
+                    frame,
+                    font,
+                    label,
+                    x + 8.0,
+                    y + h / 2.0,
+                    text_size,
+                    color,
+                    alignment::Horizontal::Left,
+                );
+                canvas_text_font(
+                    frame,
+                    font,
+                    "▦".to_string(),
+                    x + w - 12.0,
+                    y + h / 2.0,
+                    text_size,
+                    accent,
+                    alignment::Horizontal::Center,
+                );
+            }
+        }
+        ControlKind::ColorButton => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            let swatch = (h - 10.0).clamp(8.0, 28.0).min(w);
+            canvas_fill_rect(
+                frame,
+                x + 6.0,
+                y + (h - swatch) / 2.0,
+                swatch,
+                swatch,
+                hex_color(&c.color),
+            );
+            canvas_stroke_rect(
+                frame,
+                x + 6.0,
+                y + (h - swatch) / 2.0,
+                swatch,
+                swatch,
+                muted,
+                1.0,
+            );
+            if show_text && !c.text.is_empty() {
+                canvas_text_font(
+                    frame,
+                    font,
+                    c.text.clone(),
+                    x + swatch + 14.0,
+                    y + h / 2.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::FileChooser => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            if show_text {
+                let label = if c.path.trim().is_empty() {
+                    format!("⇪ {}", c.text)
+                } else {
+                    format!("⇪ {}", c.path)
+                };
+                canvas_text_font(
+                    frame,
+                    font,
+                    label,
+                    x + 8.0,
+                    y + h / 2.0,
+                    small_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::MenuButton => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            if show_text {
+                canvas_text_font(
+                    frame,
+                    font,
+                    c.text.clone(),
+                    x + 8.0,
+                    y + h / 2.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+                canvas_text_font(
+                    frame,
+                    font,
+                    "▾".to_string(),
+                    x + w - 10.0,
+                    y + h / 2.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Center,
+                );
+            }
+        }
+        ControlKind::Toolbar => {
+            frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            if c.items.is_empty() {
+                if show_text {
+                    canvas_text_font(
+                        frame,
+                        font,
+                        "(no toolbar items)".to_string(),
+                        x + 8.0,
+                        y + h / 2.0,
+                        small_size,
+                        muted,
+                        alignment::Horizontal::Left,
+                    );
+                }
+            } else {
+                let seg_w = w / c.items.len() as f32;
+                for (i, item) in c.items.iter().enumerate() {
+                    let sx = x + i as f32 * seg_w;
+                    canvas_stroke_rect(frame, sx + 3.0, y + 4.0, seg_w - 6.0, h - 8.0, muted, 1.0);
+                    if show_text {
+                        canvas_text_font(
+                            frame,
+                            font,
+                            item.clone(),
+                            sx + seg_w / 2.0,
+                            y + h / 2.0,
+                            small_size,
+                            fg,
+                            alignment::Horizontal::Center,
+                        );
+                    }
+                }
+            }
+        }
+        ControlKind::StatusBar => {
+            frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            canvas_line(frame, x, y + 1.0, x + w, y + 1.0, muted, 1.0);
+            if show_text && !c.text.is_empty() {
+                canvas_text_font(
+                    frame,
+                    font,
+                    c.text.clone(),
+                    x + 8.0,
+                    y + h / 2.0,
+                    small_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::PasswordBox => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            if show_text {
+                let (label, color) = if c.placeholder.is_empty() {
+                    ("••••••••".to_string(), fg)
+                } else {
+                    (format!("•••• {}", c.placeholder), muted)
+                };
+                canvas_text_font(
+                    frame,
+                    font,
+                    label,
+                    x + 8.0,
+                    y + h / 2.0,
+                    text_size,
+                    color,
+                    alignment::Horizontal::Left,
+                );
             }
         }
         _ => {
@@ -8370,6 +8613,7 @@ impl App {
             ColourField::Bg => self.selected_control().map(|c| c.bg.clone()),
             ColourField::Fg => self.selected_control().map(|c| c.fg.clone()),
             ColourField::FormBg => self.form.as_ref().map(|f| f.bg.clone()),
+            ColourField::ControlColor => self.selected_control().map(|c| c.color.clone()),
         }
         .unwrap_or_default()
     }
@@ -8396,6 +8640,11 @@ impl App {
             ColourField::FormBg => {
                 if let Some(form) = &mut self.form {
                     form.bg = hex;
+                }
+            }
+            ColourField::ControlColor => {
+                if let Some(c) = self.selected_control_mut() {
+                    c.color = hex;
                 }
             }
         }
@@ -10351,6 +10600,11 @@ impl Application for App {
             | Message::PropSelectedChanged(_)
             | Message::PropCheckedToggled(_)
             | Message::PropPathChanged(_)
+            | Message::PropPlaceholderChanged(_)
+            | Message::PropIntervalChanged(_)
+            | Message::PropFilterChanged(_)
+            | Message::PropColorChanged(_)
+            | Message::PropSwatchColor(_)
             | Message::PropFgChanged(_)
             | Message::PropSwatchBg(_)
             | Message::PropSwatchFg(_)
@@ -13428,9 +13682,56 @@ impl Application for App {
                     c.path = v;
                     self.form_dirty = true;
                 }
-                self.prop_notice = self
-                    .selected_control()
-                    .and_then(|c| self.image_path_problem(&c.path.clone()));
+                // The existence notice is Image-only;
+                // FileChooser's initial path may legitimately
+                // not exist yet.
+                self.prop_notice = self.selected_control().and_then(|c| {
+                    if c.kind == ControlKind::Image {
+                        self.image_path_problem(&c.path.clone())
+                    } else {
+                        None
+                    }
+                });
+                Task::none()
+            }
+            Message::PropPlaceholderChanged(v) => {
+                if self.selected_control.is_some() {
+                    self.prop_edit_begin("placeholder");
+                }
+                if let Some(c) = self.selected_control_mut() {
+                    c.placeholder = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropIntervalChanged(v) => {
+                if let Ok(interval) = v.trim().parse::<u32>() {
+                    self.prop_edit_begin("interval");
+                    if let Some(c) = self.selected_control_mut() {
+                        c.interval_ms = interval;
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::PropFilterChanged(v) => {
+                if self.selected_control.is_some() {
+                    self.prop_edit_begin("filter");
+                }
+                if let Some(c) = self.selected_control_mut() {
+                    c.filter = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropColorChanged(v) => {
+                self.colour_hex_typed(ColourField::ControlColor, v);
+                Task::none()
+            }
+            Message::PropSwatchColor(hex) => {
+                if self.selected_control.is_some() {
+                    self.set_colour(ColourField::ControlColor, hex, None);
+                }
                 Task::none()
             }
             Message::PropFgChanged(v) => {
@@ -19214,7 +19515,7 @@ impl App {
                 .padding([12, 12, 6, 12])
                 .width(Length::Fill)
                 .into()];
-        // Nineteen controls, grouped Gambas-style under category
+        // Twenty-eight controls, grouped Gambas-style under category
         // headers (`ControlKind::ALL` is in category order), each
         // with its glyph. The column scrolls, so no search
         // filter is needed at this count.
@@ -19731,6 +20032,7 @@ impl App {
                 ColourField::Bg => "Bg swatches",
                 ColourField::Fg => "Fg swatches",
                 ColourField::FormBg => "Form Bg swatches",
+                ColourField::ControlColor => "Colour swatches",
             },
             current,
             swatch_msg,
@@ -20229,16 +20531,86 @@ impl App {
                     ControlKind::Button
                     | ControlKind::CheckBox
                     | ControlKind::Toggler
-                    | ControlKind::SpinBox => "Label",
+                    | ControlKind::SpinBox
+                    | ControlKind::ColorButton
+                    | ControlKind::MenuButton => "Label",
+                    ControlKind::DateBox => "Date (YYYY-MM-DD, empty = today)",
+                    ControlKind::FileChooser => "Button label",
+                    ControlKind::TextArea => "Initial text",
                     _ => "Text",
                 };
-                items.push(self.prop_field(
-                    text_label,
-                    changed_text,
-                    "",
-                    c.text.clone(),
-                    Message::PropTextChanged,
-                ));
+                // Timer / Toolbar / PasswordBox have no
+                // authored text: showing a Text field would
+                // promise state the generated program ignores
+                // (a password never starts authored).
+                if !matches!(
+                    c.kind,
+                    ControlKind::Timer | ControlKind::Toolbar | ControlKind::PasswordBox
+                ) {
+                    items.push(self.prop_field(
+                        text_label,
+                        changed_text,
+                        "",
+                        c.text.clone(),
+                        Message::PropTextChanged,
+                    ));
+                }
+                if matches!(c.kind, ControlKind::TextArea | ControlKind::PasswordBox) {
+                    items.push(self.prop_field(
+                        "Placeholder",
+                        c.placeholder != defaults.placeholder,
+                        "",
+                        c.placeholder.clone(),
+                        Message::PropPlaceholderChanged,
+                    ));
+                }
+                if c.kind == ControlKind::Timer {
+                    items.push(self.prop_field(
+                        "Interval (ms)",
+                        c.interval_ms != defaults.interval_ms,
+                        "1000",
+                        c.interval_ms.to_string(),
+                        Message::PropIntervalChanged,
+                    ));
+                    items.push(widget::text(
+                        "Non-visual: the canvas chip is designer-only. The generated program ticks every interval while Enabled (design-time — no runtime start/stop yet); Visible off hides the chip but still ticks. Intervals under 10 ms generate as 10 ms.",
+                    ).into());
+                }
+                if c.kind == ControlKind::DateBox {
+                    if !c.text.trim().is_empty() && parse_iso_date(&c.text).is_none() {
+                        items.push(widget::text(
+                            "⚠ Not a valid YYYY-MM-DD date — the generated calendar opens on today and the text is kept as typed until a day is picked.",
+                        ).into());
+                    } else {
+                        items.push(widget::text(
+                            "Generated program: date text field plus a real libcosmic calendar popover; picking a day fills the text and calls the Change handler.",
+                        ).into());
+                    }
+                }
+                if c.kind == ControlKind::FileChooser {
+                    items.push(self.prop_field(
+                        "Initial path",
+                        c.path != defaults.path,
+                        "/home/you/file.txt",
+                        c.path.clone(),
+                        Message::PropPathChanged,
+                    ));
+                    items.push(self.prop_field(
+                        "Filter (e.g. *.png, *.jpg — empty = any file)",
+                        c.filter != defaults.filter,
+                        "*.png, *.jpg",
+                        c.filter.clone(),
+                        Message::PropFilterChanged,
+                    ));
+                    items.push(widget::text(
+                        "Generated program: button opens the real xdg-portal file dialog; picking calls the Change handler with the path, cancelling changes nothing.",
+                    ).into());
+                }
+                if matches!(c.kind, ControlKind::MenuButton | ControlKind::Toolbar) {
+                    items.push(widget::text(
+                        "Items are the entries below; the Click handler receives the clicked item's index (0-based).",
+                    ).into());
+                }
                 if c.kind.has_items() {
                     items.extend(self.items_editor(&c));
                 }
@@ -20367,6 +20739,19 @@ impl App {
                     items.push(self.prop_field(label, changed, "0", value, msg));
                 }
                 items.push(self.caps_head("Appearance"));
+                if c.kind == ControlKind::ColorButton {
+                    items.extend(self.colour_editor(
+                        ColourField::ControlColor,
+                        "Colour #",
+                        &c.color,
+                        c.color != defaults.color,
+                        Message::PropColorChanged,
+                        Message::PropSwatchColor,
+                    ));
+                    items.push(widget::text(
+                        "The colour the button starts with; in the generated program it opens the real libcosmic colour picker and Change receives the applied #RRGGBB.",
+                    ).into());
+                }
                 items.extend(self.colour_editor(
                     ColourField::Bg,
                     "Bg #",
@@ -20400,6 +20785,9 @@ impl App {
                             | ControlKind::ScrollArea
                             | ControlKind::Tabs
                             | ControlKind::RadioGroup
+                            | ControlKind::TextArea
+                            | ControlKind::ColorButton
+                            | ControlKind::StatusBar
                     );
                     items.extend(self.font_editor(
                         &c.font_family,
@@ -20460,6 +20848,10 @@ impl App {
                                 parent.name,
                                 parent.kind.label()
                             ),
+                            None if c.kind.is_non_visual() => {
+                                "Parent: Form — a Timer is non-visual and cannot be embedded."
+                                    .to_string()
+                            }
                             None => "Parent: Form — drag onto a Panel/Frame/Tabs to embed, or pick one:".to_string(),
                         })
                         .into(),
@@ -20487,11 +20879,11 @@ impl App {
                         None,
                         parent.is_none(),
                     ));
-                    for candidate in form
-                        .controls
-                        .iter()
-                        .filter(|candidate| candidate.kind.is_container() && candidate.id != c.id)
-                    {
+                    for candidate in form.controls.iter().filter(|candidate| {
+                        candidate.kind.is_container()
+                            && candidate.id != c.id
+                            && !c.kind.is_non_visual()
+                    }) {
                         let own_child = form.is_descendant_of(&candidate.id, &c.id);
                         let label = format!(
                             "Embed in {} ({}){}{}",
@@ -23370,6 +23762,84 @@ mod tests {
         app.editor = EditorContent::with_text("x\n");
         let _ = app.update(Message::EditorTab);
         assert_eq!(app.editor.text(), "  x\n");
+    }
+
+    #[test]
+    fn toolbox_batch1_place_and_properties() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 900, 700));
+        app.settings.designer_grid_snap = false;
+        // Every batch-1 kind places with its default name.
+        for (i, kind) in [
+            ControlKind::TextArea,
+            ControlKind::Timer,
+            ControlKind::DateBox,
+            ControlKind::ColorButton,
+            ControlKind::FileChooser,
+            ControlKind::MenuButton,
+            ControlKind::Toolbar,
+            ControlKind::StatusBar,
+            ControlKind::PasswordBox,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let _ = app.update(Message::CanvasPlace(*kind, 10.0, 10.0 + i as f32 * 60.0));
+        }
+        let names: Vec<&str> = app
+            .form
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "TextArea1",
+                "Timer1",
+                "DateBox1",
+                "ColorButton1",
+                "FileChooser1",
+                "MenuButton1",
+                "Toolbar1",
+                "StatusBar1",
+                "PasswordBox1"
+            ]
+        );
+        // Properties messages land on the selected control.
+        let select = |app: &mut App, index: usize| {
+            let id = app.form.as_ref().unwrap().controls[index].id.clone();
+            app.set_selection(Some(id));
+        };
+        select(&mut app, 0);
+        let _ = app.update(Message::PropPlaceholderChanged("Notes…".into()));
+        assert_eq!(app.form.as_ref().unwrap().controls[0].placeholder, "Notes…");
+        select(&mut app, 1);
+        let _ = app.update(Message::PropIntervalChanged("250".into()));
+        assert_eq!(app.form.as_ref().unwrap().controls[1].interval_ms, 250);
+        // Invalid interval typing changes nothing.
+        let _ = app.update(Message::PropIntervalChanged("soon".into()));
+        assert_eq!(app.form.as_ref().unwrap().controls[1].interval_ms, 250);
+        select(&mut app, 3);
+        let _ = app.update(Message::PropSwatchColor("#CF7DFF".into()));
+        assert_eq!(app.form.as_ref().unwrap().controls[3].color, "#CF7DFF");
+        let _ = app.update(Message::PropColorChanged("#30A46C".into()));
+        assert_eq!(app.form.as_ref().unwrap().controls[3].color, "#30A46C");
+        select(&mut app, 4);
+        let _ = app.update(Message::PropFilterChanged("*.png".into()));
+        assert_eq!(app.form.as_ref().unwrap().controls[4].filter, "*.png");
+        let _ = app.update(Message::PropPathChanged("/tmp/a.png".into()));
+        assert_eq!(app.form.as_ref().unwrap().controls[4].path, "/tmp/a.png");
+        assert!(app.prop_notice.is_none(), "no Image notice for FileChooser");
+        // Timer placed onto a Panel: lands on the form, reason logged.
+        let _ = app.update(Message::CanvasPlace(ControlKind::Panel, 400.0, 10.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::Timer, 420.0, 30.0));
+        let form = app.form.as_ref().unwrap();
+        let timer2 = form.controls.last().unwrap();
+        assert_eq!(timer2.name, "Timer2");
+        assert!(timer2.parent.is_none(), "timer must not embed");
     }
 
     #[test]
