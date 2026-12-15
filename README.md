@@ -163,6 +163,32 @@ duplicate/invalid shortcuts and dead shortcuts (disabled,
 separator, submenu parent) show as ⚠ warnings in the section —
 never silent. Typing coalesces into one undo entry; every
 discrete op is one entry.
+
+**Designer Tier 2 real flat containers (2026-12-15):** Panel,
+Frame and Tabs really hold controls now (`parent` + `tab_page`
+in the `.form.json`, serde-default so old forms load;
+coordinates stay absolute form coordinates, parent-relative
+offsets are computed for clipping and codegen). Placing a
+control onto a container embeds it; dragging a control onto a
+container embeds on release, dragging it out un-embeds — the
+canvas highlights the drop target and labels the outcome at
+the cursor while dragging, and a cycle (container into its own
+child) or a locked container refuses with the reason in the
+Terminal. The Properties Parent section embeds/un-embeds
+without dragging and picks the tab page for a Tabs child
+(children show only on their page; hierarchy clicks reveal the
+page). Children move with their parent (locked subtrees stay),
+are clipped to the container on canvas and in hit-testing
+(innermost wins), nest indented in the hierarchy list, and
+delete/duplicate/copy/paste as a subtree (deleting a container
+deletes its children, one undo). Group drag/align/nudge act on
+selection roots so a selected child follows its selected
+parent instead of moving twice; resizing a container leaves
+unselected children in place, clipped. Generated code nests
+children inside the container widget at relative offsets (Tabs
+children conditional on the selected page; a hidden container
+omits its subtree). ScrollArea is not a parent — its content
+is authored text — but it can be a child. No new keys.
 File tabs keep unsaved text when switching (undo history does not survive a
 switch — `EditorContent` is not cloneable).
 
@@ -496,13 +522,13 @@ Every visible button is wired — there are no decorative controls:
   the same signatures), present in the flex RON schema + flex
   preview + inspector + `generate_ui_file`, and their texts/items/
   page bodies are picked up by translation extraction. Honest
-  floors: Panel was always purely visual in the flat model (no
-  parent/children — controls paint over it in canvas order), so
-  Frame/ScrollArea/Tabs match that rather than half-nesting; Tabs
-  hold page titles + page text and the generated code switches
-  pages, but controls cannot live inside a tab page yet; a flat
-  ScrollArea scrolls its text content, controls over it do not
-  scroll (flex ScrollArea/Frame really nest children); the canvas
+  floors: Panel/Frame/Tabs are real containers since Tier 2
+  Stage 3 (see above); a flat ScrollArea scrolls its text
+  content and cannot hold controls (it can be embedded as a
+  child); a child sticking out of its container's left/top
+  edge is clamped to the edge in generated code with a NOTE
+  comment (iced padding cannot be negative) while the designer
+  clips it exactly; the canvas
   Image preview is a labelled placeholder naming the path (the
   generated program and flex preview show the real image, and a
   missing file shows "Image missing: …" instead of crashing);
@@ -665,6 +691,23 @@ layout code:
   Add a View menu with a checkable Word Wrap — tick flips in
   the menu and the handler prints the state. ↑/↓ reorder,
   ✕ remove, Ctrl+Z undoes each step. Same docked and undocked.
+- **Tier 2 containers check (2026-12-15):** place a Panel,
+  place a Button inside it (Terminal: embedded in Panel1);
+  drag the Panel (Button follows, one Ctrl+Z undoes both);
+  drag the Button out onto empty form (drop label says
+  un-embed, release un-embeds); drag it back onto the Panel
+  (accent highlight + embed label); place a Frame inside the
+  Panel, select the Panel, Properties → Parent → "Embed in
+  Frame1 — own child, cannot" (refusal logged, nothing moves);
+  shrink the Panel so the Button sticks out (Button clipped at
+  the Panel edge, clipped part not clickable); hierarchy list
+  shows Button indented under Panel, click selects it; place
+  Tabs, put a Label on page 1 and a CheckBox via Parent + page
+  2, switch pages in Properties Selected index (children swap);
+  duplicate the Panel (children copied), delete the Panel
+  (children go too, one Ctrl+Z restores); Run — generated
+  window shows children inside their containers. Same docked
+  and undocked.
 - **Drag check (v3 fix):** drag a control across the form — it must stay under the cursor with no jump on the first move. (Was: `CursorMoved` carried window-absolute coordinates into the canvas-relative mapping, so a drag jumped by bounds.x/scale right and bounds.y/scale down.) Click-to-place a control — it must land where clicked.
 
 ## Layout

@@ -417,7 +417,11 @@ impl GenSets {
 /// Resolve the generated identifiers for every visible control.
 fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'a>> {
     let mut gen: Vec<GenControl<'_>> = Vec::new();
-    for control in form.controls.iter().filter(|c| c.visible) {
+    for control in form
+        .controls
+        .iter()
+        .filter(|c| form.is_visible_in_tree(&c.id))
+    {
         let field = match control.kind {
             ControlKind::TextBox
             | ControlKind::SearchBox
@@ -810,8 +814,34 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
          .into(),\n        );\n",
         form.width, form.height
     ));
-    for g in &gen {
-        out.push_str(&gen_control_layer(g));
+    // Roots only: embedded controls are emitted inside
+    // their container's widget (Tier 2 containers), at
+    // parent-relative offsets. A parent cycle in a
+    // hand-edited form leaves leftovers, emitted as roots
+    // so no control silently vanishes from the program.
+    let children = gen_children_map(&gen);
+    let mut emitted = vec![false; gen.len()];
+    for (index, g) in gen.iter().enumerate() {
+        if gen_parent_index(&gen, g).is_none() {
+            out.push_str(&gen_control_layer(
+                form,
+                &gen,
+                &children,
+                index,
+                &mut emitted,
+            ));
+        }
+    }
+    for index in 0..gen.len() {
+        if !emitted[index] {
+            out.push_str(&gen_control_layer(
+                form,
+                &gen,
+                &children,
+                index,
+                &mut emitted,
+            ));
+        }
     }
     out.push_str(
         "        stack(layers)\n            \
@@ -1098,11 +1128,129 @@ fn gen_menu_subscription(actions: &[GenMenuAction<'_>]) -> String {
     out
 }
 
-/// One absolutely-positioned layer for `view()`: the widget sized
-/// to the control's designed w/h, inside a container padded by
-/// its designed x/y, so the stack paints it where the designer
-/// put it.
-fn gen_control_layer(g: &GenControl<'_>) -> String {
+/// Parent index in the generated set, when the control is
+/// embedded in a generated container. Orphans (missing /
+/// hidden / non-container parent) are roots.
+fn gen_parent_index(gen: &[GenControl<'_>], g: &GenControl<'_>) -> Option<usize> {
+    let parent = g.control.parent.as_deref()?;
+    gen.iter().position(|candidate| {
+        candidate.control.id == parent && candidate.control.kind.is_container()
+    })
+}
+
+/// Container id -> generated child indices, z-order.
+fn gen_children_map(gen: &[GenControl<'_>]) -> std::collections::HashMap<String, Vec<usize>> {
+    let mut map: std::collections::HashMap<String, Vec<usize>> = Default::default();
+    for (index, g) in gen.iter().enumerate() {
+        if let Some(parent) = gen_parent_index(gen, g) {
+            map.entry(gen[parent].control.id.clone())
+                .or_default()
+                .push(index);
+        }
+    }
+    map
+}
+
+/// One absolutely-positioned root layer for `view()`: the
+/// widget sized to the control's designed w/h, inside a
+/// container padded by its designed x/y, so the stack
+/// paints it where the designer put it.
+fn gen_control_layer(
+    form: &Form,
+    gen: &[GenControl<'_>],
+    children: &std::collections::HashMap<String, Vec<usize>>,
+    index: usize,
+    emitted: &mut [bool],
+) -> String {
+    let c = gen[index].control;
+    let widget = gen_widget_expr(form, gen, children, index, emitted);
+    format!(
+        "        // {} `{}` at ({}, {}) size {}x{}\n        \
+         layers.push(\n            \
+         widget::container(\n                \
+         widget::container({widget})\n                    \
+         .width(Length::Fixed({}.0))\n                    \
+         .height(Length::Fixed({}.0)),\n            )\n            \
+         .padding(Padding {{\n                \
+         top: {}.0,\n                \
+         left: {}.0,\n                \
+         ..Padding::default()\n            }})\n            \
+         .into(),\n        );\n",
+        c.kind.label(),
+        c.name,
+        c.x.max(0),
+        c.y.max(0),
+        c.w,
+        c.h,
+        c.w,
+        c.h,
+        c.y.max(0),
+        c.x.max(0),
+    )
+}
+
+/// One embedded child's layer inside its container's
+/// stack: padded by the parent-relative offset. A child
+/// sticking out of the container's left/top edge is
+/// clamped to the edge with a NOTE in the generated
+/// code (iced padding cannot be negative; the designer
+/// clips exactly, the generated program clips at the
+/// container bounds).
+fn gen_child_layer(
+    form: &Form,
+    gen: &[GenControl<'_>],
+    children: &std::collections::HashMap<String, Vec<usize>>,
+    index: usize,
+    emitted: &mut [bool],
+    parent: &Control,
+) -> String {
+    let c = gen[index].control;
+    let (rel_x, rel_y) = form.relative_position(&c.id);
+    let widget = gen_widget_expr(form, gen, children, index, emitted);
+    let note = if rel_x < 0 || rel_y < 0 {
+        format!(
+            "        // NOTE: `{}` extends beyond {}'s left/top edge; generated offset clamped to the edge.\n",
+            c.name, parent.name
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{note}        // {} `{}` in {} at (+{}, +{}) size {}x{}\n        \
+         widget::container(\n            \
+         widget::container({widget})\n                \
+         .width(Length::Fixed({}.0))\n                \
+         .height(Length::Fixed({}.0)),\n        )\n        \
+         .padding(Padding {{ top: {}.0, left: {}.0, ..Padding::default() }})\n        \
+         .into(),\n",
+        c.kind.label(),
+        c.name,
+        parent.name,
+        rel_x,
+        rel_y,
+        c.w,
+        c.h,
+        c.w,
+        c.h,
+        rel_y.max(0),
+        rel_x.max(0),
+    )
+}
+
+/// The widget expression for one control. A Panel/Frame/
+/// Tabs with embedded children becomes a `stack`: the
+/// container's own base widget underneath, each child
+/// layered inside at its parent-relative offset (Tabs
+/// children only on their page, by selected index).
+fn gen_widget_expr(
+    form: &Form,
+    gen: &[GenControl<'_>],
+    children: &std::collections::HashMap<String, Vec<usize>>,
+    index: usize,
+    emitted: &mut [bool],
+) -> String {
+    emitted[index] = true;
+    let g = &gen[index];
     let c = g.control;
     let text = format!("{:?}", c.text);
     let field = g.field.as_deref().unwrap_or_default();
@@ -1351,29 +1499,54 @@ fn gen_control_layer(g: &GenControl<'_>) -> String {
              .height(Length::Fill)"
         ),
     };
-    format!(
-        "        // {} `{}` at ({}, {}) size {}x{}\n        \
-         layers.push(\n            \
-         widget::container(\n                \
-         widget::container({widget})\n                    \
-         .width(Length::Fixed({}.0))\n                    \
-         .height(Length::Fixed({}.0)),\n            )\n            \
-         .padding(Padding {{\n                \
-         top: {}.0,\n                \
-         left: {}.0,\n                \
-         ..Padding::default()\n            }})\n            \
-         .into(),\n        );\n",
-        c.kind.label(),
-        c.name,
-        c.x.max(0),
-        c.y.max(0),
-        c.w,
-        c.h,
-        c.w,
-        c.h,
-        c.y.max(0),
-        c.x.max(0),
-    )
+    let child_indices: Vec<usize> = children
+        .get(&c.id)
+        .map(|indices| {
+            indices
+                .iter()
+                .copied()
+                .filter(|child| !emitted[*child])
+                .collect()
+        })
+        .unwrap_or_default();
+    if child_indices.is_empty() || !c.kind.is_container() {
+        return widget;
+    }
+    let base = format!(
+        "widget::container({widget})\n                    \
+         .width(Length::Fill)\n                    \
+         .height(Length::Fill)\n                    \
+         .into(),\n"
+    );
+    if c.kind == ControlKind::Tabs {
+        // Page children show only on their page: build the
+        // stack conditionally on the selected index.
+        let mut pushes = String::new();
+        for child in child_indices {
+            let page = gen[child].control.tab_page;
+            let layer = gen_child_layer(form, gen, children, child, emitted, c);
+            pushes.push_str(&format!(
+                "                    if self.{field} == {page} {{ layers.push(\n{layer}                    ); }}\n"
+            ));
+        }
+        format!(
+            "{{\n                    \
+             let mut layers: Vec<Element<'_, Message>> = vec![{base}                    ];\n\
+             {pushes}                    \
+             stack(layers).width(Length::Fill).height(Length::Fill)\n                \
+             }}"
+        )
+    } else {
+        let mut layers = base;
+        for child in child_indices {
+            layers.push_str(&gen_child_layer(form, gen, children, child, emitted, c));
+        }
+        format!(
+            "stack(vec![\n{layers}                    ])\n                    \
+             .width(Length::Fill)\n                    \
+             .height(Length::Fill)"
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1791,6 +1964,44 @@ mod tests {
     }
 
     #[test]
+    fn nested_containers_generate_inside_their_parent() {
+        // Tier 2 containers: Panel > Frame > Button, Tabs
+        // with a child on each page. Children emit inside
+        // the container widget at parent-relative offsets,
+        // Tabs children conditional on the selected page.
+        let mut form = Form::new("FMain", 800, 600);
+        let panel = form.add_control(ControlKind::Panel, 100, 100).id.clone();
+        let frame = form.add_control(ControlKind::Frame, 120, 120).id.clone();
+        let button = form.add_control(ControlKind::Button, 140, 170).id.clone();
+        let tabs = form.add_control(ControlKind::Tabs, 400, 100).id.clone();
+        let first = form.add_control(ControlKind::Label, 420, 150).id.clone();
+        let second = form.add_control(ControlKind::CheckBox, 420, 150).id.clone();
+        form.embed(&frame, &panel, 0).unwrap();
+        form.embed(&button, &frame, 0).unwrap();
+        form.embed(&first, &tabs, 0).unwrap();
+        form.embed(&second, &tabs, 1).unwrap();
+        let code = form_to_rust_code(&form);
+        syn::parse_str::<syn::File>(&code).expect("nested program must parse");
+        // Relative offsets, not absolute: Button is +20/+50
+        // inside Frame1, Frame +20/+20 inside Panel1.
+        assert!(code.contains("in Frame1 at (+20, +50)"), "{code}");
+        assert!(code.contains("in Panel1 at (+20, +20)"), "{code}");
+        assert!(code.contains("top: 50.0, left: 20.0"), "{code}");
+        // Tabs children conditional on the page index.
+        assert!(code.contains("if self.tabs1 == 0"), "{code}");
+        assert!(code.contains("if self.tabs1 == 1"), "{code}");
+        // Child handlers/fields still generated.
+        assert!(code.contains("fn button1_click()"), "{code}");
+        assert!(code.contains("check_box1: bool"), "{code}");
+        // Hidden container omits its whole subtree.
+        form.control_mut(&panel).unwrap().visible = false;
+        let code = form_to_rust_code(&form);
+        syn::parse_str::<syn::File>(&code).expect("hidden-subtree program must parse");
+        assert!(!code.contains("Button1"), "hidden subtree leaked:\n{code}");
+        assert!(code.contains("Tabs1"), "{code}");
+    }
+
+    #[test]
     fn ident_sanitising_cases() {
         assert_eq!(snake_ident("Button1"), "button1");
         assert_eq!(snake_ident("AcceptTerms"), "accept_terms");
@@ -1840,6 +2051,23 @@ mod tests {
         help.items.push(about);
         form.menus.push(help);
         form.menus.push(FormMenu::new("Empty"));
+        // Containers (Tier 2): Panel > Button, Frame >
+        // CheckBox, Tabs with a child on each page, and a
+        // Panel nested in a Panel — the nested stacks and
+        // page conditionals must compile, not just parse.
+        let panel = form.add_control(ControlKind::Panel, 350, 180).id.clone();
+        let inner = form.add_control(ControlKind::Panel, 370, 200).id.clone();
+        let nested_button = form.add_control(ControlKind::Button, 390, 220).id.clone();
+        form.embed(&inner, &panel, 0).unwrap();
+        form.embed(&nested_button, &inner, 0).unwrap();
+        let frame = form.add_control(ControlKind::Frame, 20, 180).id.clone();
+        let framed = form.add_control(ControlKind::CheckBox, 40, 220).id.clone();
+        form.embed(&framed, &frame, 0).unwrap();
+        let tabs = form.add_control(ControlKind::Tabs, 320, 280).id.clone();
+        let page_one = form.add_control(ControlKind::Label, 340, 330).id.clone();
+        let page_two = form.add_control(ControlKind::TextBox, 340, 330).id.clone();
+        form.embed(&page_one, &tabs, 0).unwrap();
+        form.embed(&page_two, &tabs, 1).unwrap();
         let program = form_to_rust_code(&form);
 
         let leaf = |id: &str, kind: WidgetKind| WidgetNode {

@@ -174,6 +174,18 @@ impl ControlKind {
         )
     }
 
+    /// Whether this kind can hold child controls (Tier 2
+    /// real flat containers, 2026-12-15): Panel, Frame and
+    /// Tabs. ScrollArea sits in the toolbox Containers
+    /// group but its content is authored text, so it cannot
+    /// be a parent — it can still be a child.
+    pub fn is_container(self) -> bool {
+        matches!(
+            self,
+            ControlKind::Panel | ControlKind::Frame | ControlKind::Tabs
+        )
+    }
+
     /// Whether this kind carries a numeric value + range.
     pub fn has_value(self) -> bool {
         matches!(
@@ -299,6 +311,45 @@ pub struct Control {
     /// ignores it. `serde(default)` so older forms load.
     #[serde(default)]
     pub locked: bool,
+    /// Parent container id (Tier 2 real flat containers):
+    /// the Panel/Frame/Tabs this control is embedded in,
+    /// `None` = directly on the form. Coordinates stay
+    /// ABSOLUTE form coordinates (the model choice: every
+    /// existing drag/resize/align/guide/codegen path keeps
+    /// working unchanged, Properties X/Y stay form-space,
+    /// and the parent-relative offset is computed where it
+    /// is needed — canvas clipping and generated code).
+    /// `serde(default)` + skip-when-None so pre-container
+    /// `.form.json` files load and re-save without churn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Tab page this control sits on when its parent is a
+    /// Tabs control (0-based, parallel to the parent's
+    /// `items`); meaningless for other parents, kept 0.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub tab_page: usize,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Outcome of dropping a dragged control at a form point
+/// (Tier 2 containers): what releasing the drag would do
+/// to its parent link. The canvas paints this live (drop
+/// highlight + label) and the app applies it on release,
+/// so feedback and result cannot drift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropOutcome {
+    /// Embed into this container, on this tab page
+    /// (page is 0 unless the container is Tabs).
+    Embed { parent: String, page: usize },
+    /// Leave the current parent; land on the form.
+    Unembed,
+    /// Parent link already matches the drop point.
+    Keep,
+    /// Refused, with the plain-words reason to show.
+    Refused(String),
 }
 
 fn default_max() -> f64 {
@@ -349,6 +400,8 @@ impl Control {
             checked: false,
             path: String::new(),
             locked: false,
+            parent: None,
+            tab_page: 0,
         }
     }
 
@@ -416,6 +469,23 @@ pub fn format_number(value: f64) -> String {
         format!("{}", value as i64)
     } else {
         format!("{value}")
+    }
+}
+
+/// Intersect two `(x, y, w, h)` rects; `None` when the
+/// overlap is empty. The container-clip primitive.
+pub fn intersect_rect(
+    a: (i32, i32, u32, u32),
+    b: (i32, i32, u32, u32),
+) -> Option<(i32, i32, u32, u32)> {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = (a.0 + a.2 as i32).min(b.0 + b.2 as i32);
+    let y1 = (a.1 + a.3 as i32).min(b.1 + b.3 as i32);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some((x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
     }
 }
 
@@ -757,22 +827,63 @@ impl Form {
         self.controls.iter_mut().find(|c| c.id == id)
     }
 
+    /// Remove a control AND its whole subtree (Tier 2
+    /// containers, Gambas-like: deleting a Panel deletes
+    /// the controls embedded in it, one undo entry in the
+    /// app). Returns the removed ids, root first; empty
+    /// when `id` does not exist.
+    pub fn remove_subtree(&mut self, id: &str) -> Vec<String> {
+        if self.control(id).is_none() {
+            return Vec::new();
+        }
+        let mut removed = vec![id.to_string()];
+        removed.extend(self.descendants(id));
+        self.controls.retain(|c| !removed.contains(&c.id));
+        removed
+    }
+
     pub fn remove_control(&mut self, id: &str) -> bool {
-        let before = self.controls.len();
-        self.controls.retain(|c| c.id != id);
-        self.controls.len() != before
+        !self.remove_subtree(id).is_empty()
     }
 
     /// Move a control, clamped so it stays on the form.
+    /// Embedded children move with it by the same delta
+    /// (Tier 2 containers) — except a locked child's whole
+    /// subtree, which stays put: lock means "do not move",
+    /// and a grandchild stays with its locked parent.
     pub fn move_control(&mut self, id: &str, x: i32, y: i32) -> bool {
         let (width, height) = (self.width, self.height);
-        if let Some(c) = self.control_mut(id) {
-            let (w, h) = (c.w, c.h);
-            c.x = x.clamp(0, width.saturating_sub(w.min(width)) as i32);
-            c.y = y.clamp(0, height.saturating_sub(h.min(height)) as i32);
-            true
-        } else {
-            false
+        let Some(c) = self.control_mut(id) else {
+            return false;
+        };
+        let (w, h) = (c.w, c.h);
+        let nx = x.clamp(0, width.saturating_sub(w.min(width)) as i32);
+        let ny = y.clamp(0, height.saturating_sub(h.min(height)) as i32);
+        let (dx, dy) = (nx - c.x, ny - c.y);
+        c.x = nx;
+        c.y = ny;
+        if dx != 0 || dy != 0 {
+            self.shift_descendants(id, dx, dy);
+        }
+        true
+    }
+
+    /// Shift every unlocked descendant of `id` by a delta,
+    /// not descending into a locked child (its subtree
+    /// stays with it). The parent-drag / align cascade.
+    pub fn shift_descendants(&mut self, id: &str, dx: i32, dy: i32) {
+        let children: Vec<String> = self
+            .children_of(id)
+            .iter()
+            .filter(|c| !c.locked)
+            .map(|c| c.id.clone())
+            .collect();
+        for child in children {
+            if let Some(c) = self.control_mut(&child) {
+                c.x += dx;
+                c.y += dy;
+            }
+            self.shift_descendants(&child, dx, dy);
         }
     }
 
@@ -828,89 +939,250 @@ impl Form {
     /// Duplicate a control (Ctrl+D): copy offset by
     /// (+16, +16) clamped inside the form, fresh id and
     /// unique name, unlocked (a copy you cannot move would
-    /// be a trap). Handler stubs are NOT duplicated — the
-    /// copy's name differs, so its handler is its own
-    /// `<copy>_click`, created on double-click/Events.
-    /// Returns the new control's id.
+    /// be a trap). A container duplicates its whole
+    /// subtree (Tier 2): children get fresh ids/names and
+    /// point at the copied container, keeping their
+    /// relative positions; duplicating a child keeps the
+    /// copy in the same parent. Handler stubs are NOT
+    /// duplicated — the copy's name differs, so its handler
+    /// is its own `<copy>_click`, created on
+    /// double-click/Events. Returns the new root's id.
     pub fn duplicate_control(&mut self, id: &str) -> Option<String> {
-        let source = self.control(id)?.clone();
-        Some(self.insert_copy(source, 16, 16))
+        let root = self.control(id)?.clone();
+        let subtree = self.subtree_ids(id);
+        let sources: Vec<Control> = self
+            .controls
+            .iter()
+            .filter(|c| subtree.contains(&c.id))
+            .cloned()
+            .collect();
+        let parent = root.parent.clone();
+        self.insert_copies(&sources, &[(id.to_string(), parent)])
+            .into_iter()
+            .next()
+    }
+
+    /// Duplicate several controls at once: a selected
+    /// container already copies its children, so selected
+    /// descendants of another selected control are not
+    /// copied twice. Returns the new roots' ids.
+    pub fn duplicate_controls(&mut self, ids: &[String]) -> Vec<String> {
+        let roots: Vec<String> = ids
+            .iter()
+            .filter(|id| {
+                !ids.iter()
+                    .any(|other| other != *id && self.is_descendant_of(id, other))
+            })
+            .cloned()
+            .collect();
+        roots
+            .iter()
+            .filter_map(|id| self.duplicate_control(id))
+            .collect()
     }
 
     /// Paste copies of `sources` (internal clipboard),
     /// offset by (+16, +16) from their copied positions,
-    /// fresh ids/names, unlocked. Returns the new ids in
-    /// source order (z-order preserved: later sources land
-    /// on top, as copied).
+    /// fresh ids/names, unlocked. Parent links inside the
+    /// copied set are remapped to the copies (pasting a
+    /// Panel pastes its children into the new Panel); a
+    /// copied root whose parent was not copied lands on
+    /// the form. Returns the new roots' ids in source
+    /// order.
     pub fn paste_controls(&mut self, sources: &[Control]) -> Vec<String> {
-        sources
+        let source_ids: Vec<&str> = sources.iter().map(|c| c.id.as_str()).collect();
+        let roots: Vec<(String, Option<String>)> = sources
             .iter()
-            .map(|source| self.insert_copy(source.clone(), 16, 16))
+            .filter(|c| {
+                c.parent
+                    .as_deref()
+                    .is_none_or(|parent| !source_ids.contains(&parent))
+            })
+            .map(|c| (c.id.clone(), None))
+            .collect();
+        self.insert_copies(sources, &roots)
+    }
+
+    /// Shared duplicate/paste: insert copies of `sources`
+    /// (z-order preserved) shifted by one rigid delta —
+    /// (+16, +16) clamped so the whole copied bounding
+    /// box stays on the form, so a container and its
+    /// children keep their relative layout at the edge
+    /// instead of piling up. `roots` names the source ids
+    /// that are copy roots and the parent each root copy
+    /// gets; non-root parent links remap through the
+    /// old-id -> new-id map. Returns new root ids.
+    fn insert_copies(
+        &mut self,
+        sources: &[Control],
+        roots: &[(String, Option<String>)],
+    ) -> Vec<String> {
+        if sources.is_empty() {
+            return Vec::new();
+        }
+        let left = sources.iter().map(|c| c.x).min().unwrap_or(0);
+        let top = sources.iter().map(|c| c.y).min().unwrap_or(0);
+        let right = sources.iter().map(|c| c.x + c.w as i32).max().unwrap_or(0);
+        let bottom = sources.iter().map(|c| c.y + c.h as i32).max().unwrap_or(0);
+        let clamp_delta = |want: i32, lo: i32, hi: i32| {
+            if lo <= hi {
+                want.clamp(lo, hi)
+            } else {
+                lo
+            }
+        };
+        let dx = clamp_delta(16, -left, self.width as i32 - right);
+        let dy = clamp_delta(16, -top, self.height as i32 - bottom);
+        let mut id_map: Vec<(String, String)> = Vec::new();
+        for source in sources {
+            let mut copy = source.clone();
+            copy.name = self.unique_name_like(&source.name);
+            copy.id = format!("c{}", self.next_id);
+            self.next_id += 1;
+            copy.locked = false;
+            copy.x += dx;
+            copy.y += dy;
+            id_map.push((source.id.clone(), copy.id.clone()));
+            self.controls.push(copy);
+        }
+        // Second pass: parent links (a child may precede
+        // its parent in z-order, so ids must all exist).
+        for source in sources {
+            let new_id = id_map
+                .iter()
+                .find(|(old, _)| *old == source.id)
+                .map(|(_, new)| new.clone())
+                .unwrap_or_default();
+            let parent = match roots.iter().find(|(root, _)| *root == source.id) {
+                Some((_, parent)) => parent.clone(),
+                None => source.parent.as_ref().and_then(|parent| {
+                    id_map
+                        .iter()
+                        .find(|(old, _)| old == parent)
+                        .map(|(_, new)| new.clone())
+                }),
+            };
+            if let Some(copy) = self.control_mut(&new_id) {
+                copy.parent = parent;
+                if copy.parent.is_none() {
+                    copy.tab_page = 0;
+                }
+            }
+        }
+        roots
+            .iter()
+            .filter_map(|(root, _)| {
+                id_map
+                    .iter()
+                    .find(|(old, _)| old == root)
+                    .map(|(_, new)| new.clone())
+            })
             .collect()
     }
 
-    fn insert_copy(&mut self, mut copy: Control, dx: i32, dy: i32) -> String {
-        copy.name = self.unique_name_like(&copy.name.clone());
-        copy.id = format!("c{}", self.next_id);
-        self.next_id += 1;
-        copy.locked = false;
-        copy.x = (copy.x + dx).clamp(0, self.width.saturating_sub(copy.w.min(self.width)) as i32);
-        copy.y = (copy.y + dy).clamp(
-            0,
-            self.height.saturating_sub(copy.h.min(self.height)) as i32,
-        );
-        let id = copy.id.clone();
-        self.controls.push(copy);
-        id
-    }
-
     /// Z-order operations (Tier 1). Controls paint in Vec
-    /// order, so later = on top. Each returns whether the
-    /// order actually changed.
-    pub fn bring_to_front(&mut self, id: &str) -> bool {
-        let Some(pos) = self.controls.iter().position(|c| c.id == id) else {
-            return false;
-        };
-        if pos + 1 == self.controls.len() {
+    /// order, so later = on top. A container moves as a
+    /// block with its subtree (Tier 2), preserving the
+    /// subtree's internal order — bringing a Panel to the
+    /// front must not paint it over its own children.
+    /// Each returns whether the order actually changed.
+    fn move_subtree_block(&mut self, id: &str, to_front: bool) -> bool {
+        let subtree = self.subtree_ids(id);
+        if subtree.is_empty() {
             return false;
         }
-        let control = self.controls.remove(pos);
-        self.controls.push(control);
+        let block: Vec<Control> = self
+            .controls
+            .iter()
+            .filter(|c| subtree.contains(&c.id))
+            .cloned()
+            .collect();
+        let rest: Vec<Control> = self
+            .controls
+            .iter()
+            .filter(|c| !subtree.contains(&c.id))
+            .cloned()
+            .collect();
+        let new_order: Vec<Control> = if to_front {
+            rest.into_iter().chain(block).collect()
+        } else {
+            block.into_iter().chain(rest).collect()
+        };
+        if new_order == self.controls {
+            return false;
+        }
+        self.controls = new_order;
         true
     }
 
+    pub fn bring_to_front(&mut self, id: &str) -> bool {
+        self.move_subtree_block(id, true)
+    }
+
     pub fn send_to_back(&mut self, id: &str) -> bool {
-        let Some(pos) = self.controls.iter().position(|c| c.id == id) else {
+        self.move_subtree_block(id, false)
+    }
+
+    /// Swap the subtree block with the neighbouring
+    /// control outside it (`forward` = towards the front).
+    fn swap_subtree_block(&mut self, id: &str, forward: bool) -> bool {
+        let subtree = self.subtree_ids(id);
+        let positions: Vec<usize> = self
+            .controls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| subtree.contains(&c.id))
+            .map(|(i, _)| i)
+            .collect();
+        let (Some(&first), Some(&last)) = (positions.first(), positions.last()) else {
             return false;
         };
-        if pos == 0 {
+        // The neighbour to swap with: the first control
+        // outside the subtree past the block's edge.
+        let neighbour = if forward {
+            (last + 1..self.controls.len()).find(|&i| !subtree.contains(&self.controls[i].id))
+        } else {
+            (0..first)
+                .rev()
+                .find(|&i| !subtree.contains(&self.controls[i].id))
+        };
+        let Some(neighbour) = neighbour else {
+            return false;
+        };
+        let block: Vec<Control> = self
+            .controls
+            .iter()
+            .filter(|c| subtree.contains(&c.id))
+            .cloned()
+            .collect();
+        let mut rest: Vec<Control> = self
+            .controls
+            .iter()
+            .filter(|c| !subtree.contains(&c.id))
+            .cloned()
+            .collect();
+        let neighbour_id = self.controls[neighbour].id.clone();
+        let rest_pos = rest
+            .iter()
+            .position(|c| c.id == neighbour_id)
+            .expect("neighbour is outside the subtree");
+        let insert_at = if forward { rest_pos + 1 } else { rest_pos };
+        for (offset, control) in block.into_iter().enumerate() {
+            rest.insert(insert_at + offset, control);
+        }
+        if rest == self.controls {
             return false;
         }
-        let control = self.controls.remove(pos);
-        self.controls.insert(0, control);
+        self.controls = rest;
         true
     }
 
     pub fn bring_forward(&mut self, id: &str) -> bool {
-        let Some(pos) = self.controls.iter().position(|c| c.id == id) else {
-            return false;
-        };
-        if pos + 1 >= self.controls.len() {
-            return false;
-        }
-        self.controls.swap(pos, pos + 1);
-        true
+        self.swap_subtree_block(id, true)
     }
 
     pub fn send_backward(&mut self, id: &str) -> bool {
-        let Some(pos) = self.controls.iter().position(|c| c.id == id) else {
-            return false;
-        };
-        if pos == 0 {
-            return false;
-        }
-        self.controls.swap(pos, pos - 1);
-        true
+        self.swap_subtree_block(id, false)
     }
 
     /// Rename a control; fails when the name is taken or empty.
@@ -932,6 +1204,499 @@ impl Form {
                 Ok(())
             }
             None => Err(format!("no control '{id}'")),
+        }
+    }
+
+    // ---- Containers (Tier 2 real flat containers) -------
+    // Parent link + absolute form coordinates (see
+    // `Control::parent`). Every walk here is cycle-safe:
+    // a hand-edited `.form.json` with a parent cycle must
+    // degrade to a validation error, never hang the IDE.
+
+    /// Direct children of `id`, in z-order.
+    pub fn children_of(&self, id: &str) -> Vec<&Control> {
+        self.controls
+            .iter()
+            .filter(|c| c.parent.as_deref() == Some(id))
+            .collect()
+    }
+
+    /// Every descendant of `id` (children, grandchildren,
+    /// …), depth-first in z-order. Cycle-safe.
+    pub fn descendants(&self, id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack: Vec<String> = self
+            .children_of(id)
+            .iter()
+            .rev()
+            .map(|c| c.id.clone())
+            .collect();
+        while let Some(child) = stack.pop() {
+            if child == id || out.contains(&child) {
+                continue;
+            }
+            out.push(child.clone());
+            for grandchild in self.children_of(&child).iter().rev() {
+                stack.push(grandchild.id.clone());
+            }
+        }
+        out
+    }
+
+    /// `id` plus its descendants; empty when `id` is gone.
+    pub fn subtree_ids(&self, id: &str) -> Vec<String> {
+        if self.control(id).is_none() {
+            return Vec::new();
+        }
+        let mut ids = vec![id.to_string()];
+        ids.extend(self.descendants(id));
+        ids
+    }
+
+    /// Ancestor chain of `id`, nearest parent first.
+    /// Stops at a missing parent or a cycle.
+    pub fn ancestors(&self, id: &str) -> Vec<&Control> {
+        let mut out: Vec<&Control> = Vec::new();
+        let mut current = self.control(id).and_then(|c| c.parent.clone());
+        while let Some(parent_id) = current {
+            if parent_id == id || out.iter().any(|c| c.id == parent_id) {
+                break;
+            }
+            match self.control(&parent_id) {
+                Some(parent) => {
+                    current = parent.parent.clone();
+                    out.push(parent);
+                }
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// Nesting depth: 0 on the form, 1 in a container, …
+    pub fn depth(&self, id: &str) -> usize {
+        self.ancestors(id).len()
+    }
+
+    /// Whether `id` is inside `ancestor`'s subtree
+    /// (strictly below it, not the ancestor itself).
+    pub fn is_descendant_of(&self, id: &str, ancestor: &str) -> bool {
+        id != ancestor && self.ancestors(id).iter().any(|c| c.id == ancestor)
+    }
+
+    /// Whether the control actually shows on the canvas:
+    /// itself and every ancestor visible, and at each
+    /// Tabs ancestor the control sits on the selected
+    /// page. A hidden Panel hides its children; a Tabs
+    /// child shows only on its page.
+    pub fn is_effectively_visible(&self, id: &str) -> bool {
+        let Some(control) = self.control(id) else {
+            return false;
+        };
+        if !control.visible {
+            return false;
+        }
+        // Walk up keeping the child-on-the-path, so each
+        // Tabs ancestor checks that child's page.
+        let mut child = control;
+        let mut seen = vec![id.to_string()];
+        while let Some(parent_id) = &child.parent {
+            if seen.contains(parent_id) {
+                return false;
+            }
+            seen.push(parent_id.clone());
+            let Some(parent) = self.control(parent_id) else {
+                return true; // orphan: shows as a root
+            };
+            if !parent.visible {
+                return false;
+            }
+            if parent.kind == ControlKind::Tabs
+                && child.tab_page != parent.selected_index().unwrap_or(0)
+            {
+                return false;
+            }
+            child = parent;
+        }
+        true
+    }
+
+    /// Whether the control and every ancestor are
+    /// `visible`, ignoring Tabs pages — codegen's rule:
+    /// children of every tab page are generated (shown
+    /// conditionally), but a hidden container's whole
+    /// subtree is omitted, handlers included.
+    pub fn is_visible_in_tree(&self, id: &str) -> bool {
+        match self.control(id) {
+            Some(control) => control.visible && self.ancestors(id).iter().all(|a| a.visible),
+            None => false,
+        }
+    }
+
+    /// The part of a control that can paint / be hit: its
+    /// rect intersected with every ancestor's rect and
+    /// the form. `None` when effectively hidden or fully
+    /// clipped away by its container.
+    pub fn visible_rect(&self, id: &str) -> Option<(i32, i32, u32, u32)> {
+        if !self.is_effectively_visible(id) {
+            return None;
+        }
+        let control = self.control(id)?;
+        let mut rect = (control.x, control.y, control.w, control.h);
+        for ancestor in self.ancestors(id) {
+            rect = intersect_rect(rect, (ancestor.x, ancestor.y, ancestor.w, ancestor.h))?;
+        }
+        intersect_rect(rect, (0, 0, self.width, self.height))
+    }
+
+    /// Position relative to the parent container (or the
+    /// form origin when unembedded) — the offset codegen
+    /// pads by inside the generated container widget.
+    pub fn relative_position(&self, id: &str) -> (i32, i32) {
+        match self.control(id) {
+            Some(control) => match control
+                .parent
+                .as_deref()
+                .and_then(|parent| self.control(parent))
+            {
+                Some(parent) => (control.x - parent.x, control.y - parent.y),
+                None => (control.x, control.y),
+            },
+            None => (0, 0),
+        }
+    }
+
+    /// Why `child` cannot embed into `parent`, or `Ok`
+    /// when it can. Plain words: the app shows the reason
+    /// verbatim, so a refused embed is never silent.
+    pub fn can_embed(&self, child: &str, parent: &str) -> Result<(), String> {
+        let Some(child_control) = self.control(child) else {
+            return Err(format!("no control '{child}' to embed"));
+        };
+        let Some(parent_control) = self.control(parent) else {
+            return Err(format!("no container '{parent}' to embed into"));
+        };
+        if child == parent {
+            return Err(format!(
+                "{} cannot be embedded into itself",
+                child_control.name
+            ));
+        }
+        if !parent_control.kind.is_container() {
+            return Err(format!(
+                "{} is a {} — only Panel, Frame and Tabs can hold controls",
+                parent_control.name,
+                parent_control.kind.label()
+            ));
+        }
+        if self.is_descendant_of(parent, child) {
+            return Err(format!(
+                "{} is inside {} — a container cannot be embedded into its own child",
+                parent_control.name, child_control.name
+            ));
+        }
+        if child_control.locked {
+            return Err(format!(
+                "{} is locked — unlock it (Ctrl+L) before embedding",
+                child_control.name
+            ));
+        }
+        if parent_control.locked {
+            return Err(format!(
+                "{} is locked — unlock it (Ctrl+L) before embedding into it",
+                parent_control.name
+            ));
+        }
+        if let Some(current) = child_control
+            .parent
+            .as_deref()
+            .and_then(|id| self.control(id))
+        {
+            if current.id != parent && current.locked {
+                return Err(format!(
+                    "{} is locked inside {} — unlock {} before moving it out",
+                    child_control.name, current.name, current.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Embed `child` into `parent` (on tab `page` when
+    /// the parent is Tabs; page is clamped into range).
+    /// The child's subtree moves to the front of z-order
+    /// so it paints above its new parent. `Ok(false)`
+    /// when it was already there.
+    pub fn embed(&mut self, child: &str, parent: &str, page: usize) -> Result<bool, String> {
+        self.can_embed(child, parent)?;
+        let page = match self.control(parent) {
+            Some(p) if p.kind == ControlKind::Tabs && !p.items.is_empty() => {
+                page.min(p.items.len() - 1)
+            }
+            _ => 0,
+        };
+        let already = self
+            .control(child)
+            .is_some_and(|c| c.parent.as_deref() == Some(parent) && c.tab_page == page);
+        if already {
+            return Ok(false);
+        }
+        if let Some(c) = self.control_mut(child) {
+            c.parent = Some(parent.to_string());
+            c.tab_page = page;
+        }
+        self.bring_to_front(child);
+        Ok(true)
+    }
+
+    /// Un-embed `child` back onto the form (position
+    /// unchanged — coordinates are absolute). `Ok(false)`
+    /// when it was not embedded.
+    pub fn unembed(&mut self, child: &str) -> Result<bool, String> {
+        let Some(control) = self.control(child) else {
+            return Err(format!("no control '{child}' to un-embed"));
+        };
+        if control.parent.is_none() {
+            return Ok(false);
+        }
+        if control.locked {
+            return Err(format!(
+                "{} is locked — unlock it (Ctrl+L) before un-embedding",
+                control.name
+            ));
+        }
+        if let Some(parent) = control.parent.as_deref().and_then(|id| self.control(id)) {
+            if parent.locked {
+                return Err(format!(
+                    "{} is locked inside {} — unlock {} before moving it out",
+                    control.name, parent.name, parent.name
+                ));
+            }
+        }
+        if let Some(c) = self.control_mut(child) {
+            c.parent = None;
+            c.tab_page = 0;
+        }
+        Ok(true)
+    }
+
+    /// Move a Tabs child to another page of its parent.
+    pub fn set_tab_page(&mut self, child: &str, page: usize) -> Result<bool, String> {
+        let Some(control) = self.control(child) else {
+            return Err(format!("no control '{child}'"));
+        };
+        let Some(parent) = control
+            .parent
+            .as_deref()
+            .and_then(|id| self.control(id))
+            .filter(|p| p.kind == ControlKind::Tabs)
+        else {
+            return Err(format!(
+                "{} is not inside a Tabs control, so it has no page",
+                control.name
+            ));
+        };
+        if page >= parent.items.len().max(1) {
+            return Err(format!(
+                "{} has {} {}, so there is no page {}",
+                parent.name,
+                parent.items.len(),
+                if parent.items.len() == 1 {
+                    "page"
+                } else {
+                    "pages"
+                },
+                page + 1
+            ));
+        }
+        if control.tab_page == page {
+            return Ok(false);
+        }
+        if let Some(c) = self.control_mut(child) {
+            c.tab_page = page;
+        }
+        Ok(true)
+    }
+
+    /// Clamp embedded children's tab pages into range
+    /// after a Tabs page list shrinks: a child on a
+    /// removed page lands on the last remaining page
+    /// instead of pointing past the end.
+    pub fn clamp_tab_children(&mut self, tabs_id: &str) {
+        let pages = self
+            .control(tabs_id)
+            .filter(|p| p.kind == ControlKind::Tabs)
+            .map(|p| p.items.len())
+            .unwrap_or(0);
+        let last = pages.saturating_sub(1);
+        for child in self.controls.iter_mut() {
+            if child.parent.as_deref() == Some(tabs_id) && child.tab_page > last {
+                child.tab_page = last;
+            }
+        }
+    }
+
+    /// Innermost effectively-visible container under a
+    /// form point (deepest nesting wins, then topmost
+    /// z-order), ignoring `exclude` itself — the drop
+    /// target / toolbox-placement parent. A descendant of
+    /// `exclude` still counts as found here; callers that
+    /// embed use [`Form::drop_outcome_at`], which refuses
+    /// the cycle visibly.
+    pub fn container_at_point(&self, fx: f32, fy: f32, exclude: Option<&str>) -> Option<&Control> {
+        self.controls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.kind.is_container()
+                    && Some(c.id.as_str()) != exclude
+                    && fx >= c.x as f32
+                    && fx < c.x as f32 + c.w as f32
+                    && fy >= c.y as f32
+                    && fy < c.y as f32 + c.h as f32
+                    && self.is_effectively_visible(&c.id)
+                    && self.visible_rect(&c.id).is_some_and(|(x, y, w, h)| {
+                        fx >= x as f32
+                            && fx < x as f32 + w as f32
+                            && fy >= y as f32
+                            && fy < y as f32 + h as f32
+                    })
+            })
+            .max_by_key(|(index, c)| (self.depth(&c.id), *index))
+            .map(|(_, c)| c)
+    }
+
+    /// What releasing a drag of `child` at form point
+    /// (`fx`, `fy`) would do to its parent link. The
+    /// cursor point decides (not the control's centre):
+    /// drop onto a container embeds, drop outside every
+    /// container un-embeds, drop onto an own descendant
+    /// or into/out of a locked container is refused with
+    /// the reason. The canvas paints this during the drag.
+    pub fn drop_outcome_at(&self, child: &str, fx: f32, fy: f32) -> DropOutcome {
+        let Some(control) = self.control(child) else {
+            return DropOutcome::Keep;
+        };
+        match self.container_at_point(fx, fy, Some(child)) {
+            Some(target) => {
+                if self.is_descendant_of(&target.id, child) {
+                    return DropOutcome::Refused(format!(
+                        "{} is inside {} — a container cannot be embedded into its own child",
+                        target.name, control.name
+                    ));
+                }
+                let page = if target.kind == ControlKind::Tabs {
+                    target.selected_index().unwrap_or(0)
+                } else {
+                    0
+                };
+                if control.parent.as_deref() == Some(target.id.as_str()) && control.tab_page == page
+                {
+                    return DropOutcome::Keep;
+                }
+                match self.can_embed(child, &target.id) {
+                    Ok(()) => DropOutcome::Embed {
+                        parent: target.id.clone(),
+                        page,
+                    },
+                    Err(reason) => DropOutcome::Refused(reason),
+                }
+            }
+            None => {
+                if control.parent.is_none() {
+                    DropOutcome::Keep
+                } else if control.locked {
+                    DropOutcome::Refused(format!(
+                        "{} is locked — unlock it (Ctrl+L) before un-embedding",
+                        control.name
+                    ))
+                } else if let Some(parent) = control
+                    .parent
+                    .as_deref()
+                    .and_then(|id| self.control(id))
+                    .filter(|p| p.locked)
+                {
+                    DropOutcome::Refused(format!(
+                        "{} is locked inside {} — unlock {} before moving it out",
+                        control.name, parent.name, parent.name
+                    ))
+                } else {
+                    DropOutcome::Unembed
+                }
+            }
+        }
+    }
+
+    /// Apply a [`DropOutcome`] for `child`. Returns a
+    /// plain-words log line; `Keep` returns `None`.
+    pub fn apply_drop_outcome(&mut self, child: &str, outcome: &DropOutcome) -> Option<String> {
+        let name = self.control(child)?.name.clone();
+        match outcome {
+            DropOutcome::Keep => None,
+            DropOutcome::Refused(reason) => Some(format!("Not embedded: {reason}.")),
+            DropOutcome::Unembed => match self.unembed(child) {
+                Ok(true) => Some(format!("Un-embedded {name} onto the form.")),
+                Ok(false) => None,
+                Err(reason) => Some(format!("Not un-embedded: {reason}.")),
+            },
+            DropOutcome::Embed { parent, page } => {
+                let parent_name = self
+                    .control(parent)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| parent.clone());
+                let page_note = self
+                    .control(parent)
+                    .filter(|p| p.kind == ControlKind::Tabs)
+                    .and_then(|p| p.items.get(*page))
+                    .map(|title| format!(" (page '{title}')"))
+                    .unwrap_or_default();
+                match self.embed(child, parent, *page) {
+                    Ok(true) => Some(format!(
+                        "Embedded {name} in {parent_name}{page_note} — it now moves with {parent_name}."
+                    )),
+                    Ok(false) => None,
+                    Err(reason) => Some(format!("Not embedded: {reason}.")),
+                }
+            }
+        }
+    }
+
+    /// Hierarchy-list order: roots in z-order, each
+    /// followed depth-first by its children (z-order),
+    /// with nesting depth for indentation. Orphans and
+    /// cycle members are appended as roots so no control
+    /// ever vanishes from the list.
+    pub fn hierarchy_order(&self) -> Vec<(String, usize)> {
+        let mut out: Vec<(String, usize)> = Vec::new();
+        let roots: Vec<String> = self
+            .controls
+            .iter()
+            .filter(|c| {
+                c.parent
+                    .as_deref()
+                    .is_none_or(|parent| self.control(parent).is_none())
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        for root in &roots {
+            self.push_hierarchy(root, 0, &mut out);
+        }
+        for control in &self.controls {
+            if !out.iter().any(|(id, _)| *id == control.id) {
+                self.push_hierarchy(&control.id.clone(), 0, &mut out);
+            }
+        }
+        out
+    }
+
+    fn push_hierarchy(&self, id: &str, depth: usize, out: &mut Vec<(String, usize)>) {
+        if out.iter().any(|(seen, _)| seen == id) {
+            return;
+        }
+        out.push((id.to_string(), depth));
+        for child in self.children_of(id) {
+            let child_id = child.id.clone();
+            self.push_hierarchy(&child_id, depth + 1, out);
         }
     }
 
@@ -1109,6 +1874,39 @@ impl Form {
             }
             if c.w == 0 || c.h == 0 {
                 errors.push(format!("control '{}' has zero size", c.name));
+            }
+            if let Some(parent_id) = &c.parent {
+                match self.control(parent_id) {
+                    None => errors.push(format!(
+                        "control '{}' names missing parent '{parent_id}'",
+                        c.name
+                    )),
+                    Some(parent) if !parent.kind.is_container() => errors.push(format!(
+                        "control '{}' is embedded in '{}', a {} — only Panel, Frame and Tabs can hold controls",
+                        c.name,
+                        parent.name,
+                        parent.kind.label()
+                    )),
+                    Some(parent) => {
+                        if parent.kind == ControlKind::Tabs
+                            && c.tab_page >= parent.items.len().max(1)
+                        {
+                            errors.push(format!(
+                                "control '{}' is on page {} of '{}', which has {} pages",
+                                c.name,
+                                c.tab_page + 1,
+                                parent.name,
+                                parent.items.len()
+                            ));
+                        }
+                    }
+                }
+                if self.is_descendant_of(parent_id, &c.id) || parent_id == &c.id {
+                    errors.push(format!(
+                        "control '{}' is embedded in its own subtree (parent cycle)",
+                        c.name
+                    ));
+                }
             }
         }
         errors.extend(self.menu_errors());
@@ -1692,5 +2490,265 @@ mod tests {
             .map(|(_, item)| item.label.as_str())
             .collect();
         assert_eq!(labels, vec!["  ", "Quit", "Word Wrap", "a.txt"]);
+    }
+
+    // ---- Tier 2 real flat containers --------------------
+
+    fn nested_form() -> (Form, String, String, String, String) {
+        // Panel1 (100,100,200x150) > Frame1 > Button1,
+        // plus a loose Label1.
+        let mut f = Form::new("FMain", 640, 480);
+        let panel = f.add_control(ControlKind::Panel, 100, 100).id.clone();
+        let frame = f.add_control(ControlKind::Frame, 120, 120).id.clone();
+        let button = f.add_control(ControlKind::Button, 140, 160).id.clone();
+        let label = f.add_control(ControlKind::Label, 400, 400).id.clone();
+        f.embed(&frame, &panel, 0).unwrap();
+        f.embed(&button, &frame, 0).unwrap();
+        (f, panel, frame, button, label)
+    }
+
+    #[test]
+    fn embed_unembed_and_cycle_refusals() {
+        let (mut f, panel, frame, button, label) = nested_form();
+        assert_eq!(f.depth(&button), 2);
+        assert_eq!(f.descendants(&panel), vec![frame.clone(), button.clone()]);
+        assert!(f.is_descendant_of(&button, &panel));
+        assert!(!f.is_descendant_of(&panel, &button));
+        // Cycle: Panel into its own descendant, and into itself.
+        let err = f.embed(&panel, &frame, 0).unwrap_err();
+        assert!(err.contains("own child"), "{err}");
+        assert!(f.embed(&panel, &panel, 0).is_err());
+        // Non-container parent refused.
+        let err = f.embed(&label, &button, 0).unwrap_err();
+        assert!(err.contains("only Panel, Frame and Tabs"), "{err}");
+        // Already embedded there: no-op, not an error.
+        assert_eq!(f.embed(&button, &frame, 0), Ok(false));
+        // Un-embed keeps absolute position.
+        assert_eq!(f.unembed(&button), Ok(true));
+        let c = f.control(&button).unwrap();
+        assert_eq!((c.x, c.y, c.parent.as_deref()), (140, 160, None));
+        assert_eq!(f.unembed(&button), Ok(false));
+        assert!(f.validate().is_ok());
+    }
+
+    #[test]
+    fn children_move_with_parent_locked_child_stays() {
+        let (mut f, panel, frame, button, _label) = nested_form();
+        f.move_control(&panel, 150, 130);
+        assert_eq!(
+            (f.control(&frame).unwrap().x, f.control(&frame).unwrap().y),
+            (170, 150)
+        );
+        assert_eq!(
+            (f.control(&button).unwrap().x, f.control(&button).unwrap().y),
+            (190, 190)
+        );
+        // Locked child subtree stays put when parent moves.
+        f.control_mut(&frame).unwrap().locked = true;
+        f.move_control(&panel, 100, 100);
+        assert_eq!(f.control(&frame).unwrap().x, 170);
+        assert_eq!(
+            f.control(&button).unwrap().x,
+            190,
+            "grandchild stays with locked parent"
+        );
+        // Relative position is the codegen offset (the
+        // locked period changed the offset, and moving the
+        // parent again preserves the new one).
+        f.control_mut(&frame).unwrap().locked = false;
+        f.move_control(&panel, 100, 100);
+        assert_eq!(f.relative_position(&frame), (70, 50));
+    }
+
+    #[test]
+    fn clip_rect_and_effective_visibility() {
+        let (mut f, panel, _frame, button, _label) = nested_form();
+        // Button sticking out of the Panel's right/bottom.
+        f.control_mut(&button).unwrap().x = 280;
+        f.control_mut(&button).unwrap().y = 240;
+        // Panel is (100,100,200x150): visible part 20x10.
+        assert_eq!(f.visible_rect(&button), Some((280, 240, 20, 10)));
+        // Fully outside the container: clipped away.
+        f.control_mut(&button).unwrap().x = 400;
+        assert_eq!(f.visible_rect(&button), None);
+        // Hidden parent hides the subtree.
+        f.control_mut(&button).unwrap().x = 140;
+        f.control_mut(&panel).unwrap().visible = false;
+        assert!(!f.is_effectively_visible(&button));
+        assert_eq!(f.visible_rect(&button), None);
+        assert_eq!(intersect_rect((0, 0, 10, 10), (20, 20, 5, 5)), None);
+        assert_eq!(
+            intersect_rect((0, 0, 10, 10), (5, 5, 10, 10)),
+            Some((5, 5, 5, 5))
+        );
+    }
+
+    #[test]
+    fn tabs_children_live_on_pages() {
+        let mut f = Form::new("FMain", 640, 480);
+        let tabs = f.add_control(ControlKind::Tabs, 50, 50).id.clone();
+        let first = f.add_control(ControlKind::Button, 70, 100).id.clone();
+        let second = f.add_control(ControlKind::Label, 70, 100).id.clone();
+        f.embed(&first, &tabs, 0).unwrap();
+        f.embed(&second, &tabs, 1).unwrap();
+        assert!(f.is_effectively_visible(&first));
+        assert!(
+            !f.is_effectively_visible(&second),
+            "page 2 hidden while page 1 selected"
+        );
+        f.control_mut(&tabs).unwrap().selected = 1;
+        assert!(!f.is_effectively_visible(&first));
+        assert!(f.is_effectively_visible(&second));
+        assert_eq!(f.set_tab_page(&first, 1), Ok(true));
+        assert!(f.set_tab_page(&first, 5).is_err());
+        assert!(f.validate().is_ok());
+    }
+
+    #[test]
+    fn delete_and_duplicate_subtree() {
+        let (mut f, panel, frame, button, label) = nested_form();
+        // Duplicate the Panel: whole subtree, fresh ids/names,
+        // children point at the copies, relative layout kept.
+        let copy_panel = f.duplicate_control(&panel).unwrap();
+        assert_eq!(f.controls.len(), 7);
+        let copies = f.descendants(&copy_panel);
+        assert_eq!(copies.len(), 2);
+        let copy_frame = f.children_of(&copy_panel)[0].id.clone();
+        let copy_button = f.children_of(&copy_frame)[0].id.clone();
+        assert_ne!(copy_button, button);
+        assert_eq!(f.control(&copy_panel).unwrap().name, "Panel2");
+        assert_eq!(f.control(&copy_button).unwrap().name, "Button2");
+        assert_eq!(f.relative_position(&copy_button), (20, 40));
+        assert_eq!(f.control(&copy_panel).unwrap().parent, None);
+        // Duplicating a child keeps it in the same parent.
+        let copy_child = f.duplicate_control(&button).unwrap();
+        assert_eq!(
+            f.control(&copy_child).unwrap().parent.as_deref(),
+            Some(frame.as_str())
+        );
+        // Delete the original Panel: children go with it.
+        let removed = f.remove_subtree(&panel);
+        assert_eq!(
+            removed.len(),
+            4,
+            "panel + frame + button + duplicated child"
+        );
+        assert!(f.control(&frame).is_none() && f.control(&button).is_none());
+        assert!(f.control(&label).is_some() && f.control(&copy_panel).is_some());
+        assert!(f.validate().is_ok());
+    }
+
+    #[test]
+    fn paste_remaps_parent_links() {
+        let (f, panel, _frame, button, _label) = nested_form();
+        let subtree = f.subtree_ids(&panel);
+        let sources: Vec<Control> = f
+            .controls
+            .iter()
+            .filter(|c| subtree.contains(&c.id))
+            .cloned()
+            .collect();
+        let mut g = f.clone();
+        let roots = g.paste_controls(&sources);
+        assert_eq!(roots.len(), 1);
+        assert_eq!(g.descendants(&roots[0]).len(), 2);
+        assert!(g.validate().is_ok());
+        // Pasting a lone child lands it on the form.
+        let lone = vec![f.control(&button).unwrap().clone()];
+        let roots = g.paste_controls(&lone);
+        assert_eq!(g.control(&roots[0]).unwrap().parent, None);
+    }
+
+    #[test]
+    fn drop_outcome_embed_unembed_refused() {
+        let (mut f, panel, frame, button, label) = nested_form();
+        // Loose label dropped onto the Panel embeds; onto
+        // the Frame (innermost) embeds there instead.
+        assert_eq!(
+            f.drop_outcome_at(&label, 110.0, 110.0),
+            DropOutcome::Embed {
+                parent: panel.clone(),
+                page: 0
+            }
+        );
+        assert_eq!(
+            f.drop_outcome_at(&label, 130.0, 130.0),
+            DropOutcome::Embed {
+                parent: frame.clone(),
+                page: 0
+            }
+        );
+        // Button dropped inside its own parent: keep.
+        assert_eq!(f.drop_outcome_at(&button, 150.0, 170.0), DropOutcome::Keep);
+        // Button dropped on empty form: un-embed.
+        assert_eq!(
+            f.drop_outcome_at(&button, 500.0, 60.0),
+            DropOutcome::Unembed
+        );
+        // Panel dropped onto its own child Frame: refused.
+        match f.drop_outcome_at(&panel, 130.0, 130.0) {
+            DropOutcome::Refused(reason) => assert!(reason.contains("own child"), "{reason}"),
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // Locked container refuses embed; locked parent
+        // refuses un-embed.
+        f.control_mut(&panel).unwrap().locked = true;
+        match f.drop_outcome_at(&label, 110.0, 110.0) {
+            DropOutcome::Refused(reason) => assert!(reason.contains("locked"), "{reason}"),
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        match f.drop_outcome_at(&frame, 500.0, 60.0) {
+            DropOutcome::Refused(reason) => assert!(reason.contains("locked"), "{reason}"),
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // Apply path logs plain words.
+        f.control_mut(&panel).unwrap().locked = false;
+        let outcome = f.drop_outcome_at(&label, 110.0, 110.0);
+        let log = f.apply_drop_outcome(&label, &outcome).unwrap();
+        assert!(log.contains("Embedded Label1 in Panel1"), "{log}");
+    }
+
+    #[test]
+    fn hierarchy_order_nests_and_never_drops() {
+        let (mut f, panel, frame, button, label) = nested_form();
+        assert_eq!(
+            f.hierarchy_order(),
+            vec![
+                (panel.clone(), 0),
+                (frame.clone(), 1),
+                (button.clone(), 2),
+                (label.clone(), 0),
+            ]
+        );
+        // Hand-edited cycle: validation flags it, hierarchy
+        // still lists everyone, walks terminate.
+        f.control_mut(&panel).unwrap().parent = Some(button.clone());
+        assert!(f.validate().is_err());
+        assert_eq!(f.hierarchy_order().len(), 4);
+        assert!(!f.descendants(&panel).is_empty());
+    }
+
+    #[test]
+    fn nested_json_round_trip_and_old_json_defaults() {
+        let (f, _panel, _frame, _button, _label) = nested_form();
+        let json = f.to_json().unwrap();
+        assert!(json.contains("\"parent\""), "{json}");
+        assert_eq!(Form::from_json(&json).unwrap(), f);
+        // Pre-container JSON: no parent field at all.
+        let old = r##"{
+            "name": "FMain", "width": 640, "height": 480,
+            "controls": [{
+                "id": "c1", "kind": "Panel", "name": "Panel1",
+                "text": "", "x": 10, "y": 10, "w": 200, "h": 150,
+                "visible": true, "enabled": true,
+                "bg": "#2E2E2E", "fg": "#FFFFFF"
+            }],
+            "next_id": 2
+        }"##;
+        let loaded = Form::from_json(old).unwrap();
+        assert_eq!(loaded.controls[0].parent, None);
+        assert_eq!(loaded.controls[0].tab_page, 0);
+        // Re-saving an unembedded control adds no parent churn.
+        assert!(!loaded.to_json().unwrap().contains("\"parent\""));
     }
 }

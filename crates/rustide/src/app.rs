@@ -52,7 +52,9 @@ use rustide_core::console::{classify_stderr_line, classify_stdout_line, ConsoleL
 use rustide_core::db::{
     self, Database, DbValue, GridPage, NewColumn, ObjectKind, QueryOutcome, TableInfo,
 };
-use rustide_core::form::{format_items, format_number, parse_items, Control, ControlKind, Form};
+use rustide_core::form::{
+    format_items, format_number, parse_items, Control, ControlKind, DropOutcome, Form,
+};
 use rustide_core::git::{
     self, BlameLine, Branch, CommitInfo, DiffFile, DiffLineKind, FileStat, GitError, GitSnapshot,
     GitStatus, Remote, StashEntry,
@@ -1581,7 +1583,11 @@ pub enum Message {
     /// Resize drag delta in form units from the gesture
     /// start (orig-plus-delta, Mockup Maker pattern).
     CanvasResizeTo(f32, f32),
-    CanvasDragEnd,
+    /// Drag released. `Some((fx, fy))` is the cursor's
+    /// form-space drop point for a move drag (Tier 2
+    /// containers: embed/un-embed is decided there);
+    /// `None` for a resize release / headless ends.
+    CanvasDragEnd(Option<(f32, f32)>),
     /// Flat-form undo/redo (snapshot stack; the flex designer
     /// has its own CommandHistory).
     FormUndo,
@@ -1614,6 +1620,18 @@ pub enum Message {
     /// Align/distribute/same-size from Properties buttons
     /// or Ctrl+Alt+letter in the designer.
     DesignerLayoutOp(LayoutOp),
+    // Tier 2 real flat containers (2026-12-15): the
+    // Parent selector in Properties (existing home),
+    // tab-page choice for a Tabs child, and hierarchy
+    // clicks that reveal a nested control.
+    /// Embed the primary into this container, or
+    /// un-embed it onto the form (`None`).
+    PropParentSelected(Option<String>),
+    /// Move the primary to this page of its Tabs parent.
+    PropTabPageSelected(usize),
+    /// Hierarchy-list click: select, revealing the
+    /// control's tab page when it sits in Tabs.
+    HierarchySelect(String),
     /// Generate a complete libcosmic program from the open form
     /// into `src/bin/<form>.rs` in the open project.
     GenerateFormProgram,
@@ -1765,8 +1783,13 @@ struct CanvasState {
 
 enum DragInfo {
     Move {
+        /// The grabbed control (drop-feedback target).
+        id: String,
         grab_dx: f32,
         grab_dy: f32,
+        /// Cursor in form space, for the live
+        /// embed/un-embed drop feedback.
+        current: (f32, f32),
     },
     Resize {
         start_fx: f32,
@@ -1829,7 +1852,11 @@ impl FormCanvasData {
             .form
             .controls
             .iter()
-            .filter(|c| c.visible && !c.locked && self.selected_set.contains(&c.id))
+            .filter(|c| {
+                !c.locked
+                    && self.selected_set.contains(&c.id)
+                    && self.form.is_effectively_visible(&c.id)
+            })
             .map(|c| (c.x, c.y, c.w, c.h))
             .collect();
         selection_bbox(&rects)
@@ -1848,14 +1875,543 @@ impl FormCanvasData {
         resize_handle_at(rect, fx, fy, HANDLE_GRAB_PX / scale)
     }
 
-    /// Topmost control under a form-space point, if any.
+    /// Control under a form-space point, if any: the
+    /// INNERMOST (deepest nested) effectively-visible
+    /// control whose clipped rect contains the point,
+    /// topmost z-order breaking ties. A child clipped by
+    /// its container is not hit outside the container,
+    /// and hidden / other-tab-page controls are reached
+    /// through the hierarchy list instead.
     fn hit_test(&self, fx: f32, fy: f32) -> Option<&Control> {
-        self.form.controls.iter().rev().find(|c| {
-            fx >= c.x as f32
-                && fx < c.x as f32 + c.w as f32
-                && fy >= c.y as f32
-                && fy < c.y as f32 + c.h as f32
-        })
+        self.form
+            .controls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                self.form.visible_rect(&c.id).is_some_and(|(x, y, w, h)| {
+                    fx >= x as f32
+                        && fx < x as f32 + w as f32
+                        && fy >= y as f32
+                        && fy < y as f32 + h as f32
+                })
+            })
+            .max_by_key(|(index, c)| (self.form.depth(&c.id), *index))
+            .map(|(_, c)| c)
+    }
+}
+
+/// Paint one control at its full canvas rect. The
+/// caller clips to the control's visible rect (form +
+/// ancestor containers), so a child sticking out of its
+/// Panel is cut off at the Panel edge exactly as the
+/// generated program clips it — never painted over the
+/// neighbouring panels (2026-12-08 resize bug).
+#[allow(clippy::too_many_arguments)]
+fn paint_form_control(
+    frame: &mut Frame,
+    c: &Control,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    palette: ThemePalette,
+    selected: Option<&str>,
+    selected_set: &[String],
+) {
+    let rect = Path::rectangle(Point::new(x, y), Size::new(w, h));
+    // Faithful per-kind preview (toolbox expansion).
+    // Palette roles for chrome, authored bg/fg for the
+    // control itself. Kinds that draw their own text
+    // suppress the generic centred caption below.
+    let fg = hex_color(&c.fg);
+    let accent = hex_color(palette.accent);
+    let muted = hex_color(palette.muted_text);
+    let track = hex_color(palette.canvas_control_track);
+    let text_size = (13.0 * scale).clamp(7.0, 14.0);
+    let small_size = (11.0 * scale).clamp(6.5, 12.0);
+    let show_text = h >= 12.0;
+    let panel_fill: &str = if c.bg == "#2E2E2E" {
+        palette.canvas_panel_default
+    } else {
+        &c.bg
+    };
+    match c.kind {
+        // A slider is a dark track with a thumb, not a solid
+        // bar of colour: a solid #A1C0EB rect is what read
+        // as a "giant blue rectangle" in the bug screenshot.
+        // Thumb position follows the value in its range.
+        ControlKind::Slider => {
+            frame.fill(&rect, Fill::from(track));
+            let thumb_w = (14.0 * scale).max(6.0).min(w);
+            let frac = if c.max > c.min {
+                ((c.clamped_value() - c.min) / (c.max - c.min)) as f32
+            } else {
+                0.0
+            };
+            let thumb = Path::rectangle(
+                Point::new(x + (w - thumb_w) * frac.clamp(0.0, 1.0), y),
+                Size::new(thumb_w, h),
+            );
+            frame.fill(&thumb, Fill::from(hex_color(&c.bg)));
+        }
+        // Containers whose default bg is the Pluto Dark
+        // form colour use the palette panel shade so
+        // they stay readable in every theme; a
+        // recoloured container keeps its authored bg.
+        // Panel/Frame/ScrollArea/Tabs are visual
+        // containers in the flat model: controls placed
+        // over them paint in canvas order (no nesting),
+        // exactly as Panel always behaved.
+        ControlKind::Panel => {
+            frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+        }
+        ControlKind::Frame => {
+            frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            if show_text && !c.text.is_empty() {
+                canvas_text(
+                    frame,
+                    c.text.clone(),
+                    x + 8.0,
+                    y + text_size,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+            }
+            canvas_line(
+                frame,
+                x + 4.0,
+                y + text_size * 2.0,
+                x + w - 4.0,
+                y + text_size * 2.0,
+                muted,
+                1.0,
+            );
+        }
+        ControlKind::ScrollArea => {
+            frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            if show_text {
+                for (i, line) in c.text.lines().take(12).enumerate() {
+                    let ly = y + text_size + i as f32 * text_size * 1.4;
+                    if ly > y + h - 4.0 {
+                        break;
+                    }
+                    canvas_text(
+                        frame,
+                        line.to_string(),
+                        x + 8.0,
+                        ly,
+                        small_size,
+                        fg,
+                        alignment::Horizontal::Left,
+                    );
+                }
+            }
+            // Scrollbar hint on the right edge.
+            canvas_fill_rect(frame, x + w - 8.0, y + 4.0, 4.0, h - 8.0, track);
+            canvas_fill_rect(frame, x + w - 8.0, y + 4.0, 4.0, (h - 8.0) * 0.4, accent);
+        }
+        ControlKind::Tabs => {
+            frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            let strip_h = (26.0 * scale).clamp(14.0, 30.0).min(h);
+            if !c.items.is_empty() {
+                let tab_w = w / c.items.len() as f32;
+                for (i, title) in c.items.iter().enumerate() {
+                    let tx = x + i as f32 * tab_w;
+                    if c.selected_index() == Some(i) {
+                        canvas_fill_rect(frame, tx, y, tab_w, strip_h, accent);
+                    }
+                    if strip_h >= 12.0 {
+                        canvas_text(
+                            frame,
+                            title.clone(),
+                            tx + tab_w / 2.0,
+                            y + strip_h / 2.0,
+                            small_size,
+                            if c.selected_index() == Some(i) {
+                                hex_color(palette.on_accent)
+                            } else {
+                                fg
+                            },
+                            alignment::Horizontal::Center,
+                        );
+                    }
+                }
+            }
+            canvas_line(frame, x, y + strip_h, x + w, y + strip_h, muted, 1.0);
+            if show_text {
+                if let Some(i) = c.selected_index() {
+                    if let Some(body) = c.page_texts.get(i) {
+                        canvas_text(
+                            frame,
+                            body.clone(),
+                            x + 8.0,
+                            y + strip_h + text_size,
+                            small_size,
+                            fg,
+                            alignment::Horizontal::Left,
+                        );
+                    }
+                }
+            }
+        }
+        ControlKind::CheckBox => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            let box_size = (16.0 * scale).clamp(8.0, 20.0).min(h).min(w);
+            let bx = x + 6.0;
+            let by = y + (h - box_size) / 2.0;
+            canvas_stroke_rect(frame, bx, by, box_size, box_size, muted, 1.5);
+            if c.checked {
+                canvas_fill_rect(frame, bx, by, box_size, box_size, accent);
+                canvas_text(
+                    frame,
+                    "✓".to_string(),
+                    bx + box_size / 2.0,
+                    by + box_size / 2.0,
+                    box_size * 0.8,
+                    hex_color(palette.on_accent),
+                    alignment::Horizontal::Center,
+                );
+            }
+            if show_text && !c.text.is_empty() {
+                canvas_text(
+                    frame,
+                    c.text.clone(),
+                    bx + box_size + 6.0,
+                    y + h / 2.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::Dropdown => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            if show_text {
+                let (label, color) = match c.selected_index() {
+                    Some(i) => (c.items[i].clone(), fg),
+                    None => ("(no selection)".to_string(), muted),
+                };
+                canvas_text(
+                    frame,
+                    label,
+                    x + 8.0,
+                    y + h / 2.0,
+                    text_size,
+                    color,
+                    alignment::Horizontal::Left,
+                );
+                canvas_text(
+                    frame,
+                    "▾".to_string(),
+                    x + w - 10.0,
+                    y + h / 2.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Center,
+                );
+            }
+        }
+        ControlKind::Toggler => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            let pill_w = (44.0 * scale).clamp(24.0, 52.0).min(w);
+            let pill_h = (22.0 * scale).clamp(12.0, 26.0).min(h);
+            let px = x + 6.0;
+            let py = y + (h - pill_h) / 2.0;
+            canvas_fill_rect(
+                frame,
+                px,
+                py,
+                pill_w,
+                pill_h,
+                if c.checked { accent } else { track },
+            );
+            let knob_r = pill_h / 2.0 - 2.0;
+            let knob_x = if c.checked {
+                px + pill_w - pill_h / 2.0
+            } else {
+                px + pill_h / 2.0
+            };
+            frame.fill(
+                &Path::circle(Point::new(knob_x, y + h / 2.0), knob_r.max(2.0)),
+                Fill::from(hex_color(palette.text)),
+            );
+            if show_text && !c.text.is_empty() {
+                canvas_text(
+                    frame,
+                    c.text.clone(),
+                    px + pill_w + 8.0,
+                    y + h / 2.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::RadioGroup => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            if c.items.is_empty() {
+                if show_text {
+                    canvas_text(
+                        frame,
+                        "(no items)".to_string(),
+                        x + 8.0,
+                        y + h / 2.0,
+                        small_size,
+                        muted,
+                        alignment::Horizontal::Left,
+                    );
+                }
+            } else {
+                let row_h = h / c.items.len() as f32;
+                for (i, item) in c.items.iter().enumerate() {
+                    let cy = y + row_h * (i as f32 + 0.5);
+                    let r = (7.0 * scale).clamp(3.5, 8.0).min(row_h / 2.0 - 1.0);
+                    if r > 1.0 {
+                        frame.stroke(
+                            &Path::circle(Point::new(x + 14.0, cy), r),
+                            Stroke::default().with_color(muted).with_width(1.5),
+                        );
+                        if c.selected_index() == Some(i) {
+                            frame.fill(
+                                &Path::circle(Point::new(x + 14.0, cy), r * 0.55),
+                                Fill::from(accent),
+                            );
+                        }
+                    }
+                    if row_h >= 10.0 {
+                        canvas_text(
+                            frame,
+                            item.clone(),
+                            x + 28.0,
+                            cy,
+                            small_size,
+                            fg,
+                            alignment::Horizontal::Left,
+                        );
+                    }
+                }
+            }
+        }
+        ControlKind::ProgressBar => {
+            frame.fill(&rect, Fill::from(track));
+            let frac = (c.value / 100.0).clamp(0.0, 1.0) as f32;
+            canvas_fill_rect(frame, x, y, w * frac, h, accent);
+            if show_text {
+                canvas_text(
+                    frame,
+                    format!("{}%", format_number(c.value)),
+                    x + w / 2.0,
+                    y + h / 2.0,
+                    small_size,
+                    fg,
+                    alignment::Horizontal::Center,
+                );
+            }
+        }
+        ControlKind::Spinner => {
+            let r = (w.min(h) / 2.0 - 3.0).max(2.0);
+            frame.stroke(
+                &Path::circle(Point::new(x + w / 2.0, y + h / 2.0), r),
+                Stroke::default().with_color(track).with_width(3.0),
+            );
+            frame.fill(
+                &Path::circle(
+                    Point::new(x + w / 2.0, y + h / 2.0 - r),
+                    (3.5 * scale).clamp(2.0, 5.0),
+                ),
+                Fill::from(accent),
+            );
+        }
+        ControlKind::Image => {
+            // The canvas cannot decode the file cheaply
+            // per frame, so the preview is an honest
+            // placeholder naming the path (or its
+            // absence); the generated program and the
+            // flex preview show the real image.
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            canvas_line(frame, x, y, x + w, y + h, muted, 1.0);
+            canvas_line(frame, x + w, y, x, y + h, muted, 1.0);
+            if show_text {
+                let label = if c.path.is_empty() {
+                    "Image (no file chosen)".to_string()
+                } else if std::path::Path::new(&c.path).exists() {
+                    format!("▣ {}", c.path)
+                } else {
+                    format!("Image missing: {}", c.path)
+                };
+                canvas_text(
+                    frame,
+                    label,
+                    x + w / 2.0,
+                    y + h / 2.0,
+                    small_size,
+                    fg,
+                    alignment::Horizontal::Center,
+                );
+            }
+        }
+        ControlKind::Divider => {
+            canvas_line(
+                frame,
+                x + 2.0,
+                y + h / 2.0,
+                x + w - 2.0,
+                y + h / 2.0,
+                muted,
+                2.0,
+            );
+        }
+        ControlKind::SearchBox => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            if show_text {
+                canvas_text(
+                    frame,
+                    "⌕".to_string(),
+                    x + 12.0,
+                    y + h / 2.0,
+                    text_size,
+                    muted,
+                    alignment::Horizontal::Center,
+                );
+                canvas_text(
+                    frame,
+                    c.text.clone(),
+                    x + 24.0,
+                    y + h / 2.0,
+                    text_size,
+                    muted,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::SpinBox => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            if show_text {
+                canvas_text(
+                    frame,
+                    format!("{}: {}", c.text, format_number(c.clamped_value())),
+                    x + 8.0,
+                    y + h / 2.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+                canvas_text(
+                    frame,
+                    "↕".to_string(),
+                    x + w - 10.0,
+                    y + h / 2.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Center,
+                );
+            }
+        }
+        ControlKind::ListBox => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            if c.items.is_empty() {
+                if show_text {
+                    canvas_text(
+                        frame,
+                        "(no items)".to_string(),
+                        x + 8.0,
+                        y + h / 2.0,
+                        small_size,
+                        muted,
+                        alignment::Horizontal::Left,
+                    );
+                }
+            } else {
+                let row_h = (22.0 * scale).clamp(12.0, 26.0);
+                for (i, item) in c.items.iter().enumerate() {
+                    let ry = y + i as f32 * row_h;
+                    if ry + row_h > y + h {
+                        break;
+                    }
+                    if c.selected_index() == Some(i) {
+                        canvas_fill_rect(frame, x, ry, w, row_h, accent);
+                    }
+                    canvas_text(
+                        frame,
+                        item.clone(),
+                        x + 8.0,
+                        ry + row_h / 2.0,
+                        small_size,
+                        if c.selected_index() == Some(i) {
+                            hex_color(palette.on_accent)
+                        } else {
+                            fg
+                        },
+                        alignment::Horizontal::Left,
+                    );
+                }
+            }
+        }
+        _ => {
+            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+        }
+    }
+    // Selected members get the selection border; in
+    // a multi-selection the PRIMARY (Properties /
+    // same-size reference) gets the highlight border
+    // so it can be told apart at a glance.
+    let border = if selected_set.len() > 1 && selected == Some(c.id.as_str()) {
+        Stroke::default()
+            .with_color(hex_color(palette.highlight))
+            .with_width(2.5)
+    } else if selected_set.contains(&c.id) {
+        Stroke::default()
+            .with_color(hex_color(palette.selection))
+            .with_width(2.5)
+    } else {
+        Stroke::default()
+            .with_color(hex_color_alpha(
+                palette.canvas_control_border,
+                palette.canvas_control_border_alpha,
+            ))
+            .with_width(1.0)
+    };
+    frame.stroke(&rect, border);
+    // Generic centred caption only for the kinds that do
+    // not draw their own text above — but only when it
+    // actually fits in the scaled rect. The old code
+    // clamped the size to a 9px minimum, so at a small
+    // canvas scale the text overflowed its rect and
+    // overlapped the neighbours.
+    let draws_own_text = !matches!(
+        c.kind,
+        ControlKind::Button | ControlKind::Label | ControlKind::TextBox | ControlKind::Panel
+    );
+    if !draws_own_text && !c.text.is_empty() && h >= 12.0 {
+        let size = (14.0 * scale).clamp(7.0, 14.0);
+        let est_w = c.text.chars().count() as f32 * size * 0.55;
+        if est_w <= w * 0.9 {
+            frame.fill_text(Text {
+                content: c.text.clone(),
+                position: Point::new(x + w / 2.0, y + h / 2.0),
+                color: hex_color(&c.fg),
+                size: size.into(),
+                align_x: alignment::Horizontal::Center.into(),
+                align_y: alignment::Vertical::Center,
+                ..Default::default()
+            });
+        }
+    }
+    // Small name tag under the control, so the canvas is
+    // readable even for empty-text controls — only at a
+    // scale where it fits inside the rect.
+    if scale >= 0.5 && h >= 16.0 {
+        frame.fill_text(Text {
+            content: c.name.clone(),
+            position: Point::new(x + 2.0, y + h - 4.0),
+            color: hex_color_alpha(palette.canvas_name_tag, palette.canvas_name_tag_alpha),
+            size: (9.0 * scale).max(7.0).into(),
+            align_x: alignment::Horizontal::Left.into(),
+            align_y: alignment::Vertical::Bottom,
+            ..Default::default()
+        });
     }
 }
 
@@ -1980,8 +2536,10 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 match self.hit_test(fx, fy) {
                     Some(c) => {
                         state.drag = Some(DragInfo::Move {
+                            id: c.id.clone(),
                             grab_dx: fx - c.x as f32,
                             grab_dy: fy - c.y as f32,
+                            current: (fx, fy),
                         });
                         Some(canvas::Action::publish(Message::CanvasDragBegin(
                             c.id.clone(),
@@ -2013,7 +2571,13 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 // down on the first move.
                 let (fx, fy) = self.to_form_from_window(bounds, *position);
                 match drag {
-                    DragInfo::Move { grab_dx, grab_dy } => {
+                    DragInfo::Move {
+                        grab_dx,
+                        grab_dy,
+                        current,
+                        ..
+                    } => {
+                        *current = (fx, fy);
                         if position.x < bounds.x
                             || position.y < bounds.y
                             || position.x > bounds.x + bounds.width
@@ -2042,8 +2606,18 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 }
             }
             mouse::Event::ButtonReleased(mouse::Button::Left) => match state.drag.take() {
-                Some(DragInfo::Move { .. }) | Some(DragInfo::Resize { .. }) => {
-                    Some(canvas::Action::publish(Message::CanvasDragEnd))
+                Some(DragInfo::Move { current, .. }) => {
+                    // Drop point = cursor form position at
+                    // release (window-absolute, converted),
+                    // falling back to the last tracked point.
+                    let drop = cursor
+                        .position()
+                        .map(|pos| self.to_form_from_window(bounds, pos))
+                        .unwrap_or(current);
+                    Some(canvas::Action::publish(Message::CanvasDragEnd(Some(drop))))
+                }
+                Some(DragInfo::Resize { .. }) => {
+                    Some(canvas::Action::publish(Message::CanvasDragEnd(None)))
                 }
                 Some(DragInfo::Lasso {
                     start,
@@ -2215,530 +2789,42 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 .with_width(1.0),
         );
         for c in &self.form.controls {
-            // Hidden controls do not paint at all (the Visible
-            // property toggle used to have no visible effect).
-            if !c.visible {
-                continue;
-            }
-            // Clip every control to the form rect. iced's Canvas
-            // does not clip geometry to its bounds, so a control
-            // that sticks out of the form (e.g. from a hand-edited
-            // .form.json) used to paint over the neighbouring
-            // panels as a giant bar — the 2026-12-08 resize bug.
-            let Some((x, y, w, h)) = clamp_rect_to(
-                control_rect(t, c.x as f32, c.y as f32, c.w as f32, c.h as f32),
-                (fx, fy, fw, fh),
-            ) else {
+            // Hidden controls, children of hidden
+            // containers and other-tab-page children do
+            // not paint; an embedded child paints clipped
+            // to its container (visible_rect = own rect
+            // ∩ ancestors ∩ form). iced's Canvas does not
+            // clip geometry itself, so with_clip is what
+            // keeps a sticking-out control off the
+            // neighbouring panels.
+            let Some(clip) = self.form.visible_rect(&c.id) else {
                 continue;
             };
-            let rect = Path::rectangle(Point::new(x, y), Size::new(w, h));
-            // Faithful per-kind preview (toolbox expansion).
-            // Palette roles for chrome, authored bg/fg for the
-            // control itself. Kinds that draw their own text
-            // suppress the generic centred caption below.
-            let fg = hex_color(&c.fg);
-            let accent = hex_color(self.palette.accent);
-            let muted = hex_color(self.palette.muted_text);
-            let track = hex_color(self.palette.canvas_control_track);
-            let text_size = (13.0 * scale).clamp(7.0, 14.0);
-            let small_size = (11.0 * scale).clamp(6.5, 12.0);
-            let show_text = h >= 12.0;
-            let panel_fill: &str = if c.bg == "#2E2E2E" {
-                self.palette.canvas_panel_default
-            } else {
-                &c.bg
-            };
-            match c.kind {
-                // A slider is a dark track with a thumb, not a solid
-                // bar of colour: a solid #A1C0EB rect is what read
-                // as a "giant blue rectangle" in the bug screenshot.
-                // Thumb position follows the value in its range.
-                ControlKind::Slider => {
-                    frame.fill(&rect, Fill::from(track));
-                    let thumb_w = (14.0 * scale).max(6.0).min(w);
-                    let frac = if c.max > c.min {
-                        ((c.clamped_value() - c.min) / (c.max - c.min)) as f32
-                    } else {
-                        0.0
-                    };
-                    let thumb = Path::rectangle(
-                        Point::new(x + (w - thumb_w) * frac.clamp(0.0, 1.0), y),
-                        Size::new(thumb_w, h),
-                    );
-                    frame.fill(&thumb, Fill::from(hex_color(&c.bg)));
-                }
-                // Containers whose default bg is the Pluto Dark
-                // form colour use the palette panel shade so
-                // they stay readable in every theme; a
-                // recoloured container keeps its authored bg.
-                // Panel/Frame/ScrollArea/Tabs are visual
-                // containers in the flat model: controls placed
-                // over them paint in canvas order (no nesting),
-                // exactly as Panel always behaved.
-                ControlKind::Panel => {
-                    frame.fill(&rect, Fill::from(hex_color(panel_fill)));
-                }
-                ControlKind::Frame => {
-                    frame.fill(&rect, Fill::from(hex_color(panel_fill)));
-                    if show_text && !c.text.is_empty() {
-                        canvas_text(
-                            &mut frame,
-                            c.text.clone(),
-                            x + 8.0,
-                            y + text_size,
-                            text_size,
-                            fg,
-                            alignment::Horizontal::Left,
-                        );
-                    }
-                    canvas_line(
-                        &mut frame,
-                        x + 4.0,
-                        y + text_size * 2.0,
-                        x + w - 4.0,
-                        y + text_size * 2.0,
-                        muted,
-                        1.0,
-                    );
-                }
-                ControlKind::ScrollArea => {
-                    frame.fill(&rect, Fill::from(hex_color(panel_fill)));
-                    if show_text {
-                        for (i, line) in c.text.lines().take(12).enumerate() {
-                            let ly = y + text_size + i as f32 * text_size * 1.4;
-                            if ly > y + h - 4.0 {
-                                break;
-                            }
-                            canvas_text(
-                                &mut frame,
-                                line.to_string(),
-                                x + 8.0,
-                                ly,
-                                small_size,
-                                fg,
-                                alignment::Horizontal::Left,
-                            );
-                        }
-                    }
-                    // Scrollbar hint on the right edge.
-                    canvas_fill_rect(&mut frame, x + w - 8.0, y + 4.0, 4.0, h - 8.0, track);
-                    canvas_fill_rect(
-                        &mut frame,
-                        x + w - 8.0,
-                        y + 4.0,
-                        4.0,
-                        (h - 8.0) * 0.4,
-                        accent,
-                    );
-                }
-                ControlKind::Tabs => {
-                    frame.fill(&rect, Fill::from(hex_color(panel_fill)));
-                    let strip_h = (26.0 * scale).clamp(14.0, 30.0).min(h);
-                    if !c.items.is_empty() {
-                        let tab_w = w / c.items.len() as f32;
-                        for (i, title) in c.items.iter().enumerate() {
-                            let tx = x + i as f32 * tab_w;
-                            if c.selected_index() == Some(i) {
-                                canvas_fill_rect(&mut frame, tx, y, tab_w, strip_h, accent);
-                            }
-                            if strip_h >= 12.0 {
-                                canvas_text(
-                                    &mut frame,
-                                    title.clone(),
-                                    tx + tab_w / 2.0,
-                                    y + strip_h / 2.0,
-                                    small_size,
-                                    if c.selected_index() == Some(i) {
-                                        hex_color(self.palette.on_accent)
-                                    } else {
-                                        fg
-                                    },
-                                    alignment::Horizontal::Center,
-                                );
-                            }
-                        }
-                    }
-                    canvas_line(&mut frame, x, y + strip_h, x + w, y + strip_h, muted, 1.0);
-                    if show_text {
-                        if let Some(i) = c.selected_index() {
-                            if let Some(body) = c.page_texts.get(i) {
-                                canvas_text(
-                                    &mut frame,
-                                    body.clone(),
-                                    x + 8.0,
-                                    y + strip_h + text_size,
-                                    small_size,
-                                    fg,
-                                    alignment::Horizontal::Left,
-                                );
-                            }
-                        }
-                    }
-                }
-                ControlKind::CheckBox => {
-                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
-                    let box_size = (16.0 * scale).clamp(8.0, 20.0).min(h).min(w);
-                    let bx = x + 6.0;
-                    let by = y + (h - box_size) / 2.0;
-                    canvas_stroke_rect(&mut frame, bx, by, box_size, box_size, muted, 1.5);
-                    if c.checked {
-                        canvas_fill_rect(&mut frame, bx, by, box_size, box_size, accent);
-                        canvas_text(
-                            &mut frame,
-                            "✓".to_string(),
-                            bx + box_size / 2.0,
-                            by + box_size / 2.0,
-                            box_size * 0.8,
-                            hex_color(self.palette.on_accent),
-                            alignment::Horizontal::Center,
-                        );
-                    }
-                    if show_text && !c.text.is_empty() {
-                        canvas_text(
-                            &mut frame,
-                            c.text.clone(),
-                            bx + box_size + 6.0,
-                            y + h / 2.0,
-                            text_size,
-                            fg,
-                            alignment::Horizontal::Left,
-                        );
-                    }
-                }
-                ControlKind::Dropdown => {
-                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
-                    if show_text {
-                        let (label, color) = match c.selected_index() {
-                            Some(i) => (c.items[i].clone(), fg),
-                            None => ("(no selection)".to_string(), muted),
-                        };
-                        canvas_text(
-                            &mut frame,
-                            label,
-                            x + 8.0,
-                            y + h / 2.0,
-                            text_size,
-                            color,
-                            alignment::Horizontal::Left,
-                        );
-                        canvas_text(
-                            &mut frame,
-                            "▾".to_string(),
-                            x + w - 10.0,
-                            y + h / 2.0,
-                            text_size,
-                            fg,
-                            alignment::Horizontal::Center,
-                        );
-                    }
-                }
-                ControlKind::Toggler => {
-                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
-                    let pill_w = (44.0 * scale).clamp(24.0, 52.0).min(w);
-                    let pill_h = (22.0 * scale).clamp(12.0, 26.0).min(h);
-                    let px = x + 6.0;
-                    let py = y + (h - pill_h) / 2.0;
-                    canvas_fill_rect(
-                        &mut frame,
-                        px,
-                        py,
-                        pill_w,
-                        pill_h,
-                        if c.checked { accent } else { track },
-                    );
-                    let knob_r = pill_h / 2.0 - 2.0;
-                    let knob_x = if c.checked {
-                        px + pill_w - pill_h / 2.0
-                    } else {
-                        px + pill_h / 2.0
-                    };
-                    frame.fill(
-                        &Path::circle(Point::new(knob_x, y + h / 2.0), knob_r.max(2.0)),
-                        Fill::from(hex_color(self.palette.text)),
-                    );
-                    if show_text && !c.text.is_empty() {
-                        canvas_text(
-                            &mut frame,
-                            c.text.clone(),
-                            px + pill_w + 8.0,
-                            y + h / 2.0,
-                            text_size,
-                            fg,
-                            alignment::Horizontal::Left,
-                        );
-                    }
-                }
-                ControlKind::RadioGroup => {
-                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
-                    if c.items.is_empty() {
-                        if show_text {
-                            canvas_text(
-                                &mut frame,
-                                "(no items)".to_string(),
-                                x + 8.0,
-                                y + h / 2.0,
-                                small_size,
-                                muted,
-                                alignment::Horizontal::Left,
-                            );
-                        }
-                    } else {
-                        let row_h = h / c.items.len() as f32;
-                        for (i, item) in c.items.iter().enumerate() {
-                            let cy = y + row_h * (i as f32 + 0.5);
-                            let r = (7.0 * scale).clamp(3.5, 8.0).min(row_h / 2.0 - 1.0);
-                            if r > 1.0 {
-                                frame.stroke(
-                                    &Path::circle(Point::new(x + 14.0, cy), r),
-                                    Stroke::default().with_color(muted).with_width(1.5),
-                                );
-                                if c.selected_index() == Some(i) {
-                                    frame.fill(
-                                        &Path::circle(Point::new(x + 14.0, cy), r * 0.55),
-                                        Fill::from(accent),
-                                    );
-                                }
-                            }
-                            if row_h >= 10.0 {
-                                canvas_text(
-                                    &mut frame,
-                                    item.clone(),
-                                    x + 28.0,
-                                    cy,
-                                    small_size,
-                                    fg,
-                                    alignment::Horizontal::Left,
-                                );
-                            }
-                        }
-                    }
-                }
-                ControlKind::ProgressBar => {
-                    frame.fill(&rect, Fill::from(track));
-                    let frac = (c.value / 100.0).clamp(0.0, 1.0) as f32;
-                    canvas_fill_rect(&mut frame, x, y, w * frac, h, accent);
-                    if show_text {
-                        canvas_text(
-                            &mut frame,
-                            format!("{}%", format_number(c.value)),
-                            x + w / 2.0,
-                            y + h / 2.0,
-                            small_size,
-                            fg,
-                            alignment::Horizontal::Center,
-                        );
-                    }
-                }
-                ControlKind::Spinner => {
-                    let r = (w.min(h) / 2.0 - 3.0).max(2.0);
-                    frame.stroke(
-                        &Path::circle(Point::new(x + w / 2.0, y + h / 2.0), r),
-                        Stroke::default().with_color(track).with_width(3.0),
-                    );
-                    frame.fill(
-                        &Path::circle(
-                            Point::new(x + w / 2.0, y + h / 2.0 - r),
-                            (3.5 * scale).clamp(2.0, 5.0),
-                        ),
-                        Fill::from(accent),
-                    );
-                }
-                ControlKind::Image => {
-                    // The canvas cannot decode the file cheaply
-                    // per frame, so the preview is an honest
-                    // placeholder naming the path (or its
-                    // absence); the generated program and the
-                    // flex preview show the real image.
-                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
-                    canvas_line(&mut frame, x, y, x + w, y + h, muted, 1.0);
-                    canvas_line(&mut frame, x + w, y, x, y + h, muted, 1.0);
-                    if show_text {
-                        let label = if c.path.is_empty() {
-                            "Image (no file chosen)".to_string()
-                        } else if std::path::Path::new(&c.path).exists() {
-                            format!("▣ {}", c.path)
-                        } else {
-                            format!("Image missing: {}", c.path)
-                        };
-                        canvas_text(
-                            &mut frame,
-                            label,
-                            x + w / 2.0,
-                            y + h / 2.0,
-                            small_size,
-                            fg,
-                            alignment::Horizontal::Center,
-                        );
-                    }
-                }
-                ControlKind::Divider => {
-                    canvas_line(
-                        &mut frame,
-                        x + 2.0,
-                        y + h / 2.0,
-                        x + w - 2.0,
-                        y + h / 2.0,
-                        muted,
-                        2.0,
-                    );
-                }
-                ControlKind::SearchBox => {
-                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
-                    if show_text {
-                        canvas_text(
-                            &mut frame,
-                            "⌕".to_string(),
-                            x + 12.0,
-                            y + h / 2.0,
-                            text_size,
-                            muted,
-                            alignment::Horizontal::Center,
-                        );
-                        canvas_text(
-                            &mut frame,
-                            c.text.clone(),
-                            x + 24.0,
-                            y + h / 2.0,
-                            text_size,
-                            muted,
-                            alignment::Horizontal::Left,
-                        );
-                    }
-                }
-                ControlKind::SpinBox => {
-                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
-                    if show_text {
-                        canvas_text(
-                            &mut frame,
-                            format!("{}: {}", c.text, format_number(c.clamped_value())),
-                            x + 8.0,
-                            y + h / 2.0,
-                            text_size,
-                            fg,
-                            alignment::Horizontal::Left,
-                        );
-                        canvas_text(
-                            &mut frame,
-                            "↕".to_string(),
-                            x + w - 10.0,
-                            y + h / 2.0,
-                            text_size,
-                            fg,
-                            alignment::Horizontal::Center,
-                        );
-                    }
-                }
-                ControlKind::ListBox => {
-                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
-                    if c.items.is_empty() {
-                        if show_text {
-                            canvas_text(
-                                &mut frame,
-                                "(no items)".to_string(),
-                                x + 8.0,
-                                y + h / 2.0,
-                                small_size,
-                                muted,
-                                alignment::Horizontal::Left,
-                            );
-                        }
-                    } else {
-                        let row_h = (22.0 * scale).clamp(12.0, 26.0);
-                        for (i, item) in c.items.iter().enumerate() {
-                            let ry = y + i as f32 * row_h;
-                            if ry + row_h > y + h {
-                                break;
-                            }
-                            if c.selected_index() == Some(i) {
-                                canvas_fill_rect(&mut frame, x, ry, w, row_h, accent);
-                            }
-                            canvas_text(
-                                &mut frame,
-                                item.clone(),
-                                x + 8.0,
-                                ry + row_h / 2.0,
-                                small_size,
-                                if c.selected_index() == Some(i) {
-                                    hex_color(self.palette.on_accent)
-                                } else {
-                                    fg
-                                },
-                                alignment::Horizontal::Left,
-                            );
-                        }
-                    }
-                }
-                _ => {
-                    frame.fill(&rect, Fill::from(hex_color(&c.bg)));
-                }
-            }
-            // Selected members get the selection border; in
-            // a multi-selection the PRIMARY (Properties /
-            // same-size reference) gets the highlight border
-            // so it can be told apart at a glance.
-            let border =
-                if self.selected_set.len() > 1 && self.selected.as_deref() == Some(c.id.as_str()) {
-                    Stroke::default()
-                        .with_color(hex_color(self.palette.highlight))
-                        .with_width(2.5)
-                } else if self.selected_set.contains(&c.id) {
-                    Stroke::default()
-                        .with_color(hex_color(self.palette.selection))
-                        .with_width(2.5)
-                } else {
-                    Stroke::default()
-                        .with_color(hex_color_alpha(
-                            self.palette.canvas_control_border,
-                            self.palette.canvas_control_border_alpha,
-                        ))
-                        .with_width(1.0)
-                };
-            frame.stroke(&rect, border);
-            // Generic centred caption only for the kinds that do
-            // not draw their own text above — but only when it
-            // actually fits in the scaled rect. The old code
-            // clamped the size to a 9px minimum, so at a small
-            // canvas scale the text overflowed its rect and
-            // overlapped the neighbours.
-            let draws_own_text = !matches!(
-                c.kind,
-                ControlKind::Button
-                    | ControlKind::Label
-                    | ControlKind::TextBox
-                    | ControlKind::Panel
+            let (x, y, w, h) = control_rect(t, c.x as f32, c.y as f32, c.w as f32, c.h as f32);
+            let (cx, cy, cw, ch) = control_rect(
+                t,
+                clip.0 as f32,
+                clip.1 as f32,
+                clip.2 as f32,
+                clip.3 as f32,
             );
-            if !draws_own_text && !c.text.is_empty() && h >= 12.0 {
-                let size = (14.0 * scale).clamp(7.0, 14.0);
-                let est_w = c.text.chars().count() as f32 * size * 0.55;
-                if est_w <= w * 0.9 {
-                    frame.fill_text(Text {
-                        content: c.text.clone(),
-                        position: Point::new(x + w / 2.0, y + h / 2.0),
-                        color: hex_color(&c.fg),
-                        size: size.into(),
-                        align_x: alignment::Horizontal::Center.into(),
-                        align_y: alignment::Vertical::Center,
-                        ..Default::default()
-                    });
-                }
-            }
-            // Small name tag under the control, so the canvas is
-            // readable even for empty-text controls — only at a
-            // scale where it fits inside the rect.
-            if scale >= 0.5 && h >= 16.0 {
-                frame.fill_text(Text {
-                    content: c.name.clone(),
-                    position: Point::new(x + 2.0, y + h - 4.0),
-                    color: hex_color_alpha(
-                        self.palette.canvas_name_tag,
-                        self.palette.canvas_name_tag_alpha,
-                    ),
-                    size: (9.0 * scale).max(7.0).into(),
-                    align_x: alignment::Horizontal::Left.into(),
-                    align_y: alignment::Vertical::Bottom,
-                    ..Default::default()
-                });
-            }
+            frame.with_clip(
+                Rectangle::new(Point::new(cx, cy), Size::new(cw, ch)),
+                |frame| {
+                    paint_form_control(
+                        frame,
+                        c,
+                        x,
+                        y,
+                        w,
+                        h,
+                        scale,
+                        self.palette,
+                        self.selected.as_deref(),
+                        &self.selected_set,
+                    );
+                },
+            );
         }
         // Alignment guides (Tier 1): accent lines across
         // the form at the snapped edge/centre.
@@ -2755,13 +2841,17 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
         // Lock indicators (Tier 1): padlock at the top-right
         // of every locked visible control.
         for c in &self.form.controls {
-            if !c.visible || !c.locked {
+            if !c.locked {
                 continue;
             }
-            if let Some((x, y, w, _h)) = clamp_rect_to(
-                control_rect(t, c.x as f32, c.y as f32, c.w as f32, c.h as f32),
-                (fx, fy, fw, fh),
-            ) {
+            if let Some(clip) = self.form.visible_rect(&c.id) {
+                let (x, y, w, _h) = control_rect(
+                    t,
+                    clip.0 as f32,
+                    clip.1 as f32,
+                    clip.2 as f32,
+                    clip.3 as f32,
+                );
                 canvas_text(
                     &mut frame,
                     "🔒".to_string(),
@@ -2818,6 +2908,131 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                     hex_color_alpha(self.palette.accent, 0.18),
                 );
                 canvas_stroke_rect(&mut frame, x, y, w, h, hex_color(self.palette.accent), 1.5);
+            }
+        }
+        // Drop feedback (Tier 2 containers): while a move
+        // drag is live, highlight the container the drop
+        // would embed into and label the outcome at the
+        // cursor — embed / stay / un-embed / refused with
+        // the reason — so releasing never surprises.
+        if let Some(DragInfo::Move { id, current, .. }) = &state.drag {
+            if let Some(dragged) = self.form.control(id) {
+                let outcome = self.form.drop_outcome_at(id, current.0, current.1);
+                let parent_name = dragged
+                    .parent
+                    .as_deref()
+                    .and_then(|parent| self.form.control(parent))
+                    .map(|parent| parent.name.clone());
+                let (label, target_id, refused) = match &outcome {
+                    DropOutcome::Embed { parent, page } => {
+                        let target = self.form.control(parent);
+                        let page_note = target
+                            .filter(|p| p.kind == ControlKind::Tabs)
+                            .and_then(|p| p.items.get(*page))
+                            .map(|title| format!(" page '{title}'"))
+                            .unwrap_or_default();
+                        (
+                            format!(
+                                "Release: embed {} in {}{}",
+                                dragged.name,
+                                target.map(|p| p.name.as_str()).unwrap_or(parent),
+                                page_note
+                            ),
+                            Some(parent.clone()),
+                            false,
+                        )
+                    }
+                    DropOutcome::Unembed => (
+                        format!(
+                            "Release: un-embed {} from {} onto the form",
+                            dragged.name,
+                            parent_name.as_deref().unwrap_or("its container")
+                        ),
+                        None,
+                        false,
+                    ),
+                    DropOutcome::Keep => match &parent_name {
+                        Some(parent) => (
+                            format!("In {parent} — release to keep it there"),
+                            dragged.parent.clone(),
+                            false,
+                        ),
+                        None => (String::new(), None, false),
+                    },
+                    DropOutcome::Refused(reason) => {
+                        (format!("Release: cannot embed — {reason}"), None, true)
+                    }
+                };
+                if let Some(target_id) = &target_id {
+                    if let Some(clip) = self.form.visible_rect(target_id) {
+                        let (x, y, w, h) = control_rect(
+                            t,
+                            clip.0 as f32,
+                            clip.1 as f32,
+                            clip.2 as f32,
+                            clip.3 as f32,
+                        );
+                        canvas_fill_rect(
+                            &mut frame,
+                            x,
+                            y,
+                            w,
+                            h,
+                            hex_color_alpha(self.palette.accent, 0.15),
+                        );
+                        canvas_stroke_rect(
+                            &mut frame,
+                            x,
+                            y,
+                            w,
+                            h,
+                            hex_color(self.palette.accent),
+                            3.0,
+                        );
+                    }
+                }
+                if !label.is_empty() {
+                    let cursor_x = t.ox + current.0 * scale;
+                    let cursor_y = t.oy + current.1 * scale;
+                    let label_w = (label.chars().count() as f32 * 7.0 + 16.0).min(fw);
+                    let label_x = (cursor_x + 14.0).min(fx + fw - label_w).max(fx);
+                    let label_y = (cursor_y + 18.0).min(fy + fh - 24.0).max(fy);
+                    frame.with_clip(
+                        Rectangle::new(Point::new(fx, fy), Size::new(fw, fh)),
+                        |frame| {
+                            canvas_fill_rect(
+                                frame,
+                                label_x,
+                                label_y,
+                                label_w,
+                                22.0,
+                                hex_color(self.palette.hover),
+                            );
+                            canvas_stroke_rect(
+                                frame,
+                                label_x,
+                                label_y,
+                                label_w,
+                                22.0,
+                                hex_color(if refused {
+                                    self.palette.highlight
+                                } else {
+                                    self.palette.accent
+                                }),
+                                1.5,
+                            );
+                            canvas_text(
+                                frame,
+                                label.clone(),
+                                label_x + 8.0,
+                                label_y + 11.0,
+                                12.0,
+                                hex_color(self.palette.text),
+                                alignment::Horizontal::Left,
+                            );
+                        },
+                    );
+                }
             }
         }
         // Resize handles on the selection (Mockup Maker
@@ -3203,6 +3418,16 @@ pub struct App {
     /// keeps rounding from accumulating across a drag.
     drag_grabbed: Option<String>,
     drag_orig: Vec<(String, Rect)>,
+    /// Whether the current move drag actually moved
+    /// anything: only a moved drag re-parents on release
+    /// (a plain click inside a Panel must not embed a
+    /// merely-overlapping control).
+    drag_moved: bool,
+    /// Gesture-start rects of the drag roots plus their
+    /// unlocked descendants, so the group clamps as one
+    /// rigid body at the form edge (a child sticking out
+    /// of its Panel cannot be pushed off the form).
+    drag_clamp_rects: Vec<Rect>,
     resize_members: Vec<(String, Rect)>,
     // Flex-tree designer (v5 Milestone 2). Separate state from
     // the v4 form above: switching modes never loses either side.
@@ -7574,10 +7799,193 @@ impl App {
         }
     }
 
-    /// Lasso released (Tier 2): select every VISIBLE
-    /// control the band intersects (hidden controls are
-    /// not lasso-selectable — Ctrl+A or the hierarchy list
-    /// reaches those). Additive (Ctrl-drag) unions with
+    /// Selection roots (Tier 2 containers): selected ids
+    /// with no selected ancestor. Group move / delete /
+    /// duplicate / align act on roots — a selected child
+    /// follows its selected parent instead of being moved
+    /// or copied twice.
+    fn selection_roots(&self, ids: &[String]) -> Vec<String> {
+        match &self.form {
+            Some(form) => ids
+                .iter()
+                .filter(|id| {
+                    !ids.iter()
+                        .any(|other| other != *id && form.is_descendant_of(id, other))
+                })
+                .cloned()
+                .collect(),
+            None => ids.to_vec(),
+        }
+    }
+
+    /// Gesture-start clamp rects for a drag: the movable
+    /// members plus every unlocked descendant of a root
+    /// (locked subtrees stay, so they do not clamp).
+    fn drag_clamp_rects_for(&self, members: &[(String, Rect)]) -> Vec<Rect> {
+        let mut rects: Vec<Rect> = members.iter().map(|(_, rect)| *rect).collect();
+        if let Some(form) = &self.form {
+            let roots =
+                self.selection_roots(&members.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>());
+            for root in &roots {
+                for descendant in form.descendants(root) {
+                    if members.iter().any(|(id, _)| *id == descendant) {
+                        continue;
+                    }
+                    if let Some(c) = form.control(&descendant) {
+                        if !c.locked {
+                            rects.push((c.x, c.y, c.w, c.h));
+                        }
+                    }
+                }
+            }
+        }
+        rects
+    }
+
+    /// Properties Parent selector (Tier 2 containers):
+    /// embed the primary into a container (Tabs: its
+    /// selected page) or un-embed it onto the form. One
+    /// undo entry; refusals (cycle, locked) log the
+    /// reason instead of doing a silent nothing.
+    fn designer_set_parent(&mut self, parent: Option<String>) {
+        let Some(id) = self.selected_control.clone() else {
+            self.log("No control selected — click one, then choose its parent.");
+            return;
+        };
+        let Some(before) = self.form.clone() else {
+            return;
+        };
+        let name = before
+            .control(&id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| id.clone());
+        let result = match (&parent, &mut self.form) {
+            (Some(parent_id), Some(form)) => {
+                let page = form
+                    .control(parent_id)
+                    .filter(|p| p.kind == ControlKind::Tabs)
+                    .map(|p| p.selected_index().unwrap_or(0))
+                    .unwrap_or(0);
+                let parent_name = form
+                    .control(parent_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| parent_id.clone());
+                form.embed(&id, parent_id, page).map(|changed| {
+                    if changed {
+                        format!(
+                            "Embedded {name} in {parent_name} — it now moves with {parent_name}."
+                        )
+                    } else {
+                        format!("{name} is already in {parent_name}.")
+                    }
+                })
+            }
+            (None, Some(form)) => form.unembed(&id).map(|changed| {
+                if changed {
+                    format!("Un-embedded {name} onto the form.")
+                } else {
+                    format!("{name} is already on the form.")
+                }
+            }),
+            _ => return,
+        };
+        match result {
+            Ok(message) => {
+                if self.form.as_ref() != Some(&before) {
+                    self.push_form_undo(before);
+                    self.prop_coalesce = None;
+                }
+                self.log(message);
+            }
+            Err(reason) => self.log(format!("Not embedded: {reason}.")),
+        }
+    }
+
+    /// Properties page selector for a Tabs child: move it
+    /// to another page and switch the Tabs to that page
+    /// so the child stays visible. One undo entry.
+    fn designer_set_tab_page(&mut self, page: usize) {
+        let Some(id) = self.selected_control.clone() else {
+            return;
+        };
+        let Some(before) = self.form.clone() else {
+            return;
+        };
+        let name = before
+            .control(&id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| id.clone());
+        let parent_id = before.control(&id).and_then(|c| c.parent.clone());
+        let result = match &mut self.form {
+            Some(form) => form.set_tab_page(&id, page),
+            None => return,
+        };
+        match result {
+            Ok(true) => {
+                if let (Some(form), Some(parent_id)) = (&mut self.form, &parent_id) {
+                    if let Some(parent) = form.control_mut(parent_id) {
+                        parent.selected = page as i32;
+                    }
+                }
+                self.push_form_undo(before);
+                self.prop_coalesce = None;
+                self.log(format!("Moved {name} to page {}.", page + 1));
+            }
+            Ok(false) => self.log(format!("{name} is already on page {}.", page + 1)),
+            Err(reason) => self.log(format!("Page not changed: {reason}.")),
+        }
+    }
+
+    /// Hierarchy click: select the control, switching
+    /// each Tabs ancestor to the page it sits on so a
+    /// nested child is revealed on the canvas. The page
+    /// switch is navigation (form marked dirty, no undo
+    /// entry of its own) and is logged.
+    fn designer_hierarchy_select(&mut self, id: String) {
+        let mut revealed: Vec<String> = Vec::new();
+        if let Some(form) = &mut self.form {
+            // Collect (tabs id, page) pairs up the chain.
+            let mut chain: Vec<(String, usize)> = Vec::new();
+            let mut child_id = id.clone();
+            while let Some(child) = form.control(&child_id).cloned() {
+                let Some(parent_id) = child.parent.clone() else {
+                    break;
+                };
+                match form.control(&parent_id) {
+                    Some(parent) if parent.kind == ControlKind::Tabs => {
+                        chain.push((parent_id.clone(), child.tab_page));
+                        child_id = parent_id;
+                    }
+                    Some(_) => child_id = parent_id,
+                    None => break,
+                }
+            }
+            for (tabs_id, page) in chain {
+                if let Some(tabs) = form.control_mut(&tabs_id) {
+                    if tabs.selected_index().unwrap_or(0) != page {
+                        tabs.selected = page as i32;
+                        revealed.push(format!("{} page {}", tabs.name, page + 1));
+                    }
+                }
+            }
+        }
+        if !revealed.is_empty() {
+            self.form_dirty = true;
+            self.log(format!(
+                "Showing {} to reveal the control.",
+                revealed.join(", ")
+            ));
+        }
+        self.designer_guides.clear();
+        self.set_selection(Some(id));
+    }
+
+    /// Lasso released (Tier 2): select every effectively
+    /// visible control whose clipped rect the band
+    /// intersects — a Panel and its children can both be
+    /// caught (group ops then act on the roots; children
+    /// follow). Hidden / other-page controls are reached
+    /// through Ctrl+A or the hierarchy list. Additive (Ctrl-drag) unions with
     /// the current set; plain replaces it. Primary is the
     /// last control the band caught (z-order), or
     /// unchanged when an additive band caught nothing.
@@ -7586,7 +7994,10 @@ impl App {
             Some(form) => form
                 .controls
                 .iter()
-                .filter(|c| c.visible && rect_intersects_lasso((c.x, c.y, c.w, c.h), band))
+                .filter(|c| {
+                    form.visible_rect(&c.id)
+                        .is_some_and(|rect| rect_intersects_lasso(rect, band))
+                })
                 .map(|c| c.id.clone())
                 .collect(),
             None => Vec::new(),
@@ -7638,7 +8049,23 @@ impl App {
     /// it is the reference, it does not move), falling
     /// back to the first movable member. One undo entry.
     fn designer_layout_op(&mut self, op: LayoutOp) {
-        let (movable, locked) = self.movable_selection();
+        let (movable_all, locked) = self.movable_selection();
+        // Containers: align/distribute/same-size act on
+        // selection roots; a selected child of a selected
+        // container follows its parent by the same delta
+        // instead of being aligned twice. Selecting two
+        // children of one Panel (Panel not selected) still
+        // aligns the children against each other.
+        let root_ids = self.selection_roots(
+            &movable_all
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>(),
+        );
+        let movable: Vec<(String, Rect)> = movable_all
+            .into_iter()
+            .filter(|(id, _)| root_ids.contains(id))
+            .collect();
         let locked_note = if locked > 0 {
             format!(
                 " {locked} locked {} skipped — unlock to include.",
@@ -7680,8 +8107,15 @@ impl App {
             return;
         }
         if let Some(form) = &mut self.form {
-            for ((id, _), rect) in movable.iter().zip(&new_rects) {
+            for ((id, old), rect) in movable.iter().zip(&new_rects) {
                 form.resize_control(id, rect.0, rect.1, rect.2, rect.3);
+                // Embedded children follow the position
+                // delta (same-size delta is zero: children
+                // stay, clipped to the resized container).
+                let (dx, dy) = (rect.0 - old.0, rect.1 - old.1);
+                if dx != 0 || dy != 0 {
+                    form.shift_descendants(id, dx, dy);
+                }
             }
         }
         self.push_form_undo(before);
@@ -7815,34 +8249,51 @@ impl App {
     /// controls survive and stay selected; one undo entry
     /// for the whole delete (the scariest Tier 1 gap).
     fn designer_delete_selected(&mut self) {
-        let ids = self.selection_ids();
+        let ids = self.selection_roots(&self.selection_ids());
         let Some(before) = self.form.clone() else {
             return;
         };
         let mut deleted = 0;
         let mut kept_locked: Vec<String> = Vec::new();
+        let mut locked_names: Vec<String> = Vec::new();
         if let Some(form) = &mut self.form {
             for id in &ids {
-                match form.control(id) {
-                    Some(c) if c.locked => kept_locked.push(id.clone()),
-                    Some(_) => {
-                        form.remove_control(id);
-                        deleted += 1;
-                    }
-                    None => {}
+                let subtree = form.subtree_ids(id);
+                // A container deletes its embedded children
+                // with it (Gambas-like, one undo entry) —
+                // unless anything in the subtree is locked,
+                // in which case the whole subtree stays.
+                let locked_in_subtree: Vec<String> = subtree
+                    .iter()
+                    .filter_map(|member| form.control(member))
+                    .filter(|c| c.locked)
+                    .map(|c| c.name.clone())
+                    .collect();
+                if subtree.is_empty() {
+                    continue;
+                }
+                if locked_in_subtree.is_empty() {
+                    deleted += form.remove_subtree(id).len();
+                } else {
+                    kept_locked.push(id.clone());
+                    locked_names.extend(locked_in_subtree);
                 }
             }
         }
         if deleted > 0 {
             self.push_form_undo(before);
             self.log(format!(
-                "Deleted {} {}.",
+                "Deleted {} {} (containers delete their embedded controls too; one undo restores all).",
                 deleted,
                 plural(deleted, "control", "controls")
             ));
         }
         if !kept_locked.is_empty() {
-            self.log("Locked controls were not deleted — unlock first (Ctrl+L).");
+            self.log(format!(
+                "Locked {} not deleted — unlock first (Ctrl+L): {}.",
+                plural(locked_names.len(), "control", "controls"),
+                locked_names.join(", ")
+            ));
         }
         self.selected_controls = kept_locked;
         self.selected_control = self.selected_controls.first().cloned();
@@ -7854,13 +8305,12 @@ impl App {
         let Some(before) = self.form.clone() else {
             return;
         };
+        // A selected container duplicates its whole
+        // subtree; selected descendants are not copied
+        // twice (core duplicate_controls).
         let mut new_ids = Vec::new();
         if let Some(form) = &mut self.form {
-            for id in &ids {
-                if let Some(new_id) = form.duplicate_control(id) {
-                    new_ids.push(new_id);
-                }
-            }
+            new_ids = form.duplicate_controls(&ids);
         }
         if new_ids.is_empty() {
             return;
@@ -7868,15 +8318,28 @@ impl App {
         self.push_form_undo(before);
         self.selected_control = new_ids.last().cloned();
         self.selected_controls = new_ids;
-        self.log("Duplicated selection (offset +16,+16, fresh names; handler stubs not copied).");
+        self.log("Duplicated selection (offset +16,+16, fresh names, embedded children copied with their container; handler stubs not copied).");
     }
 
     fn designer_copy_selected(&mut self, cut: bool) {
         let ids = self.selection_ids();
         let Some(form) = &self.form else { return };
-        let copies: Vec<Control> = ids
+        // Copying a container copies its embedded
+        // children too (z-order preserved); paste remaps
+        // their parent links onto the copies.
+        let mut subtree: Vec<String> = Vec::new();
+        for id in &ids {
+            for member in form.subtree_ids(id) {
+                if !subtree.contains(&member) {
+                    subtree.push(member);
+                }
+            }
+        }
+        let copies: Vec<Control> = form
+            .controls
             .iter()
-            .filter_map(|id| form.control(id).cloned())
+            .filter(|c| subtree.contains(&c.id))
+            .cloned()
             .collect();
         if copies.is_empty() {
             return;
@@ -7916,7 +8379,7 @@ impl App {
         self.push_form_undo(before);
         self.selected_control = new_ids.last().cloned();
         self.selected_controls = new_ids;
-        self.log("Pasted (offset +16,+16, fresh names, unlocked).");
+        self.log("Pasted (offset +16,+16, fresh names, unlocked; embedded children pasted inside their copied container).");
     }
 
     fn designer_z_order(&mut self, op: ZOrder) {
@@ -7938,7 +8401,22 @@ impl App {
             None => false,
         };
         if changed {
+            let name = before
+                .control(&id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| id.clone());
+            let children = before.descendants(&id).len();
             self.push_form_undo(before);
+            self.log(if children > 0 {
+                format!(
+                    "Z-order: {name} moved with its {children} embedded {} as one block.",
+                    plural(children, "control", "controls")
+                )
+            } else {
+                format!("Z-order: {name} moved.")
+            });
+        } else {
+            self.log("Z-order: already at that edge — nothing moved.");
         }
     }
 
@@ -7976,7 +8454,15 @@ impl App {
     /// selection (locked controls skip). Repeated presses
     /// within 1.2 s coalesce into one undo entry.
     fn designer_nudge(&mut self, dx: i32, dy: i32, resize: bool) {
-        let ids = self.selection_ids();
+        // Move-nudge acts on roots (children follow their
+        // parent); resize-nudge acts on every selected
+        // control (a resized container's unselected
+        // children stay and clip).
+        let ids = if resize {
+            self.selection_ids()
+        } else {
+            self.selection_roots(&self.selection_ids())
+        };
         let Some(before) = self.form.clone() else {
             return;
         };
@@ -9191,6 +9677,8 @@ impl Application for App {
             resize_orig: None,
             drag_grabbed: None,
             drag_orig: Vec::new(),
+            drag_moved: false,
+            drag_clamp_rects: Vec::new(),
             resize_members: Vec::new(),
             flex_schema: FormSchema::default_empty(),
             flex_schema_choice: FlexSchemaChoice::Empty,
@@ -9571,7 +10059,7 @@ impl Application for App {
             | Message::CanvasDragTo(..)
             | Message::CanvasResizeBegin(_)
             | Message::CanvasResizeTo(..)
-            | Message::CanvasDragEnd
+            | Message::CanvasDragEnd(_)
             | Message::FormUndo
             | Message::FormRedo
             | Message::CanvasDoubleClick(_)
@@ -9630,6 +10118,9 @@ impl Application for App {
             | Message::CanvasLassoSelect(..)
             | Message::CanvasLassoCancelled
             | Message::DesignerLayoutOp(_)
+            | Message::PropParentSelected(_)
+            | Message::PropTabPageSelected(_)
+            | Message::HierarchySelect(_)
             | Message::FlexSchemaSelected(_)
             | Message::FlexSelect(_)
             | Message::FlexLabelChanged(_)
@@ -11936,14 +12427,44 @@ impl Application for App {
                 let fx = snap_to_grid(fx, snap);
                 let fy = snap_to_grid(fy, snap);
                 if let Some(before) = self.form.clone() {
+                    // Placing onto a container embeds the
+                    // new control in it (Tabs: selected
+                    // page); a locked container refuses and
+                    // the control lands on the form, with
+                    // the reason logged.
+                    let target = before
+                        .container_at_point(fx, fy, None)
+                        .map(|c| (c.id.clone(), c.name.clone()));
                     let form = self.form.as_mut().unwrap();
                     let control = form.add_control(kind, fx as i32, fy as i32);
                     let id = control.id.clone();
                     let name = control.name.clone();
+                    let mut placed = format!("Placed {name} ({}) on the form.", kind.label());
+                    if let Some((parent_id, parent_name)) = target {
+                        let page = form
+                            .control(&parent_id)
+                            .filter(|p| p.kind == ControlKind::Tabs)
+                            .map(|p| p.selected_index().unwrap_or(0))
+                            .unwrap_or(0);
+                        match form.embed(&id, &parent_id, page) {
+                            Ok(_) => {
+                                placed = format!(
+                                    "Placed {name} ({}) in {parent_name} — embedded, it moves with {parent_name}.",
+                                    kind.label()
+                                );
+                            }
+                            Err(reason) => {
+                                placed = format!(
+                                    "Placed {name} ({}) on the form (not embedded: {reason}).",
+                                    kind.label()
+                                );
+                            }
+                        }
+                    }
                     self.set_selection(Some(id));
                     self.push_form_undo(before);
                     self.toolbox_pending = None;
-                    self.log(format!("Placed {name} ({}) on the form.", kind.label()));
+                    self.log(placed);
                 } else {
                     self.log("No form open — open a .form.json from the Project Browser first.");
                 }
@@ -11979,6 +12500,8 @@ impl Application for App {
                 }
                 self.drag_grabbed = Some(id);
                 self.drag_orig = self.movable_selection().0;
+                self.drag_clamp_rects = self.drag_clamp_rects_for(&self.drag_orig.clone());
+                self.drag_moved = false;
                 self.resize_members.clear();
                 self.begin_form_gesture();
                 Task::none()
@@ -11990,6 +12513,8 @@ impl Application for App {
                 if self.drag_orig.is_empty() {
                     self.drag_grabbed = self.selected_control.clone();
                     self.drag_orig = self.movable_selection().0;
+                    self.drag_clamp_rects = self.drag_clamp_rects_for(&self.drag_orig.clone());
+                    self.drag_moved = false;
                     if self.gesture_before.is_none() {
                         self.begin_form_gesture();
                     }
@@ -12013,12 +12538,18 @@ impl Application for App {
                 // (they move with it); locked members are.
                 let (fx, fy) = match &self.form {
                     Some(form) => {
-                        let movable_ids: Vec<&str> =
-                            self.drag_orig.iter().map(|(id, _)| id.as_str()).collect();
+                        // Moving set = members + their
+                        // descendants (children follow, so
+                        // they are not snap targets either).
+                        let mut moving_ids: Vec<String> =
+                            self.drag_orig.iter().map(|(id, _)| id.clone()).collect();
+                        for (id, _) in &self.drag_orig {
+                            moving_ids.extend(form.descendants(id));
+                        }
                         let others: Vec<(i32, i32, u32, u32)> = form
                             .controls
                             .iter()
-                            .filter(|c| !movable_ids.contains(&c.id.as_str()))
+                            .filter(|c| !moving_ids.contains(&c.id))
                             .map(|c| (c.x, c.y, c.w, c.h))
                             .collect();
                         let (pos, guides) = snap_move_to_guides(
@@ -12038,8 +12569,11 @@ impl Application for App {
                 // the set stops as a rigid body at the form
                 // edge; applied to the gesture origins, so
                 // dragging back restores exact positions.
-                let orig_rects: Vec<(i32, i32, u32, u32)> =
-                    self.drag_orig.iter().map(|(_, r)| *r).collect();
+                let orig_rects: Vec<(i32, i32, u32, u32)> = if self.drag_clamp_rects.is_empty() {
+                    self.drag_orig.iter().map(|(_, r)| *r).collect()
+                } else {
+                    self.drag_clamp_rects.clone()
+                };
                 let Some(form) = &self.form else {
                     return Task::none();
                 };
@@ -12060,9 +12594,22 @@ impl Application for App {
                             .map(|c| (id.clone(), (c.x, c.y)))
                     })
                     .collect();
+                // Apply to roots only: children follow
+                // through move_control's cascade, so a
+                // selected child of a selected container
+                // is not moved twice.
+                let root_ids = self.selection_roots(
+                    &self
+                        .drag_orig
+                        .iter()
+                        .map(|(id, _)| id.clone())
+                        .collect::<Vec<_>>(),
+                );
                 if let Some(form) = &mut self.form {
                     for (id, rect) in &self.drag_orig {
-                        form.move_control(id, rect.0 + dx, rect.1 + dy);
+                        if root_ids.contains(id) {
+                            form.move_control(id, rect.0 + dx, rect.1 + dy);
+                        }
                     }
                 }
                 let changed = before.iter().any(|(id, pos)| {
@@ -12072,6 +12619,7 @@ impl Application for App {
                         .is_some_and(|c| (c.x, c.y) != *pos)
                 });
                 if changed {
+                    self.drag_moved = true;
                     self.commit_form_gesture_change();
                 }
                 Task::none()
@@ -12113,6 +12661,10 @@ impl Application for App {
                         // from the original box into the new
                         // one. Properties X/Y/W/H read the
                         // primary live, so they track the drag.
+                        // Containers: resizing a Panel leaves
+                        // unselected children where they are
+                        // (clipped to the new bounds); selected
+                        // children scale with the group box.
                         let rect = resize_rect(
                             orig_bbox,
                             handle,
@@ -12173,8 +12725,49 @@ impl Application for App {
                 }
                 Task::none()
             }
-            Message::CanvasDragEnd => {
+            Message::CanvasDragEnd(drop_point) => {
                 self.designer_guides.clear();
+                // Containers: a moved drag re-parents on
+                // release — drop onto a Panel/Frame/Tabs
+                // embeds, drop outside every container
+                // un-embeds, drop onto an own descendant
+                // or into/out of a locked container is
+                // refused with the reason logged. Outcomes
+                // are computed for every root before any
+                // is applied, and the re-parenting rides
+                // the gesture's single undo entry.
+                if let Some((fx, fy)) = drop_point {
+                    if self.drag_moved {
+                        let roots = self.selection_roots(
+                            &self
+                                .drag_orig
+                                .iter()
+                                .map(|(id, _)| id.clone())
+                                .collect::<Vec<_>>(),
+                        );
+                        let outcomes: Vec<(String, DropOutcome)> = match &self.form {
+                            Some(form) => roots
+                                .iter()
+                                .map(|id| (id.clone(), form.drop_outcome_at(id, fx, fy)))
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                        let mut logs: Vec<String> = Vec::new();
+                        if let Some(form) = &mut self.form {
+                            for (id, outcome) in &outcomes {
+                                if let Some(log) = form.apply_drop_outcome(id, outcome) {
+                                    logs.push(log);
+                                }
+                            }
+                        }
+                        if !logs.is_empty() {
+                            self.form_dirty = true;
+                        }
+                        for log in logs {
+                            self.log(log);
+                        }
+                    }
+                }
                 // Release commits the gesture: form_dirty was
                 // set on its first change; Save / Run writes
                 // the .form.json and regenerates code from it,
@@ -12184,6 +12777,8 @@ impl Application for App {
                 self.resize_orig = None;
                 self.drag_grabbed = None;
                 self.drag_orig.clear();
+                self.drag_clamp_rects.clear();
+                self.drag_moved = false;
                 self.resize_members.clear();
                 Task::none()
             }
@@ -12257,6 +12852,18 @@ impl Application for App {
             }
             Message::DesignerLayoutOp(op) => {
                 self.designer_layout_op(op);
+                Task::none()
+            }
+            Message::PropParentSelected(parent) => {
+                self.designer_set_parent(parent);
+                Task::none()
+            }
+            Message::PropTabPageSelected(page) => {
+                self.designer_set_tab_page(page);
+                Task::none()
+            }
+            Message::HierarchySelect(id) => {
+                self.designer_hierarchy_select(id);
                 Task::none()
             }
             Message::FlexSchemaSelected(choice) => {
@@ -12382,8 +12989,12 @@ impl Application for App {
                 }
                 if let Ok(x) = v.trim().parse::<i32>() {
                     self.prop_edit_begin("x");
-                    if let Some(c) = self.selected_control_mut() {
-                        c.x = x;
+                    // move_control: embedded children
+                    // follow a typed move too.
+                    if let (Some(id), Some(form)) = (self.selected_control.clone(), &mut self.form)
+                    {
+                        let y = form.control(&id).map(|c| c.y).unwrap_or(0);
+                        form.move_control(&id, x, y);
                         self.form_dirty = true;
                     }
                 }
@@ -12397,8 +13008,10 @@ impl Application for App {
                 }
                 if let Ok(y) = v.trim().parse::<i32>() {
                     self.prop_edit_begin("y");
-                    if let Some(c) = self.selected_control_mut() {
-                        c.y = y;
+                    if let (Some(id), Some(form)) = (self.selected_control.clone(), &mut self.form)
+                    {
+                        let x = form.control(&id).map(|c| c.x).unwrap_or(0);
+                        form.move_control(&id, x, y);
                         self.form_dirty = true;
                     }
                 }
@@ -12472,16 +13085,21 @@ impl Application for App {
                 if self.selected_control.is_some() {
                     self.prop_edit_begin("items");
                 }
-                if let Some(c) = self.selected_control_mut() {
-                    c.items = parse_items(&v);
-                    // Keep the selection inside the new list.
-                    if c.selected >= c.items.len() as i32 {
-                        c.selected = c.items.len() as i32 - 1;
+                if let (Some(id), Some(form)) = (self.selected_control.clone(), &mut self.form) {
+                    if let Some(c) = form.control_mut(&id) {
+                        c.items = parse_items(&v);
+                        // Keep the selection inside the new list.
+                        if c.selected >= c.items.len() as i32 {
+                            c.selected = c.items.len() as i32 - 1;
+                        }
+                        // Tab bodies stay parallel to titles.
+                        if c.kind == ControlKind::Tabs {
+                            c.page_texts.resize(c.items.len(), String::new());
+                        }
                     }
-                    // Tab bodies stay parallel to titles.
-                    if c.kind == ControlKind::Tabs {
-                        c.page_texts.resize(c.items.len(), String::new());
-                    }
+                    // Embedded children on a removed page
+                    // land on the last remaining page.
+                    form.clamp_tab_children(&id);
                     self.form_dirty = true;
                 }
                 Task::none()
@@ -18415,42 +19033,91 @@ impl App {
         widget::column(rows).spacing(3).into()
     }
 
-    /// Hierarchy/control list (Tier 1): every control in
-    /// z-order (1 = back, last = front), click selects —
-    /// including hidden/overlapped controls the canvas
-    /// cannot reach. 🔒 locked, ◌ hidden.
+    /// Hierarchy/control list (Tier 1, nested in Tier 2):
+    /// every control, children indented under their
+    /// container, click selects — including hidden /
+    /// overlapped / other-page controls the canvas
+    /// cannot reach.
     fn hierarchy_items(&self) -> Vec<Element<'_, Message>> {
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         let Some(form) = &self.form else {
             return items;
         };
-        items.push(self.caps_head("Controls (z-order)"));
+        items.push(self.caps_head("Controls (hierarchy)"));
         if form.controls.is_empty() {
             items.push(widget::text("No controls yet — place one from the Toolbox.").into());
             return items;
         }
+        // Tree order (Tier 2 containers): roots in
+        // z-order, children indented under their
+        // container; click selects and reveals the tab
+        // page a nested control sits on. 🔒 locked,
+        // ◌ hidden / not shown (hidden ancestor or
+        // another tab page).
         let selected = self.selection_ids();
-        for (i, c) in form.controls.iter().enumerate() {
+        for (id, depth) in form.hierarchy_order() {
+            let Some(c) = form.control(&id) else {
+                continue;
+            };
+            let page_note = c
+                .parent
+                .as_deref()
+                .and_then(|parent| form.control(parent))
+                .filter(|parent| parent.kind == ControlKind::Tabs)
+                .map(|parent| {
+                    format!(
+                        " · page '{}'",
+                        parent
+                            .items
+                            .get(c.tab_page)
+                            .cloned()
+                            .unwrap_or_else(|| format!("{}", c.tab_page + 1))
+                    )
+                })
+                .unwrap_or_default();
+            let child_count = form.children_of(&c.id).len();
+            let children_note = if child_count > 0 {
+                format!(
+                    " · {} {}",
+                    child_count,
+                    plural(child_count, "child", "children")
+                )
+            } else {
+                String::new()
+            };
             let label = format!(
-                "{}. {} · {}{}{}",
-                i + 1,
+                "{}{} · {}{}{}{}{}",
+                if depth > 0 { "↳ " } else { "" },
                 c.name,
                 c.kind.label(),
+                page_note,
+                children_note,
                 if c.locked { " 🔒" } else { "" },
-                if c.visible { "" } else { " ◌ hidden" }
+                if !c.visible {
+                    " ◌ hidden"
+                } else if !form.is_effectively_visible(&c.id) {
+                    " ◌ not shown"
+                } else {
+                    ""
+                }
             );
             let button: Element<'_, Message> = if selected.contains(&c.id) {
                 widget::button::standard(label)
-                    .on_press(Message::CanvasSelect(Some(c.id.clone())))
+                    .on_press(Message::HierarchySelect(c.id.clone()))
                     .width(Length::Fill)
                     .into()
             } else {
                 widget::button::text(label)
-                    .on_press(Message::CanvasSelect(Some(c.id.clone())))
+                    .on_press(Message::HierarchySelect(c.id.clone()))
                     .width(Length::Fill)
                     .into()
             };
-            items.push(button);
+            items.push(
+                widget::container(button)
+                    .padding([0, 0, 0, (depth as u16) * 16])
+                    .width(Length::Fill)
+                    .into(),
+            );
         }
         items
     }
@@ -18906,6 +19573,104 @@ impl App {
                 // was ~600px of unwrapped text in a 260px panel,
                 // so its tail was cut off.
                 items.push(widget::text(format!("{} · {}", c.kind.label(), c.id)).into());
+                // Parent selector (Tier 2 containers), in
+                // the existing Properties home: embed the
+                // primary into a Panel/Frame/Tabs or
+                // un-embed it, without dragging. Own
+                // descendants are listed too — pressing one
+                // logs the cycle refusal, never silent.
+                if let Some(form) = &self.form {
+                    items.push(self.caps_head("Parent"));
+                    let parent = c
+                        .parent
+                        .as_deref()
+                        .and_then(|parent_id| form.control(parent_id));
+                    items.push(
+                        widget::text(match parent {
+                            Some(parent) => format!(
+                                "Parent: {} ({}) — moves with it, clipped to it. Drag out or pick Form to un-embed.",
+                                parent.name,
+                                parent.kind.label()
+                            ),
+                            None => "Parent: Form — drag onto a Panel/Frame/Tabs to embed, or pick one:".to_string(),
+                        })
+                        .into(),
+                    );
+                    let parent_button = |label: String, target: Option<String>, current: bool| {
+                        let label = if current {
+                            format!("✓ {label}")
+                        } else {
+                            label
+                        };
+                        if current {
+                            widget::button::standard(label)
+                                .on_press(Message::PropParentSelected(target))
+                                .width(Length::Fill)
+                                .into()
+                        } else {
+                            widget::button::text(label)
+                                .on_press(Message::PropParentSelected(target))
+                                .width(Length::Fill)
+                                .into()
+                        }
+                    };
+                    items.push(parent_button(
+                        "Form (un-embed)".to_string(),
+                        None,
+                        parent.is_none(),
+                    ));
+                    for candidate in form
+                        .controls
+                        .iter()
+                        .filter(|candidate| candidate.kind.is_container() && candidate.id != c.id)
+                    {
+                        let own_child = form.is_descendant_of(&candidate.id, &c.id);
+                        let label = format!(
+                            "Embed in {} ({}){}{}",
+                            candidate.name,
+                            candidate.kind.label(),
+                            if candidate.locked { " 🔒" } else { "" },
+                            if own_child {
+                                " — own child, cannot"
+                            } else {
+                                ""
+                            }
+                        );
+                        items.push(parent_button(
+                            label,
+                            Some(candidate.id.clone()),
+                            parent.is_some_and(|parent| parent.id == candidate.id),
+                        ));
+                    }
+                    if let Some(parent) = parent.filter(|parent| parent.kind == ControlKind::Tabs) {
+                        items.push(widget::text("Tab page:").into());
+                        for (page, title) in parent.items.iter().enumerate() {
+                            let label = if c.tab_page == page {
+                                format!("✓ Page {}: {title}", page + 1)
+                            } else {
+                                format!("Page {}: {title}", page + 1)
+                            };
+                            items.push(
+                                widget::button::text(label)
+                                    .on_press(Message::PropTabPageSelected(page))
+                                    .width(Length::Fill)
+                                    .into(),
+                            );
+                        }
+                    }
+                    let child_count = form.descendants(&c.id).len();
+                    if c.kind.is_container() {
+                        items.push(
+                            widget::text(format!(
+                                "{} holds {} embedded {} — deleting it deletes them too (one undo restores all).",
+                                c.name,
+                                child_count,
+                                plural(child_count, "control", "controls")
+                            ))
+                            .into(),
+                        );
+                    }
+                }
                 // Events list (Tier 1): per-kind events,
                 // ✓ when the handler already exists in
                 // src/main.rs, click inserts/jumps to stub.
@@ -20171,6 +20936,8 @@ mod tests {
             resize_orig: None,
             drag_grabbed: None,
             drag_orig: Vec::new(),
+            drag_moved: false,
+            drag_clamp_rects: Vec::new(),
             resize_members: Vec::new(),
             flex_schema: FormSchema::default_empty(),
             flex_schema_choice: FlexSchemaChoice::Empty,
@@ -21759,7 +22526,7 @@ mod tests {
         let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::Se));
         let _ = app.update(Message::CanvasResizeTo(30.0, 20.0));
         let _ = app.update(Message::CanvasResizeTo(40.0, 24.0));
-        let _ = app.update(Message::CanvasDragEnd);
+        let _ = app.update(Message::CanvasDragEnd(None));
         let c = &app.form.as_ref().unwrap().controls[0];
         assert_eq!(
             (c.x, c.y, c.w, c.h),
@@ -21781,7 +22548,7 @@ mod tests {
         app.settings.designer_grid_snap = true;
         let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::E));
         let _ = app.update(Message::CanvasResizeTo(13.0, 0.0));
-        let _ = app.update(Message::CanvasDragEnd);
+        let _ = app.update(Message::CanvasDragEnd(None));
         let c = &app.form.as_ref().unwrap().controls[0];
         assert_eq!(c.x, 100);
         assert_eq!((c.x + c.w as i32) % 20, 0, "right edge on grid");
@@ -21791,7 +22558,7 @@ mod tests {
         let before = app.form.as_ref().unwrap().controls[0].clone();
         let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::Nw));
         let _ = app.update(Message::CanvasResizeTo(-33.0, -27.0));
-        let _ = app.update(Message::CanvasDragEnd);
+        let _ = app.update(Message::CanvasDragEnd(None));
         let c = &app.form.as_ref().unwrap().controls[0];
         assert_eq!(c.x % 20, 0, "left edge on grid");
         assert_eq!(c.y % 20, 0, "top edge on grid");
@@ -21801,7 +22568,7 @@ mod tests {
         // A handle click with no drag leaves no undo entry.
         let entries = app.form_undo_stack.len();
         let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::Se));
-        let _ = app.update(Message::CanvasDragEnd);
+        let _ = app.update(Message::CanvasDragEnd(None));
         assert_eq!(app.form_undo_stack.len(), entries);
     }
 
@@ -21890,7 +22657,7 @@ mod tests {
             .designer_guides
             .iter()
             .any(|g| g.vertical && g.position == 220.0));
-        let _ = app.update(Message::CanvasDragEnd);
+        let _ = app.update(Message::CanvasDragEnd(None));
         assert!(app.designer_guides.is_empty());
     }
 
@@ -22065,7 +22832,7 @@ mod tests {
         let _ = app.update(Message::CanvasDragBegin(ids[0].clone()));
         let _ = app.update(Message::CanvasDragTo(120.0, 100.0));
         let _ = app.update(Message::CanvasDragTo(140.0, 120.0));
-        let _ = app.update(Message::CanvasDragEnd);
+        let _ = app.update(Message::CanvasDragEnd(None));
         let form = app.form.as_ref().unwrap();
         assert_eq!((form.controls[0].x, form.controls[0].y), (140, 120));
         assert_eq!((form.controls[1].x, form.controls[1].y), (340, 120));
@@ -22079,7 +22846,7 @@ mod tests {
         // the set at the form edge, relative offsets kept.
         let _ = app.update(Message::CanvasDragBegin(ids[0].clone()));
         let _ = app.update(Message::CanvasDragTo(5000.0, 5000.0));
-        let _ = app.update(Message::CanvasDragEnd);
+        let _ = app.update(Message::CanvasDragEnd(None));
         let form = app.form.as_ref().unwrap();
         assert_eq!(form.controls[1].x + form.controls[1].w as i32, 640);
         assert_eq!(form.controls[0].x, 640 - 120 - 200);
@@ -22096,7 +22863,7 @@ mod tests {
             .collect();
         let _ = app.update(Message::CanvasDragBegin(ids[2].clone()));
         let _ = app.update(Message::CanvasDragTo(300.0, 300.0));
-        let _ = app.update(Message::CanvasDragEnd);
+        let _ = app.update(Message::CanvasDragEnd(None));
         let after: Vec<(i32, i32)> = app
             .form
             .as_ref()
@@ -22112,7 +22879,7 @@ mod tests {
         app.settings.designer_grid_snap = true;
         let _ = app.update(Message::CanvasDragBegin(ids[0].clone()));
         let _ = app.update(Message::CanvasDragTo(173.0, 147.0));
-        let _ = app.update(Message::CanvasDragEnd);
+        let _ = app.update(Message::CanvasDragEnd(None));
         let form = app.form.as_ref().unwrap();
         assert_eq!((form.controls[0].x, form.controls[0].y), (180, 140));
         assert_eq!((form.controls[1].x, form.controls[1].y), (380, 140));
@@ -22142,7 +22909,7 @@ mod tests {
         let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::Se));
         let _ = app.update(Message::CanvasResizeTo(80.0, 36.0));
         let _ = app.update(Message::CanvasResizeTo(160.0, 72.0));
-        let _ = app.update(Message::CanvasDragEnd);
+        let _ = app.update(Message::CanvasDragEnd(None));
         let form = app.form.as_ref().unwrap();
         assert_eq!(
             (
@@ -22172,7 +22939,7 @@ mod tests {
         let _ = app.update(Message::CanvasToggleSelect(ids[0].clone()));
         let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::Se));
         let _ = app.update(Message::CanvasResizeTo(60.0, 0.0));
-        let _ = app.update(Message::CanvasDragEnd);
+        let _ = app.update(Message::CanvasDragEnd(None));
         let form = app.form.as_ref().unwrap();
         assert_eq!(form.controls[0].w, 180);
         assert_eq!(
@@ -23123,5 +23890,228 @@ mod tests {
         build_frame(&mut tree, app.properties_view(260.0));
         build_frame(&mut tree, app.designer_view(DesignerPlacement::Docked));
         build_frame(&mut tree, app.designer_view(DesignerPlacement::Docked));
+    }
+
+    // --- Tier 2 real flat containers ---
+
+    #[test]
+    fn tier2_containers_place_drag_embed_unembed_one_undo() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        // Placing onto a Panel embeds the new control.
+        let _ = app.update(Message::CanvasPlace(ControlKind::Panel, 100.0, 100.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 120.0, 140.0));
+        let form = app.form.as_ref().unwrap();
+        let panel = form.controls[0].id.clone();
+        let button = form.controls[1].id.clone();
+        assert_eq!(
+            form.control(&button).unwrap().parent.as_deref(),
+            Some(panel.as_str())
+        );
+        assert!(logged(&app, "Placed Button1 (Button) in Panel1"));
+        // Dragging the Panel carries the child; drop
+        // cursor inside itself keeps it a root.
+        let _ = app.update(Message::CanvasDragBegin(panel.clone()));
+        let _ = app.update(Message::CanvasDragTo(150.0, 130.0));
+        let _ = app.update(Message::CanvasDragEnd(Some((160.0, 140.0))));
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(
+            (
+                form.control(&button).unwrap().x,
+                form.control(&button).unwrap().y
+            ),
+            (170, 170),
+            "child moves with parent"
+        );
+        // One undo restores both.
+        let _ = app.update(Message::FormUndo);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(
+            (
+                form.control(&panel).unwrap().x,
+                form.control(&button).unwrap().x
+            ),
+            (100, 120)
+        );
+        // Dragging the child out un-embeds on release;
+        // one undo restores position AND parent.
+        let _ = app.update(Message::CanvasDragBegin(button.clone()));
+        let _ = app.update(Message::CanvasDragTo(400.0, 300.0));
+        let _ = app.update(Message::CanvasDragEnd(Some((410.0, 310.0))));
+        assert_eq!(
+            app.form.as_ref().unwrap().control(&button).unwrap().parent,
+            None
+        );
+        assert!(logged(&app, "Un-embedded Button1 onto the form"));
+        let _ = app.update(Message::FormUndo);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(
+            form.control(&button).unwrap().parent.as_deref(),
+            Some(panel.as_str())
+        );
+        assert_eq!(form.control(&button).unwrap().x, 120);
+        // A plain click (no move) never re-parents.
+        let _ = app.update(Message::CanvasDragBegin(button.clone()));
+        let _ = app.update(Message::CanvasDragEnd(Some((500.0, 400.0))));
+        assert_eq!(
+            app.form
+                .as_ref()
+                .unwrap()
+                .control(&button)
+                .unwrap()
+                .parent
+                .as_deref(),
+            Some(panel.as_str())
+        );
+        // Cycle refusal through Properties Parent selector:
+        // Panel cannot embed into its own child Frame.
+        let _ = app.update(Message::CanvasPlace(ControlKind::Frame, 110.0, 110.0));
+        let frame = app
+            .form
+            .as_ref()
+            .unwrap()
+            .controls
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(
+            app.form
+                .as_ref()
+                .unwrap()
+                .control(&frame)
+                .unwrap()
+                .parent
+                .as_deref(),
+            Some(panel.as_str()),
+            "frame placed in panel"
+        );
+        app.set_selection(Some(panel.clone()));
+        let _ = app.update(Message::PropParentSelected(Some(frame)));
+        assert_eq!(
+            app.form.as_ref().unwrap().control(&panel).unwrap().parent,
+            None
+        );
+        assert!(logged(&app, "own child"));
+    }
+
+    #[test]
+    fn tier2_containers_delete_duplicate_copy_paste_locked() {
+        let mut app = test_app();
+        let mut form = Form::new("FMain", 640, 480);
+        let panel = form.add_control(ControlKind::Panel, 100, 100).id.clone();
+        let button = form.add_control(ControlKind::Button, 120, 140).id.clone();
+        form.embed(&button, &panel, 0).unwrap();
+        app.form = Some(form);
+        app.designer_active = DesignerActive::Form(0);
+        // Duplicate copies the subtree.
+        app.set_selection(Some(panel.clone()));
+        app.designer_duplicate_selected();
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 4);
+        assert!(logged(&app, "embedded children copied"));
+        // Copy + paste remaps parent links.
+        app.set_selection(Some(panel.clone()));
+        app.designer_copy_selected(false);
+        app.designer_paste_controls();
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.controls.len(), 6);
+        assert!(form.validate().is_ok(), "{:?}", form.validate());
+        // Locked child blocks deleting the container.
+        app.form
+            .as_mut()
+            .unwrap()
+            .control_mut(&button)
+            .unwrap()
+            .locked = true;
+        app.set_selection(Some(panel.clone()));
+        app.designer_delete_selected();
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 6);
+        assert!(logged(&app, "not deleted"));
+        // Unlocked: deleting the Panel deletes its child,
+        // one undo restores both.
+        app.form
+            .as_mut()
+            .unwrap()
+            .control_mut(&button)
+            .unwrap()
+            .locked = false;
+        app.set_selection(Some(panel.clone()));
+        app.designer_delete_selected();
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.controls.len(), 4);
+        assert!(form.control(&button).is_none());
+        let _ = app.update(Message::FormUndo);
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 6);
+    }
+
+    #[test]
+    fn tier2_containers_tabs_hierarchy_hit_test_and_properties() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        let _ = app.update(Message::CanvasPlace(ControlKind::Tabs, 50.0, 50.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 70.0, 100.0));
+        let form = app.form.as_ref().unwrap();
+        let tabs = form.controls[0].id.clone();
+        let button = form.controls[1].id.clone();
+        assert_eq!(
+            form.control(&button).unwrap().parent.as_deref(),
+            Some(tabs.as_str())
+        );
+        // Properties Parent selector: un-embed, re-embed,
+        // move to page 2 (Tabs switches to reveal it).
+        app.set_selection(Some(button.clone()));
+        let _ = app.update(Message::PropParentSelected(None));
+        assert_eq!(
+            app.form.as_ref().unwrap().control(&button).unwrap().parent,
+            None
+        );
+        let _ = app.update(Message::PropParentSelected(Some(tabs.clone())));
+        let _ = app.update(Message::PropTabPageSelected(1));
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.control(&button).unwrap().tab_page, 1);
+        assert_eq!(form.control(&tabs).unwrap().selected, 1);
+        // Hierarchy click reveals the child's page.
+        app.form
+            .as_mut()
+            .unwrap()
+            .control_mut(&tabs)
+            .unwrap()
+            .selected = 0;
+        app.clear_selection();
+        let _ = app.update(Message::HierarchySelect(button.clone()));
+        assert_eq!(app.selected_control.as_deref(), Some(button.as_str()));
+        assert_eq!(
+            app.form.as_ref().unwrap().control(&tabs).unwrap().selected,
+            1
+        );
+        assert!(logged(&app, "Showing Tabs1 page 2"));
+        // Properties (Parent section + hierarchy) builds
+        // and diffs cleanly twice.
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.properties_view(260.0));
+        build_frame(&mut tree, app.properties_view(260.0));
+        // Hit test: innermost child wins inside the
+        // container; the clipped-away part is not hit.
+        let mut form = Form::new("FMain", 640, 480);
+        let panel = form.add_control(ControlKind::Panel, 100, 100).id.clone();
+        let child = form.add_control(ControlKind::Button, 260, 140).id.clone();
+        form.embed(&child, &panel, 0).unwrap();
+        let data = FormCanvasData {
+            form,
+            selected: None,
+            selected_set: Vec::new(),
+            guides: Vec::new(),
+            pending: None,
+            palette: ThemeId::PlutoDark.palette(),
+        };
+        // Button spans 260..380, Panel clips at 300.
+        assert_eq!(data.hit_test(280.0, 150.0).unwrap().name, "Button1");
+        assert!(
+            data.hit_test(340.0, 150.0).is_none(),
+            "clipped part not hit"
+        );
+        assert_eq!(data.hit_test(150.0, 150.0).unwrap().name, "Panel1");
     }
 }
