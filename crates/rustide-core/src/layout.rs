@@ -391,6 +391,123 @@ pub fn clamp_rect_to(
     }
 }
 
+/// Renderer-level clip rect for the designer canvas: the canvas
+/// column's layout bounds intersected with the viewport. This is
+/// the rect handed to `Renderer::with_layer` by the app's
+/// `ClippedCanvas` wrapper. It exists because the previous fix's
+/// `container(...).clip(true)` never clipped canvas geometry at
+/// all: in the pinned iced, `Container::draw` with `clip` only
+/// swaps the `viewport` argument it passes to its content, and
+/// `Canvas::draw` ignores that argument (`_viewport`) — it draws
+/// its geometry into the renderer's current (base, window-sized)
+/// layer, whose triangle pass paints over neighbouring panels'
+/// quads. `with_layer(bounds)` is the mechanism scrollable/float
+/// use: it creates a layer whose bounds become the triangle
+/// render bounds (scissor), and layers created later (Properties'
+/// scrollable) paint over it. `None` = nothing visible, draw
+/// nothing. NaN/degenerate input degrades to `None`, never panic.
+pub fn canvas_clip_rect(
+    bounds: (f32, f32, f32, f32),
+    viewport: (f32, f32, f32, f32),
+) -> Option<(f32, f32, f32, f32)> {
+    if [bounds.0, bounds.1, bounds.2, bounds.3]
+        .iter()
+        .any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    clamp_rect_to(bounds, viewport)
+}
+
+/// Did the canvas layout bounds change since the last frame the
+/// program saw? The form canvas keeps no geometry cache — every
+/// `draw` builds a fresh `Frame` keyed by the current bounds —
+/// but a resize (maximise -> un-maximise) must still force a
+/// redraw with the new bounds instead of letting the compositor
+/// keep presenting the old surface while panels relayout around
+/// it. `None` (first frame) counts as changed. Sub-pixel jitter
+/// (< 0.5px) does not, so a resize drag does not request a
+/// redraw per intermediate event beyond the frames it already
+/// gets. NaN bounds count as changed (degrade to redraw).
+pub fn canvas_bounds_changed(
+    previous: Option<(f32, f32, f32, f32)>,
+    bounds: (f32, f32, f32, f32),
+) -> bool {
+    let Some(previous) = previous else {
+        return true;
+    };
+    [previous.0, previous.1, previous.2, previous.3]
+        .iter()
+        .zip([bounds.0, bounds.1, bounds.2, bounds.3].iter())
+        .any(|(a, b)| !a.is_finite() || !b.is_finite() || (a - b).abs() >= 0.5)
+}
+
+/// Dotted-grid dot centres for the designer canvas, in canvas
+/// space. Dots sit on the form's grid (every `spacing` form
+/// units, offset one step from the form corner) and are kept
+/// only inside `visible` — the form rect intersected with the
+/// canvas bounds — so no dot vertex is ever generated outside
+/// the canvas column, at any zoom/pan or after a bounds shrink.
+/// Pure so the shrink case is a unit test, not a hope: geometry
+/// is regenerated from the current bounds every frame, and this
+/// is the exact set of centres the draw path fills.
+pub fn grid_dot_positions(
+    form: (f32, f32, f32, f32),
+    visible: (f32, f32, f32, f32),
+    spacing: f32,
+    scale: f32,
+) -> Vec<(f32, f32)> {
+    let step = spacing * scale;
+    if step.is_nan() || step <= 0.0 || !step.is_finite() {
+        return Vec::new();
+    }
+    let mut dots = Vec::new();
+    let mut gy = form.1 + step;
+    while gy < form.1 + form.3 {
+        if gy >= visible.1 && gy <= visible.1 + visible.3 {
+            let mut gx = form.0 + step;
+            while gx < form.0 + form.2 {
+                if gx >= visible.0 && gx <= visible.0 + visible.2 {
+                    dots.push((gx, gy));
+                }
+                gx += step;
+            }
+        }
+        gy += step;
+    }
+    dots
+}
+
+/// Major ruler tick positions (canvas px along one axis) plus
+/// their form-unit values: ticks start one step before the
+/// visible range so edge labels draw, and every returned
+/// position is `< bounds_len` — a tick vertex is never
+/// generated past the canvas edge, however large the bounds
+/// were on the previous (maximised) frame. `origin` is the
+/// form corner in canvas px, `ruler_px` the ruler strip
+/// thickness the ticks must clear.
+pub fn ruler_major_positions(
+    origin: f32,
+    scale: f32,
+    step: f32,
+    ruler_px: f32,
+    bounds_len: f32,
+) -> Vec<(f32, f32)> {
+    if scale.is_nan() || scale <= 0.0 || step.is_nan() || step <= 0.0 || !bounds_len.is_finite() {
+        return Vec::new();
+    }
+    let mut ticks = Vec::new();
+    let mut g = ((ruler_px - origin) / scale / step).floor() * step;
+    while origin + g * scale < bounds_len {
+        let px = origin + g * scale;
+        if px >= ruler_px {
+            ticks.push((px, g));
+        }
+        g += step;
+    }
+    ticks
+}
+
 /// Split `available` height between the middle row and the bottom
 /// panel by portion (middle:bottom). The two parts always sum to
 /// `available` and neither is negative, so a short window shrinks
@@ -1456,6 +1573,94 @@ mod tests {
         assert_eq!(clip_rect_to_bounds(inside, 500.0, 460.0), Some(inside));
         // Degenerate bounds clip everything.
         assert_eq!(clip_rect_to_bounds(inside, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn canvas_clip_rect_is_column_intersect_viewport() {
+        // Designer column between Toolbox (230) and Properties
+        // (260) in a 1160x800 window: the layer clip is exactly
+        // the column, never the window.
+        let column = (230.0, 40.0, 670.0, 640.0);
+        let window = (0.0, 0.0, 1160.0, 800.0);
+        assert_eq!(canvas_clip_rect(column, window), Some(column));
+        // Bounds left over from a maximised layout, larger than
+        // the now-smaller viewport: clipped to the viewport.
+        let stale = (230.0, 40.0, 1200.0, 900.0);
+        assert_eq!(
+            canvas_clip_rect(stale, window),
+            Some((230.0, 40.0, 930.0, 760.0))
+        );
+        // Fully outside / degenerate / NaN: draw nothing.
+        assert_eq!(canvas_clip_rect((2000.0, 0.0, 100.0, 100.0), window), None);
+        assert_eq!(canvas_clip_rect((0.0, 0.0, 0.0, 100.0), window), None);
+        assert_eq!(
+            canvas_clip_rect((f32::NAN, 0.0, 100.0, 100.0), window),
+            None
+        );
+    }
+
+    #[test]
+    fn canvas_bounds_changed_detects_unmaximise_shrink() {
+        let maximised = (230.0, 40.0, 1430.0, 940.0);
+        let restored = (230.0, 40.0, 670.0, 640.0);
+        assert!(canvas_bounds_changed(None, restored));
+        assert!(canvas_bounds_changed(Some(maximised), restored));
+        assert!(canvas_bounds_changed(Some(restored), maximised));
+        // Same bounds, and sub-pixel jitter: no forced redraw.
+        assert!(!canvas_bounds_changed(Some(restored), restored));
+        assert!(!canvas_bounds_changed(
+            Some(restored),
+            (230.2, 40.1, 670.3, 639.8)
+        ));
+        // Position-only change (panel toggled) also counts.
+        assert!(canvas_bounds_changed(
+            Some(restored),
+            (0.0, 40.0, 900.0, 640.0)
+        ));
+    }
+
+    #[test]
+    fn grid_dots_and_ruler_ticks_regenerate_inside_shrunk_bounds() {
+        // Maximised frame, then un-maximised: geometry is rebuilt
+        // from the current bounds, and every generated dot/tick
+        // vertex lies inside the shrunk canvas column — the
+        // Erin-photo spill (dots/title/ruler over Properties and
+        // the bottom rows) cannot be produced by these sets.
+        for (bw, bh) in [(1430.0, 940.0), (670.0, 640.0), (500.0, 460.0)] {
+            let t = canvas_transform_zoomed(640.0, 480.0, bw, bh, None, (400.0, 300.0));
+            let frect = form_rect(t, 640.0, 480.0);
+            let visible = clip_rect_to_bounds(frect, bw, bh).expect("form visible");
+            let dots = grid_dot_positions(frect, visible, 20.0, t.scale);
+            assert!(!dots.is_empty(), "dots at {bw}x{bh}");
+            for (x, y) in &dots {
+                assert!(
+                    *x >= 0.0 && *x <= bw && *y >= 0.0 && *y <= bh,
+                    "dot ({x},{y}) outside {bw}x{bh}"
+                );
+                assert!(
+                    *x <= visible.0 + visible.2 && *y <= visible.1 + visible.3,
+                    "dot ({x},{y}) outside visible form {visible:?}"
+                );
+            }
+            let step = ruler_step(t.scale);
+            for (px, _g) in ruler_major_positions(t.ox, t.scale, step, 18.0, bw) {
+                assert!(px >= 18.0 && px < bw, "tick {px} outside width {bw}");
+            }
+            for (py, _g) in ruler_major_positions(t.oy, t.scale, step, 18.0, bh) {
+                assert!(py >= 18.0 && py < bh, "tick {py} outside height {bh}");
+            }
+        }
+        // Zoomed past fit with a stale pan: form extends past the
+        // bounds, dots still stop at the visible intersection.
+        let t = canvas_transform_zoomed(640.0, 480.0, 670.0, 640.0, Some(2.0), (0.0, 0.0));
+        let frect = form_rect(t, 640.0, 480.0);
+        let visible = clip_rect_to_bounds(frect, 670.0, 640.0).unwrap();
+        for (x, y) in grid_dot_positions(frect, visible, 20.0, t.scale) {
+            assert!((0.0..=670.0).contains(&x) && (0.0..=640.0).contains(&y));
+        }
+        // Degenerate inputs produce nothing, never panic/hang.
+        assert!(grid_dot_positions(frect, visible, 20.0, 0.0).is_empty());
+        assert!(ruler_major_positions(0.0, 0.0, 100.0, 18.0, 670.0).is_empty());
     }
 
     #[test]

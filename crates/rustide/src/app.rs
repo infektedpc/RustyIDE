@@ -79,10 +79,11 @@ use rustide_core::history::{read_property, CommandHistory, EditCommand, Property
 use rustide_core::i18n::{self, Catalog};
 use rustide_core::icon::{self, IconImage, Rgba, ICON_SIZES};
 use rustide_core::layout::{
-    canvas_to_form, canvas_transform_zoomed, clamp_group_delta, clamp_rect_to, clip_rect_to_bounds,
-    context_menu_rect, context_menu_row_at, control_rect, creation_rect, form_rect, lasso_rect,
-    layout_op_rects, nudge_rect, plural, rect_intersects_lasso, resize_by_key, resize_handle_at,
-    resize_rect, ruler_step, scale_rects_to_bbox, selection_bbox, snap_move_to_guides,
+    canvas_bounds_changed, canvas_clip_rect, canvas_to_form, canvas_transform_zoomed,
+    clamp_group_delta, clamp_rect_to, clip_rect_to_bounds, context_menu_rect, context_menu_row_at,
+    control_rect, creation_rect, form_rect, grid_dot_positions, lasso_rect, layout_op_rects,
+    nudge_rect, plural, rect_intersects_lasso, resize_by_key, resize_handle_at, resize_rect,
+    ruler_major_positions, ruler_step, scale_rects_to_bbox, selection_bbox, snap_move_to_guides,
     snap_resize_to_guides, snap_value, truncate_middle, window_to_form, zoom_at_cursor, zoom_step,
     Guide, LayoutOp, Rect, ResizeHandle, CONTEXT_MENU_ROW_H, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
 };
@@ -215,7 +216,7 @@ fn nowrap_text<'a>(
 }
 
 /// Right inset for a dialog's scrollable column (Settings,
-/// Project Properties). libcosmic's vertical scrollbar floats
+/// Project Properties, Help reader, New Project wizard). libcosmic's vertical scrollbar floats
 /// over the content's right edge (8px default, no layout
 /// space), so a plain 4px column padding left the Settings
 /// toggle switches' right edge clipped under it (Erin photo,
@@ -2182,6 +2183,175 @@ pub enum Message {
 // controls, and turns clicks/drags into messages.
 // ---------------------------------------------------------------------
 
+/// Renderer-level clip wrapper for canvas geometry.
+///
+/// Why this exists (Erin photo, 2026-12-15, spill still broken
+/// after the manual-clip fix in 390718e): the previous wrapper
+/// was `container(canvas).clip(true)`, but in the pinned iced
+/// `Container::draw` with `clip` only swaps the `viewport`
+/// argument passed to its content, and `Canvas::draw` ignores
+/// that argument (`_viewport`) — it draws geometry into the
+/// renderer's current layer, which for the designer body is
+/// the base, window-sized layer. The wgpu renderer paints a
+/// layer's triangle pass after its quads, so canvas meshes
+/// (dot grid, title strip, ruler ticks) paint over neighbouring
+/// panels whenever their vertices/scissor ever exceed the
+/// column (stale/intermediate resize bounds). The mechanism
+/// scrollable/float use is `Renderer::with_layer(bounds)`: it
+/// creates a layer whose bounds become the triangle render
+/// bounds (scissor = layer ∩ mesh clip), and layers created
+/// later (Properties' scrollable) paint over it. This wrapper
+/// does exactly that around the canvas, sized Fill x Fill in
+/// its column; everything else forwards to the content.
+struct ClippedCanvas<'a> {
+    content: Element<'a, Message>,
+}
+
+impl<'a> ClippedCanvas<'a> {
+    fn wrap(content: Element<'a, Message>) -> Element<'a, Message> {
+        Element::new(Self { content })
+    }
+}
+
+impl cosmic::iced::advanced::widget::Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for ClippedCanvas<'_>
+{
+    fn children(&self) -> Vec<cosmic::iced::advanced::widget::Tree> {
+        vec![cosmic::iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut cosmic::iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: Length::Fill,
+            height: Length::Fill,
+        }
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut cosmic::iced::advanced::widget::Tree,
+        renderer: &cosmic::Renderer,
+        limits: &cosmic::iced::advanced::layout::Limits,
+    ) -> cosmic::iced::advanced::layout::Node {
+        let limits = limits.width(Length::Fill).height(Length::Fill);
+        let node = self
+            .content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, &limits);
+        cosmic::iced::advanced::layout::Node::with_children(limits.max(), vec![node])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut cosmic::iced::advanced::widget::Tree,
+        layout: cosmic::iced::advanced::layout::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            layout.children().next().unwrap(),
+            renderer,
+            operation,
+        );
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut cosmic::iced::advanced::widget::Tree,
+        event: &cosmic::iced::Event,
+        layout: cosmic::iced::advanced::layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout.children().next().unwrap(),
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &cosmic::iced::advanced::widget::Tree,
+        layout: cosmic::iced::advanced::layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout.children().next().unwrap(),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &cosmic::iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &cosmic::iced::advanced::renderer::Style,
+        layout: cosmic::iced::advanced::layout::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::advanced::renderer::Renderer as _;
+        let bounds = layout.bounds();
+        let Some((x, y, w, h)) = canvas_clip_rect(
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (viewport.x, viewport.y, viewport.width, viewport.height),
+        ) else {
+            return;
+        };
+        let clip = Rectangle::new(Point::new(x, y), Size::new(w, h));
+        renderer.with_layer(clip, |renderer| {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                layout.children().next().unwrap(),
+                cursor,
+                &clip,
+            );
+        });
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut cosmic::iced::advanced::widget::Tree,
+        layout: cosmic::iced::advanced::layout::Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: cosmic::iced::Vector,
+    ) -> Option<
+        cosmic::iced::advanced::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>,
+    > {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout.children().next().unwrap(),
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
 /// Snapshot of the form the canvas draws (cloned each view()).
 #[derive(Clone)]
 struct FormCanvasData {
@@ -2246,6 +2416,15 @@ struct CanvasState {
     /// cleared on release / focus loss so it can never
     /// stick and eat a later click.
     space_down: bool,
+    /// Layout bounds (x, y, w, h) at the last event. The
+    /// canvas keeps no geometry cache — every draw builds a
+    /// fresh frame from the current bounds — but a bounds
+    /// change (maximise -> un-maximise) forces a redraw so
+    /// geometry is regenerated at the new size instead of
+    /// the old surface lingering over relaid-out panels
+    /// (Erin photo, 2026-12-15, still broken after the
+    /// manual-clip fix).
+    last_bounds: Option<(f32, f32, f32, f32)>,
 }
 
 enum DragInfo {
@@ -3170,6 +3349,15 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        // Bounds-change invalidation: no geometry cache exists
+        // to clear (draw rebuilds from current bounds), but a
+        // resize must force a fresh frame at the new bounds.
+        let bounds_tuple = (bounds.x, bounds.y, bounds.width, bounds.height);
+        let bounds_changed = canvas_bounds_changed(state.last_bounds, bounds_tuple);
+        state.last_bounds = Some(bounds_tuple);
+        if bounds_changed && matches!(event, canvas::Event::Window(_)) {
+            return Some(canvas::Action::request_redraw());
+        }
         // Modifier tracking + lasso Esc-cancel: mouse events
         // carry no modifiers in iced, so Ctrl-click and
         // Ctrl-drag read the state kept here from keyboard
@@ -3694,29 +3882,18 @@ fn draw_form_canvas(
     // they would merge into noise), drawn inside the form
     // rect by construction — no layout math is touched.
     if scale >= 0.35 {
-        let step = GRID_SPACING * scale;
-        let mut gy = fy + step;
-        while gy < fy + fh {
-            if gy < vy || gy > vy + vh {
-                gy += step;
-                continue;
-            }
-            let mut gx = fx + step;
-            while gx < fx + fw {
-                if gx < vx || gx > vx + vw {
-                    gx += step;
-                    continue;
-                }
-                frame.fill(
-                    &Path::circle(Point::new(gx, gy), (1.2 * scale).max(0.8)),
-                    Fill::from(hex_color_alpha(
-                        data.palette.canvas_grid,
-                        data.palette.canvas_grid_alpha,
-                    )),
-                );
-                gx += step;
-            }
-            gy += step;
+        // Dot centres from the pure core helper: only inside
+        // the visible form ∩ bounds, regenerated from the
+        // current bounds every frame (unit-tested shrink case).
+        for (gx, gy) in grid_dot_positions((fx, fy, fw, fh), (vx, vy, vw, vh), GRID_SPACING, scale)
+        {
+            frame.fill(
+                &Path::circle(Point::new(gx, gy), (1.2 * scale).max(0.8)),
+                Fill::from(hex_color_alpha(
+                    data.palette.canvas_grid,
+                    data.palette.canvas_grid_alpha,
+                )),
+            );
         }
     }
     // Title bar strip with the form name (drawn first, so a
@@ -4193,24 +4370,20 @@ fn draw_canvas_rulers(
     );
     let step = ruler_step(t.scale);
     let minor = step / 5.0;
-    // Top ruler: form x ticks. Start one step before the
-    // visible range so labels at the edge still draw.
-    let x_from = ((RULER_PX - t.ox) / t.scale / step).floor() * step;
-    let mut gx = x_from;
-    while t.ox + gx * t.scale < bounds.width {
-        let px = t.ox + gx * t.scale;
-        if px >= RULER_PX {
-            canvas_line(frame, px, RULER_PX - 7.0, px, RULER_PX, tick, 1.0);
-            canvas_text(
-                frame,
-                format!("{}", gx.round() as i32),
-                px + 3.0,
-                RULER_PX / 2.0,
-                9.0,
-                label_colour,
-                alignment::Horizontal::Left,
-            );
-        }
+    // Top ruler: form x ticks from the pure core helper —
+    // every major position is inside the current bounds,
+    // regenerated per frame (unit-tested shrink case).
+    for (px, gx) in ruler_major_positions(t.ox, t.scale, step, RULER_PX, bounds.width) {
+        canvas_line(frame, px, RULER_PX - 7.0, px, RULER_PX, tick, 1.0);
+        canvas_text(
+            frame,
+            format!("{}", gx.round() as i32),
+            px + 3.0,
+            RULER_PX / 2.0,
+            9.0,
+            label_colour,
+            alignment::Horizontal::Left,
+        );
         // Minor ticks between majors.
         for m in 1..5 {
             let mx = t.ox + (gx + minor * m as f32) * t.scale;
@@ -4218,32 +4391,25 @@ fn draw_canvas_rulers(
                 canvas_line(frame, mx, RULER_PX - 4.0, mx, RULER_PX, tick, 1.0);
             }
         }
-        gx += step;
     }
     // Left ruler: form y ticks, labels horizontal (small).
-    let y_from = ((RULER_PX - t.oy) / t.scale / step).floor() * step;
-    let mut gy = y_from;
-    while t.oy + gy * t.scale < bounds.height {
-        let py = t.oy + gy * t.scale;
-        if py >= RULER_PX {
-            canvas_line(frame, RULER_PX - 7.0, py, RULER_PX, py, tick, 1.0);
-            canvas_text(
-                frame,
-                format!("{}", gy.round() as i32),
-                RULER_PX / 2.0,
-                py - 6.0,
-                8.0,
-                label_colour,
-                alignment::Horizontal::Center,
-            );
-        }
+    for (py, gy) in ruler_major_positions(t.oy, t.scale, step, RULER_PX, bounds.height) {
+        canvas_line(frame, RULER_PX - 7.0, py, RULER_PX, py, tick, 1.0);
+        canvas_text(
+            frame,
+            format!("{}", gy.round() as i32),
+            RULER_PX / 2.0,
+            py - 6.0,
+            8.0,
+            label_colour,
+            alignment::Horizontal::Center,
+        );
         for m in 1..5 {
             let my = t.oy + (gy + minor * m as f32) * t.scale;
             if my >= RULER_PX && my < bounds.height {
                 canvas_line(frame, RULER_PX - 4.0, my, RULER_PX, my, tick, 1.0);
             }
         }
-        gy += step;
     }
 }
 
@@ -12494,8 +12660,13 @@ impl App {
                 widget::dialog::dialog()
                     .title("Help — key points")
                     .control(
-                        widget::scrollable(widget::column(items).spacing(8))
-                            .height(Length::Fixed(520.0)),
+                        widget::scrollable(widget::column(items).spacing(8).padding([
+                            4,
+                            DIALOG_SCROLL_RIGHT_INSET,
+                            4,
+                            4,
+                        ]))
+                        .height(Length::Fixed(520.0)),
                     )
                     .primary_action(widget::button::suggested("Close").on_press(Message::HelpClose))
                     .secondary_action(
@@ -12979,8 +13150,13 @@ impl App {
         let mut dialog = widget::dialog::dialog()
             .title(title)
             .control(
-                widget::scrollable(widget::column(items).spacing(10))
-                    .height(Length::Fixed(if step == 0 { 580.0 } else { 420.0 })),
+                widget::scrollable(widget::column(items).spacing(10).padding([
+                    4,
+                    DIALOG_SCROLL_RIGHT_INSET,
+                    4,
+                    4,
+                ]))
+                .height(Length::Fixed(if step == 0 { 580.0 } else { 420.0 })),
             )
             .max_width(if step == 0 { 760.0 } else { 560.0 });
         dialog = match step {
@@ -23422,14 +23598,13 @@ impl App {
             .into(),
             None => widget::text("No form open — open a .form.json from the Project Browser, or create a Graphical project.").into(),
         };
-        // Clip the canvas to its column: geometry must never
-        // paint over Toolbox/Properties/bottom rows at any
-        // window size (Erin un-maximise photo, 2026-12-15).
-        let canvas: Element<'_, Message> = widget::container(canvas)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .clip(true)
-            .into();
+        // Clip the canvas to its column at the RENDERER level
+        // (with_layer): container .clip(true) never clipped
+        // canvas geometry — Canvas ignores the viewport it
+        // swaps — so the dot grid/title/ruler still painted
+        // over Properties and the bottom rows after
+        // un-maximising (Erin photo, 2026-12-15).
+        let canvas: Element<'_, Message> = ClippedCanvas::wrap(canvas);
         let mut items: Vec<Element<'_, Message>> = vec![canvas];
         if self.form.is_some() {
             // Buttons on one row, the "Placing …" hint on its own
