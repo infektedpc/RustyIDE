@@ -601,6 +601,296 @@ pub fn snap_resize_to_guides(
     )
 }
 
+// --- Tier 2 multi-select completion (2026-12-15) ---
+//
+// Pure math for the completed multi-selection: lasso hit
+// testing, group-drag clamping, group-resize scaling, and
+// the align / distribute / make-same-size operations. The
+// app passes only the MOVABLE (unlocked) members' rects:
+// locked controls neither move nor define the reference
+// box, so an operation's result depends only on what it
+// can actually change. (Same-size is the one exception —
+// its reference size may come from a locked primary, which
+// is why it arrives as a plain size, not a rect.)
+
+/// A control rect in form units: (x, y, w, h).
+pub type Rect = (i32, i32, u32, u32);
+
+/// Bounding box of a set of rects; `None` for an empty set.
+pub fn selection_bbox(rects: &[Rect]) -> Option<Rect> {
+    let first = rects.first()?;
+    let (mut left, mut top) = (first.0, first.1);
+    let (mut right, mut bottom) = (first.0 + first.2 as i32, first.1 + first.3 as i32);
+    for &(x, y, w, h) in &rects[1..] {
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + w as i32);
+        bottom = bottom.max(y + h as i32);
+    }
+    Some((
+        left,
+        top,
+        (right - left).max(0) as u32,
+        (bottom - top).max(0) as u32,
+    ))
+}
+
+/// Normalise a lasso drag (start point, current point, form
+/// units) into a rect (x, y, w, h) with positive size,
+/// whichever direction the user dragged.
+pub fn lasso_rect(start: (f32, f32), current: (f32, f32)) -> (f32, f32, f32, f32) {
+    let x = start.0.min(current.0);
+    let y = start.1.min(current.1);
+    (
+        x,
+        y,
+        (start.0 - current.0).abs(),
+        (start.1 - current.1).abs(),
+    )
+}
+
+/// Does a control rect intersect the lasso rect? Lasso
+/// selection is INTERSECTING, not contained (Tier 2
+/// decision): touching a control with the rubber band
+/// selects it, which is how the Mockup Maker behaves and
+/// far more forgiving at small canvas scales. Merely
+/// sharing an edge (zero overlap area) does not count.
+pub fn rect_intersects_lasso(rect: Rect, lasso: (f32, f32, f32, f32)) -> bool {
+    (rect.0 as f32) < lasso.0 + lasso.2
+        && lasso.0 < (rect.0 + rect.2 as i32) as f32
+        && (rect.1 as f32) < lasso.1 + lasso.3
+        && lasso.1 < (rect.1 + rect.3 as i32) as f32
+}
+
+/// Clamp a group-drag delta so every rect in the set stays
+/// whole inside the form: the set stops as one rigid body
+/// at the form edge instead of members piling up against
+/// it one by one. A rect already outside the form (or
+/// larger than it, from a hand-edited file) widens the
+/// allowed range instead of inverting it — the delta can
+/// still move the set, it just cannot make a broken rect
+/// whole; degenerate input never panics mid-drag.
+pub fn clamp_group_delta(rects: &[Rect], dx: i32, dy: i32, form_w: u32, form_h: u32) -> (i32, i32) {
+    let (mut lo_x, mut hi_x) = (i32::MIN, i32::MAX);
+    let (mut lo_y, mut hi_y) = (i32::MIN, i32::MAX);
+    for &(x, y, w, h) in rects {
+        lo_x = lo_x.max(-x);
+        hi_x = hi_x.min(form_w as i32 - (x + w as i32));
+        lo_y = lo_y.max(-y);
+        hi_y = hi_y.min(form_h as i32 - (y + h as i32));
+    }
+    (
+        dx.clamp(lo_x.min(hi_x), lo_x.max(hi_x)),
+        dy.clamp(lo_y.min(hi_y), lo_y.max(hi_y)),
+    )
+}
+
+/// Group resize: scale every member rect from the original
+/// selection bounding box into the new one (the app derives
+/// the new box from `resize_rect` + guide snap on the box,
+/// so grid/guide behaviour matches single resize). Member
+/// positions and sizes scale proportionally per axis;
+/// minimum sizes win over the proportion (members may
+/// overlap when the box shrinks hard), and every member
+/// is clamped whole inside the form. A degenerate original
+/// box (zero width/height) leaves that axis unscaled.
+pub fn scale_rects_to_bbox(
+    rects: &[Rect],
+    orig_bbox: Rect,
+    new_bbox: Rect,
+    form_w: u32,
+    form_h: u32,
+) -> Vec<Rect> {
+    let sx = if orig_bbox.2 > 0 {
+        new_bbox.2 as f32 / orig_bbox.2 as f32
+    } else {
+        1.0
+    };
+    let sy = if orig_bbox.3 > 0 {
+        new_bbox.3 as f32 / orig_bbox.3 as f32
+    } else {
+        1.0
+    };
+    rects
+        .iter()
+        .map(|&(x, y, w, h)| {
+            let nw = ((w as f32 * sx).round() as i32).clamp(
+                MIN_CONTROL_W.min(form_w.max(1)) as i32,
+                form_w.max(1) as i32,
+            ) as u32;
+            let nh = ((h as f32 * sy).round() as i32).clamp(
+                MIN_CONTROL_H.min(form_h.max(1)) as i32,
+                form_h.max(1) as i32,
+            ) as u32;
+            let nx = (new_bbox.0 as f32 + (x - orig_bbox.0) as f32 * sx).round() as i32;
+            let ny = (new_bbox.1 as f32 + (y - orig_bbox.1) as f32 * sy).round() as i32;
+            (
+                nx.clamp(0, form_w.saturating_sub(nw) as i32),
+                ny.clamp(0, form_h.saturating_sub(nh) as i32),
+                nw,
+                nh,
+            )
+        })
+        .collect()
+}
+
+/// One align / distribute / make-same-size operation on a
+/// multi-selection (Tier 2). Align references the movable
+/// set's bounding box; distribute keeps the outermost
+/// members fixed and equalises the gaps between the rest;
+/// same-size copies the reference size (the primary's,
+/// locked or not — see the module note above).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutOp {
+    AlignLeft,
+    AlignCentre,
+    AlignRight,
+    AlignTop,
+    AlignMiddle,
+    AlignBottom,
+    DistributeHorizontal,
+    DistributeVertical,
+    SameWidth,
+    SameHeight,
+    SameBoth,
+}
+
+impl LayoutOp {
+    /// Short label for status/log lines.
+    pub fn label(self) -> &'static str {
+        match self {
+            LayoutOp::AlignLeft => "Align left",
+            LayoutOp::AlignCentre => "Align centre",
+            LayoutOp::AlignRight => "Align right",
+            LayoutOp::AlignTop => "Align top",
+            LayoutOp::AlignMiddle => "Align middle",
+            LayoutOp::AlignBottom => "Align bottom",
+            LayoutOp::DistributeHorizontal => "Distribute horizontally",
+            LayoutOp::DistributeVertical => "Distribute vertically",
+            LayoutOp::SameWidth => "Make same width",
+            LayoutOp::SameHeight => "Make same height",
+            LayoutOp::SameBoth => "Make same size",
+        }
+    }
+
+    /// Distribute needs at least three movable members:
+    /// with two there is no inner gap to equalise.
+    pub fn needs_three(self) -> bool {
+        matches!(
+            self,
+            LayoutOp::DistributeHorizontal | LayoutOp::DistributeVertical
+        )
+    }
+}
+
+/// Apply `op` to the movable members' rects, returning the
+/// new rects in the same order. `reference` is the size
+/// same-size copies (the primary's). Every result is
+/// clamped whole inside the form; same-size also honours
+/// the minimum control size. Fewer than two rects (or
+/// fewer than three for distribute) returns the input
+/// unchanged — the app logs why, this stays total.
+pub fn layout_op_rects(
+    op: LayoutOp,
+    rects: &[Rect],
+    reference: (u32, u32),
+    form_w: u32,
+    form_h: u32,
+) -> Vec<Rect> {
+    if rects.len() < 2 || (op.needs_three() && rects.len() < 3) {
+        return rects.to_vec();
+    }
+    let bbox = selection_bbox(rects).expect("two or more rects");
+    let clamp_inside = |x: i32, y: i32, w: u32, h: u32| -> Rect {
+        let w = w.min(form_w.max(1));
+        let h = h.min(form_h.max(1));
+        (
+            x.clamp(0, form_w.saturating_sub(w) as i32),
+            y.clamp(0, form_h.saturating_sub(h) as i32),
+            w,
+            h,
+        )
+    };
+    match op {
+        LayoutOp::AlignLeft | LayoutOp::AlignCentre | LayoutOp::AlignRight => rects
+            .iter()
+            .map(|&(_x, y, w, h)| {
+                let nx = match op {
+                    LayoutOp::AlignLeft => bbox.0,
+                    LayoutOp::AlignRight => bbox.0 + bbox.2 as i32 - w as i32,
+                    _ => bbox.0 + (bbox.2 as i32 - w as i32) / 2,
+                };
+                clamp_inside(nx, y, w, h)
+            })
+            .collect(),
+        LayoutOp::AlignTop | LayoutOp::AlignMiddle | LayoutOp::AlignBottom => rects
+            .iter()
+            .map(|&(x, _y, w, h)| {
+                let ny = match op {
+                    LayoutOp::AlignTop => bbox.1,
+                    LayoutOp::AlignBottom => bbox.1 + bbox.3 as i32 - h as i32,
+                    _ => bbox.1 + (bbox.3 as i32 - h as i32) / 2,
+                };
+                clamp_inside(x, ny, w, h)
+            })
+            .collect(),
+        LayoutOp::DistributeHorizontal | LayoutOp::DistributeVertical => {
+            let horizontal = op == LayoutOp::DistributeHorizontal;
+            // Order along the axis; results map back to the
+            // caller's order. The outermost members (by
+            // position) stay exactly where they are.
+            let mut order: Vec<usize> = (0..rects.len()).collect();
+            order.sort_by_key(|&i| if horizontal { rects[i].0 } else { rects[i].1 });
+            let start = if horizontal {
+                rects[order[0]].0
+            } else {
+                rects[order[0]].1
+            } as f32;
+            let last = rects[*order.last().expect("three or more")];
+            let end = if horizontal {
+                last.0 + last.2 as i32
+            } else {
+                last.1 + last.3 as i32
+            } as f32;
+            let sizes: f32 = rects
+                .iter()
+                .map(|r| if horizontal { r.2 } else { r.3 } as f32)
+                .sum();
+            // Equal gaps; negative when the members overlap
+            // more than the span allows — still equal.
+            let gap = (end - start - sizes) / (rects.len() - 1) as f32;
+            let mut out = rects.to_vec();
+            let mut cursor = start;
+            for &i in &order {
+                let (x, y, w, h) = rects[i];
+                out[i] = if horizontal {
+                    clamp_inside(cursor.round() as i32, y, w, h)
+                } else {
+                    clamp_inside(x, cursor.round() as i32, w, h)
+                };
+                cursor += (if horizontal { w } else { h }) as f32 + gap;
+            }
+            out
+        }
+        LayoutOp::SameWidth | LayoutOp::SameHeight | LayoutOp::SameBoth => rects
+            .iter()
+            .map(|&(x, y, w, h)| {
+                let nw = if op == LayoutOp::SameHeight {
+                    w
+                } else {
+                    reference.0.max(MIN_CONTROL_W)
+                };
+                let nh = if op == LayoutOp::SameWidth {
+                    h
+                } else {
+                    reference.1.max(MIN_CONTROL_H)
+                };
+                clamp_inside(x, y, nw, nh)
+            })
+            .collect(),
+    }
+}
+
 /// "1 control" / "N controls" (and the same for any singular/plural
 /// pair) — the Properties panel used to say "1 controls".
 pub fn plural(count: usize, singular: &str, plural: &str) -> String {
@@ -1201,5 +1491,140 @@ mod tests {
         assert_eq!(resize_handle_at(rect, 160.0, 98.0, 8.0), None);
         // Just outside tolerance misses.
         assert_eq!(resize_handle_at(rect, 100.0, 60.0, 8.0), None);
+    }
+
+    // --- Tier 2 multi-select math ---
+
+    #[test]
+    fn lasso_normalises_and_intersects_not_contains() {
+        // Dragged up-left: same rect as down-right.
+        assert_eq!(
+            lasso_rect((300.0, 200.0), (100.0, 50.0)),
+            (100.0, 50.0, 200.0, 150.0)
+        );
+        assert_eq!(
+            lasso_rect((100.0, 50.0), (300.0, 200.0)),
+            (100.0, 50.0, 200.0, 150.0)
+        );
+        let band = (100.0, 50.0, 200.0, 150.0);
+        // Fully inside, and merely clipped by the band: both hit.
+        assert!(rect_intersects_lasso((120, 60, 50, 20), band));
+        assert!(rect_intersects_lasso((280, 180, 120, 36), band));
+        assert!(rect_intersects_lasso((40, 60, 120, 36), band));
+        // Sharing only an edge is not a hit; clear misses miss.
+        assert!(!rect_intersects_lasso((300, 60, 50, 20), band));
+        assert!(!rect_intersects_lasso((400, 300, 50, 20), band));
+    }
+
+    #[test]
+    fn selection_bbox_and_group_delta_clamp_as_rigid_body() {
+        let rects = [(100, 80, 120, 36), (300, 200, 80, 24)];
+        assert_eq!(selection_bbox(&rects), Some((100, 80, 280, 144)));
+        assert_eq!(selection_bbox(&[]), None);
+        // Free delta passes through.
+        assert_eq!(clamp_group_delta(&rects, 10, -10, 640, 480), (10, -10));
+        // Right/bottom: the rightmost member (380) stops the
+        // set at dx=260; bottom member (224) at dy=256.
+        assert_eq!(clamp_group_delta(&rects, 9999, 9999, 640, 480), (260, 256));
+        // Left/top: the leftmost/topmost member stops it.
+        assert_eq!(
+            clamp_group_delta(&rects, -9999, -9999, 640, 480),
+            (-100, -80)
+        );
+        // A member already outside / oversized never panics
+        // or inverts the clamp.
+        let broken = [(-10, 0, 700, 36), (100, 80, 120, 36)];
+        let (dx, _dy) = clamp_group_delta(&broken, 50, 0, 640, 480);
+        assert!((-60..=10).contains(&dx), "dx {dx}");
+    }
+
+    #[test]
+    fn group_resize_scales_members_proportionally() {
+        // Two members in a 280x144 box; box doubles wide,
+        // halves tall from the same origin.
+        let rects = [(100, 80, 120, 36), (300, 200, 80, 24)];
+        let orig = selection_bbox(&rects).unwrap();
+        let scaled = scale_rects_to_bbox(&rects, orig, (60, 80, 560, 72), 640, 480);
+        assert_eq!(scaled[0], (60, 80, 240, 18));
+        assert_eq!(scaled[1], (460, 140, 160, 12));
+        // Identity box: members unchanged.
+        assert_eq!(scale_rects_to_bbox(&rects, orig, orig, 640, 480), rects);
+        // Shrinking hard: minimum sizes win, members stay
+        // whole inside the form even past the tiny box.
+        let shrunk = scale_rects_to_bbox(&rects, orig, (600, 440, 16, 12), 640, 480);
+        for &(x, y, w, h) in &shrunk {
+            assert!(w >= MIN_CONTROL_W && h >= MIN_CONTROL_H, "{w}x{h}");
+            assert!(x >= 0 && x + w as i32 <= 640, "x {x} w {w}");
+            assert!(y >= 0 && y + h as i32 <= 480, "y {y} h {h}");
+        }
+    }
+
+    #[test]
+    fn align_ops_reference_the_selection_bbox() {
+        // Bbox (100, 80) 280x144: right 380, bottom 224,
+        // centre x 240, middle y 152.
+        let rects = [(100, 80, 120, 36), (300, 200, 80, 24)];
+        let op = |op| layout_op_rects(op, &rects, (120, 36), 640, 480);
+        assert_eq!(op(LayoutOp::AlignLeft)[1].0, 100);
+        assert_eq!(op(LayoutOp::AlignRight)[0].0, 260);
+        assert_eq!(op(LayoutOp::AlignCentre)[0].0, 180);
+        assert_eq!(op(LayoutOp::AlignCentre)[1].0, 200);
+        assert_eq!(op(LayoutOp::AlignTop)[1].1, 80);
+        assert_eq!(op(LayoutOp::AlignBottom)[0].1, 188);
+        assert_eq!(op(LayoutOp::AlignMiddle)[0].1, 134);
+        assert_eq!(op(LayoutOp::AlignMiddle)[1].1, 140);
+        // The other axis never moves; sizes never change.
+        assert_eq!(op(LayoutOp::AlignLeft)[1], (100, 200, 80, 24));
+        // One rect: unchanged (the app logs why).
+        assert_eq!(
+            layout_op_rects(LayoutOp::AlignLeft, &rects[..1], (1, 1), 640, 480),
+            rects[..1]
+        );
+    }
+
+    #[test]
+    fn distribute_equalises_gaps_and_keeps_outermost_fixed() {
+        // Three 60-wide members spanning 0..360: gaps of 90.
+        // Input deliberately out of order; output order is
+        // the caller's.
+        let rects = [(300, 10, 60, 20), (0, 40, 60, 20), (100, 70, 60, 20)];
+        let out = layout_op_rects(LayoutOp::DistributeHorizontal, &rects, (60, 20), 640, 480);
+        assert_eq!(out[0].0, 300, "rightmost fixed");
+        assert_eq!(out[1].0, 0, "leftmost fixed");
+        assert_eq!(out[2].0, 150, "middle centred in the span");
+        // Y positions untouched.
+        assert_eq!((out[0].1, out[1].1, out[2].1), (10, 40, 70));
+        // Vertical: same shape down the y axis.
+        let rects = [(10, 300, 60, 20), (40, 0, 60, 20), (70, 100, 60, 20)];
+        let out = layout_op_rects(LayoutOp::DistributeVertical, &rects, (60, 20), 640, 480);
+        assert_eq!((out[0].1, out[1].1, out[2].1), (300, 0, 150));
+        // Two members: no inner gap, unchanged.
+        assert_eq!(
+            layout_op_rects(
+                LayoutOp::DistributeHorizontal,
+                &rects[..2],
+                (60, 20),
+                640,
+                480
+            ),
+            rects[..2]
+        );
+    }
+
+    #[test]
+    fn same_size_copies_reference_with_minimum_and_form_clamp() {
+        let rects = [(100, 80, 120, 36), (560, 440, 60, 20)];
+        let both = layout_op_rects(LayoutOp::SameBoth, &rects, (120, 36), 640, 480);
+        assert_eq!(both[0], (100, 80, 120, 36));
+        // Grown member shifts back whole inside the form.
+        assert_eq!(both[1], (520, 440, 120, 36));
+        let width = layout_op_rects(LayoutOp::SameWidth, &rects, (120, 36), 640, 480);
+        assert_eq!(width[1], (520, 440, 120, 20));
+        let height = layout_op_rects(LayoutOp::SameHeight, &rects, (120, 36), 640, 480);
+        assert_eq!(height[1], (560, 440, 60, 36));
+        // A reference typed below the minimum still yields
+        // minimum-sized members, never zero/inverted.
+        let tiny = layout_op_rects(LayoutOp::SameBoth, &rects, (4, 4), 640, 480);
+        assert_eq!((tiny[1].2, tiny[1].3), (MIN_CONTROL_W, MIN_CONTROL_H));
     }
 }

@@ -61,10 +61,11 @@ use rustide_core::history::{read_property, CommandHistory, EditCommand, Property
 use rustide_core::i18n::{self, Catalog};
 use rustide_core::icon::{self, IconImage, Rgba, ICON_SIZES};
 use rustide_core::layout::{
-    canvas_to_form, canvas_transform, clamp_rect_to, clip_rect_to_bounds, control_rect, form_rect,
-    nudge_rect, plural, resize_by_key, resize_handle_at, resize_rect, snap_move_to_guides,
-    snap_resize_to_guides, snap_value, truncate_middle, window_to_form, Guide, ResizeHandle,
-    SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
+    canvas_to_form, canvas_transform, clamp_group_delta, clamp_rect_to, clip_rect_to_bounds,
+    control_rect, form_rect, lasso_rect, layout_op_rects, nudge_rect, plural,
+    rect_intersects_lasso, resize_by_key, resize_handle_at, resize_rect, scale_rects_to_bbox,
+    selection_bbox, snap_move_to_guides, snap_resize_to_guides, snap_value, truncate_middle,
+    window_to_form, Guide, LayoutOp, Rect, ResizeHandle, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
 };
 use rustide_core::mcp::{self, McpClient, McpServerConfig, McpTool};
 use rustide_core::outline::{fn_at_line, outline_items, OutlineItem};
@@ -1586,6 +1587,23 @@ pub enum Message {
     PasteControls,
     ZOrderSelected(ZOrder),
     ToggleLockSelected,
+    // Tier 2 multi-select completion (2026-12-15):
+    // Ctrl-click toggle, lasso (rubber-band) selection,
+    // align / distribute / make-same-size. Group drag and
+    // group resize reuse CanvasDrag*/CanvasResize*.
+    /// Ctrl-click a control: add/remove it from the set.
+    CanvasToggleSelect(String),
+    /// Ctrl-click empty canvas with no drag: selection is
+    /// unchanged and the app says so (visible no-op).
+    CanvasCtrlEmptyClick,
+    /// Lasso released: form-space rect (x, y, w, h) and
+    /// whether it adds to the set (Ctrl-drag) or replaces.
+    CanvasLassoSelect((f32, f32, f32, f32), bool),
+    /// Esc during a lasso: selection unchanged.
+    CanvasLassoCancelled,
+    /// Align/distribute/same-size from Properties buttons
+    /// or Ctrl+Alt+letter in the designer.
+    DesignerLayoutOp(LayoutOp),
     /// Generate a complete libcosmic program from the open form
     /// into `src/bin/<form>.rs` in the open project.
     GenerateFormProgram,
@@ -1683,9 +1701,11 @@ pub enum Message {
 struct FormCanvasData {
     form: Form,
     selected: Option<String>,
-    /// Multi-selection set (Tier 1 Ctrl+A); borders draw
-    /// for every member, resize handles only for a single
-    /// unlocked primary.
+    /// Multi-selection set (Ctrl+A / Ctrl-click / lasso);
+    /// borders draw for every member, resize handles on
+    /// the bounding box of the visible unlocked members
+    /// (Tier 2 group resize; a single selection's box is
+    /// the control itself).
     selected_set: Vec<String>,
     /// Active alignment guides while dragging/resizing.
     guides: Vec<Guide>,
@@ -1696,18 +1716,40 @@ struct FormCanvasData {
     palette: ThemePalette,
 }
 
-/// Drag state held by the canvas program: a move grab or a
+/// Drag state held by the canvas program: a move grab, a
 /// resize-handle grab (Mockup Maker pattern — the gesture
-/// works from the original rect plus the total delta).
+/// works from the original rect plus the total delta), or
+/// a lasso rubber-band. Also the live modifier state:
+/// mouse events carry no modifiers in iced, so the canvas
+/// tracks them from the keyboard events every widget
+/// receives (Ctrl-click / Ctrl-drag lasso depend on it).
 #[derive(Default)]
 struct CanvasState {
     drag: Option<DragInfo>,
     last_click: Option<(Instant, f32, f32)>,
+    modifiers: keyboard::Modifiers,
 }
 
 enum DragInfo {
-    Move { grab_dx: f32, grab_dy: f32 },
-    Resize { start_fx: f32, start_fy: f32 },
+    Move {
+        grab_dx: f32,
+        grab_dy: f32,
+    },
+    Resize {
+        start_fx: f32,
+        start_fy: f32,
+    },
+    /// Rubber-band from empty canvas, form-space points.
+    /// `additive` = Ctrl held at press: release adds the
+    /// intersected controls to the set instead of
+    /// replacing it. A release within a few units of the
+    /// press is a plain click (deselect), or with Ctrl the
+    /// visible no-op.
+    Lasso {
+        start: (f32, f32),
+        current: (f32, f32),
+        additive: bool,
+    },
 }
 
 impl FormCanvasData {
@@ -1743,19 +1785,21 @@ impl FormCanvasData {
         window_to_form(bounds.x, bounds.y, self.transform_struct(bounds), p.x, p.y)
     }
 
-    /// The selected control's rect, when it is visible
-    /// (handles are drawn and grabbed only then).
+    /// The rect resize handles sit on: the bounding box of
+    /// the visible, unlocked selected members (Tier 2
+    /// group resize). A single selection's box is the
+    /// control itself, exactly as Tier 1; locked/hidden
+    /// members neither draw handles nor stretch the box,
+    /// and an all-locked set has no handles at all.
     fn selected_rect(&self) -> Option<(i32, i32, u32, u32)> {
-        if self.selected_set.len() > 1 {
-            return None;
-        }
-        let id = self.selected.as_ref()?;
-        let c = self
+        let rects: Vec<(i32, i32, u32, u32)> = self
             .form
             .controls
             .iter()
-            .find(|c| &c.id == id && c.visible && !c.locked)?;
-        Some((c.x, c.y, c.w, c.h))
+            .filter(|c| c.visible && !c.locked && self.selected_set.contains(&c.id))
+            .map(|c| (c.x, c.y, c.w, c.h))
+            .collect();
+        selection_bbox(&rects)
     }
 
     /// Resize handle under a form-space point, if any. The
@@ -1792,6 +1836,45 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        // Modifier tracking + lasso Esc-cancel: mouse events
+        // carry no modifiers in iced, so Ctrl-click and
+        // Ctrl-drag read the state kept here from keyboard
+        // events (the canvas receives them like every
+        // widget; tracking them changes nothing for text
+        // fields, which handle their own keys first).
+        match event {
+            canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                state.modifiers = *modifiers;
+                return None;
+            }
+            canvas::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                state.modifiers = *modifiers;
+                if *key == keyboard::Key::Named(keyboard::key::Named::Escape)
+                    && matches!(state.drag, Some(DragInfo::Lasso { .. }))
+                {
+                    state.drag = None;
+                    // Captured, so the app-level Esc (deselect)
+                    // does not also fire: cancelling the lasso
+                    // leaves the selection exactly as it was.
+                    return Some(
+                        canvas::Action::publish(Message::CanvasLassoCancelled).and_capture(),
+                    );
+                }
+                return None;
+            }
+            canvas::Event::Keyboard(keyboard::Event::KeyReleased { modifiers, .. }) => {
+                state.modifiers = *modifiers;
+                return None;
+            }
+            canvas::Event::Window(window::Event::Unfocused) => {
+                // Never carry a stale Ctrl (or a half-finished
+                // gesture) across a focus loss.
+                state.modifiers = keyboard::Modifiers::empty();
+                state.drag = None;
+                return None;
+            }
+            _ => {}
+        }
         let canvas::Event::Mouse(mouse_event) = event else {
             return None;
         };
@@ -1799,19 +1882,50 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
                 let pos = cursor.position_in(bounds)?;
                 let (fx, fy) = self.to_form(bounds, pos);
-                // Double-click: same spot within 400 ms.
-                let double = state.last_click.is_some_and(|(t, lx, ly)| {
-                    t.elapsed() < Duration::from_millis(400)
-                        && (lx - fx).abs() < 6.0
-                        && (ly - fy).abs() < 6.0
-                });
-                state.last_click = Some((Instant::now(), fx, fy));
+                let ctrl = state.modifiers.command();
+                // Double-click: same spot within 400 ms. Only
+                // plain presses seed it — a Ctrl-click followed
+                // by a plain click must not jump to a handler.
+                let double = !ctrl
+                    && state.last_click.is_some_and(|(t, lx, ly)| {
+                        t.elapsed() < Duration::from_millis(400)
+                            && (lx - fx).abs() < 6.0
+                            && (ly - fy).abs() < 6.0
+                    });
+                state.last_click = if ctrl {
+                    None
+                } else {
+                    Some((Instant::now(), fx, fy))
+                };
                 if let Some(kind) = self.pending {
-                    // Toolbox placement: click places the control.
+                    // Toolbox placement: click places the control
+                    // (Ctrl or not — place mode wins).
                     return Some(canvas::Action::publish(Message::CanvasPlace(kind, fx, fy)));
                 }
-                // Resize handles on the selected control win
-                // over move/select (and over double-click: a
+                if ctrl {
+                    // Ctrl-click toggles a control in/out of
+                    // the set (never starts a drag, never
+                    // grabs a resize handle). Ctrl-press on
+                    // empty canvas starts an additive lasso;
+                    // releasing without dragging is the
+                    // visible no-op.
+                    return match self.hit_test(fx, fy) {
+                        Some(c) => Some(canvas::Action::publish(Message::CanvasToggleSelect(
+                            c.id.clone(),
+                        ))),
+                        None => {
+                            state.drag = Some(DragInfo::Lasso {
+                                start: (fx, fy),
+                                current: (fx, fy),
+                                additive: true,
+                            });
+                            Some(canvas::Action::request_redraw())
+                        }
+                    };
+                }
+                // Resize handles on the selection (single
+                // control or group bounding box) win over
+                // move/select (and over double-click: a
                 // handle grab is a resize, never a handler jump).
                 if let Some(handle) = self.handle_at(bounds, fx, fy) {
                     state.drag = Some(DragInfo::Resize {
@@ -1825,7 +1939,10 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                         let id = c.id.clone();
                         return Some(canvas::Action::publish(Message::CanvasDoubleClick(id)));
                     }
-                    return None;
+                    // Double-click on empty canvas falls
+                    // through to the lasso below: a quick
+                    // second click still deselects (the old
+                    // code swallowed it), a drag still lassos.
                 }
                 match self.hit_test(fx, fy) {
                     Some(c) => {
@@ -1837,11 +1954,22 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                             c.id.clone(),
                         )))
                     }
-                    None => Some(canvas::Action::publish(Message::CanvasSelect(None))),
+                    // Empty canvas: rubber-band lasso. A plain
+                    // click (release near the press) still
+                    // deselects, on release; dragging selects
+                    // every control the band intersects.
+                    None => {
+                        state.drag = Some(DragInfo::Lasso {
+                            start: (fx, fy),
+                            current: (fx, fy),
+                            additive: false,
+                        });
+                        Some(canvas::Action::request_redraw())
+                    }
                 }
             }
             mouse::Event::CursorMoved { position } => {
-                let Some(drag) = &state.drag else {
+                let Some(drag) = &mut state.drag else {
                     return None;
                 };
                 // `position` is WINDOW-ABSOLUTE (winit PointerMoved),
@@ -1861,32 +1989,57 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                             return None;
                         }
                         Some(canvas::Action::publish(Message::CanvasDragTo(
-                            fx - grab_dx,
-                            fy - grab_dy,
+                            fx - *grab_dx,
+                            fy - *grab_dy,
                         )))
                     }
                     // Resize keeps tracking outside the canvas
                     // bounds so the edge can reach the form
                     // edge; resize_rect clamps to the form.
                     DragInfo::Resize { start_fx, start_fy } => Some(canvas::Action::publish(
-                        Message::CanvasResizeTo(fx - start_fx, fy - start_fy),
+                        Message::CanvasResizeTo(fx - *start_fx, fy - *start_fy),
                     )),
+                    // Lasso tracks anywhere (the band clips to
+                    // the form when drawn/selected); redraw so
+                    // the rubber band follows the cursor.
+                    DragInfo::Lasso { current, .. } => {
+                        *current = (fx, fy);
+                        Some(canvas::Action::request_redraw())
+                    }
                 }
             }
-            mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                if state.drag.take().is_some() {
+            mouse::Event::ButtonReleased(mouse::Button::Left) => match state.drag.take() {
+                Some(DragInfo::Move { .. }) | Some(DragInfo::Resize { .. }) => {
                     Some(canvas::Action::publish(Message::CanvasDragEnd))
-                } else {
-                    None
                 }
-            }
+                Some(DragInfo::Lasso {
+                    start,
+                    current,
+                    additive,
+                }) => {
+                    let band = lasso_rect(start, current);
+                    if band.2 < 4.0 && band.3 < 4.0 {
+                        // A click, not a band.
+                        Some(canvas::Action::publish(if additive {
+                            Message::CanvasCtrlEmptyClick
+                        } else {
+                            Message::CanvasSelect(None)
+                        }))
+                    } else {
+                        Some(canvas::Action::publish(Message::CanvasLassoSelect(
+                            band, additive,
+                        )))
+                    }
+                }
+                None => None,
+            },
             _ => None,
         }
     }
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &cosmic::Renderer,
         _theme: &cosmic::Theme,
         bounds: Rectangle,
@@ -2449,18 +2602,27 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                     frame.fill(&rect, Fill::from(hex_color(&c.bg)));
                 }
             }
-            let border = if self.selected_set.contains(&c.id) {
-                Stroke::default()
-                    .with_color(hex_color(self.palette.selection))
-                    .with_width(2.5)
-            } else {
-                Stroke::default()
-                    .with_color(hex_color_alpha(
-                        self.palette.canvas_control_border,
-                        self.palette.canvas_control_border_alpha,
-                    ))
-                    .with_width(1.0)
-            };
+            // Selected members get the selection border; in
+            // a multi-selection the PRIMARY (Properties /
+            // same-size reference) gets the highlight border
+            // so it can be told apart at a glance.
+            let border =
+                if self.selected_set.len() > 1 && self.selected.as_deref() == Some(c.id.as_str()) {
+                    Stroke::default()
+                        .with_color(hex_color(self.palette.highlight))
+                        .with_width(2.5)
+                } else if self.selected_set.contains(&c.id) {
+                    Stroke::default()
+                        .with_color(hex_color(self.palette.selection))
+                        .with_width(2.5)
+                } else {
+                    Stroke::default()
+                        .with_color(hex_color_alpha(
+                            self.palette.canvas_control_border,
+                            self.palette.canvas_control_border_alpha,
+                        ))
+                        .with_width(1.0)
+                };
             frame.stroke(&rect, border);
             // Generic centred caption only for the kinds that do
             // not draw their own text above — but only when it
@@ -2541,10 +2703,58 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 );
             }
         }
-        // Resize handles on the selected control (Mockup
-        // Maker pattern): eight white squares with a
+        // Group bounding-box outline (Tier 2): when more
+        // than one control is selected, the box the resize
+        // handles sit on is outlined in the selection
+        // colour so the group-resize target is visible.
+        if self.pending.is_none() && self.selected_set.len() > 1 {
+            if let Some(rect) = self.selected_rect() {
+                if let Some((x, y, w, h)) = clamp_rect_to(
+                    control_rect(
+                        t,
+                        rect.0 as f32,
+                        rect.1 as f32,
+                        rect.2 as f32,
+                        rect.3 as f32,
+                    ),
+                    (fx, fy, fw, fh),
+                ) {
+                    canvas_stroke_rect(
+                        &mut frame,
+                        x,
+                        y,
+                        w,
+                        h,
+                        hex_color_alpha(self.palette.selection, 0.7),
+                        1.5,
+                    );
+                }
+            }
+        }
+        // Lasso rubber band (Tier 2): accent border with a
+        // translucent accent fill, clipped to the form.
+        if let Some(DragInfo::Lasso { start, current, .. }) = &state.drag {
+            let band = lasso_rect(*start, *current);
+            if let Some((x, y, w, h)) = clamp_rect_to(
+                control_rect(t, band.0, band.1, band.2, band.3),
+                (fx, fy, fw, fh),
+            ) {
+                canvas_fill_rect(
+                    &mut frame,
+                    x,
+                    y,
+                    w,
+                    h,
+                    hex_color_alpha(self.palette.accent, 0.18),
+                );
+                canvas_stroke_rect(&mut frame, x, y, w, h, hex_color(self.palette.accent), 1.5);
+            }
+        }
+        // Resize handles on the selection (Mockup Maker
+        // pattern): eight white squares with a
         // selection-colour border, centred on the corners
-        // and edge midpoints, constant screen size at any
+        // and edge midpoints of the single control or the
+        // group bounding box, constant screen size at any
         // canvas scale. Drawn last, over every control;
         // clipped to the canvas bounds like everything else.
         if self.pending.is_none() {
@@ -2882,12 +3092,12 @@ pub struct App {
     form_path: Option<PathBuf>,
     form_dirty: bool,
     selected_control: Option<String>,
-    /// Minimal multi-selection (Tier 1): Ctrl+A selects
-    /// every control for nudge/delete/duplicate/copy/cut;
-    /// `selected_control` stays the primary (Properties,
-    /// resize handles). Clicking one control resets to
-    /// single-select. Full multi-select align/distribute
-    /// is Tier 2.
+    /// Multi-selection set: Ctrl+A, Ctrl-click toggle, or
+    /// lasso. `selected_control` stays the primary
+    /// (Properties edits it; same-size copies its size).
+    /// Plain-clicking one control resets to single-select;
+    /// dragging any member moves the set, handles resize
+    /// its bounding box (Tier 2).
     selected_controls: Vec<String>,
     /// Internal control clipboard (Ctrl+C/X/V): copies of
     /// controls, pasted with fresh ids/names. Not the
@@ -2912,9 +3122,18 @@ pub struct App {
     /// first change pushes it onto the undo stack (a click
     /// that changes nothing leaves no undo entry).
     gesture_before: Option<Form>,
-    /// Resize gesture origin: handle + the control rect when
-    /// the handle was grabbed.
+    /// Resize gesture origin: handle + the selection
+    /// bounding-box rect when the handle was grabbed (a
+    /// single selection's box is the control itself).
     resize_orig: Option<(ResizeHandle, (i32, i32, u32, u32))>,
+    /// Tier 2 group gestures: the grabbed control and the
+    /// movable members' rects when the gesture began.
+    /// Move/resize apply orig-plus-delta to the whole set
+    /// (locked members are absent, so they stay put), which
+    /// keeps rounding from accumulating across a drag.
+    drag_grabbed: Option<String>,
+    drag_orig: Vec<(String, Rect)>,
+    resize_members: Vec<(String, Rect)>,
     // Flex-tree designer (v5 Milestone 2). Separate state from
     // the v4 form above: switching modes never loses either side.
     flex_schema: FormSchema,
@@ -6594,8 +6813,35 @@ impl App {
             keyboard::Key::Character(c) if modifiers.command() && in_designer => {
                 // Ctrl+S saves from the designer too (Tier 1;
                 // it was dead while the designer was focused).
-                if c.as_str() == "s" && !modifiers.shift() {
+                // Alt excluded: Ctrl+Alt+S is same-size below.
+                if c.as_str() == "s" && !modifiers.shift() && !modifiers.alt() {
                     return self.update(Message::Save);
+                }
+                // Tier 2 layout ops: Ctrl+Alt+letter, designer
+                // only. Only Ignored events reach here and
+                // Ctrl+Alt+letter inserts no text, so editor
+                // and Properties fields are never disturbed.
+                if modifiers.alt() && !modifiers.shift() {
+                    let op = match c.as_str() {
+                        "l" => Some(LayoutOp::AlignLeft),
+                        "c" => Some(LayoutOp::AlignCentre),
+                        "r" => Some(LayoutOp::AlignRight),
+                        "t" => Some(LayoutOp::AlignTop),
+                        "m" => Some(LayoutOp::AlignMiddle),
+                        "b" => Some(LayoutOp::AlignBottom),
+                        "h" => Some(LayoutOp::DistributeHorizontal),
+                        "v" => Some(LayoutOp::DistributeVertical),
+                        "w" => Some(LayoutOp::SameWidth),
+                        "e" => Some(LayoutOp::SameHeight),
+                        "s" => Some(LayoutOp::SameBoth),
+                        _ => None,
+                    };
+                    if let Some(op) = op {
+                        if self.designer_active != DesignerActive::Flex {
+                            self.designer_layout_op(op);
+                        }
+                    }
+                    return Task::none();
                 }
                 // Undo/redo in the designer: flex history on
                 // the Flex tab, flat-form snapshots otherwise.
@@ -7199,6 +7445,182 @@ impl App {
         self.selected_controls = id.iter().cloned().collect();
         self.selected_control = id;
         self.prop_coalesce = None;
+        self.drag_grabbed = None;
+        self.drag_orig.clear();
+        self.resize_members.clear();
+    }
+
+    /// The movable (unlocked, existing) members of the
+    /// selection with their rects, plus how many selected
+    /// controls are locked and will be skipped. Group
+    /// drag/resize and align/distribute/same-size all act
+    /// on exactly this set.
+    fn movable_selection(&self) -> (Vec<(String, Rect)>, usize) {
+        let mut movable = Vec::new();
+        let mut locked = 0;
+        if let Some(form) = &self.form {
+            for id in self.selection_ids() {
+                match form.control(&id) {
+                    Some(c) if c.locked => locked += 1,
+                    Some(c) => movable.push((id, (c.x, c.y, c.w, c.h))),
+                    None => {}
+                }
+            }
+        }
+        (movable, locked)
+    }
+
+    /// Ctrl-click (Tier 2): add a control to the set (it
+    /// becomes primary) or remove it (primary falls back
+    /// to the last remaining member). Always logged, so
+    /// the toggle is visible even in the popped window.
+    fn designer_toggle_select(&mut self, id: String) {
+        let name = self
+            .form
+            .as_ref()
+            .and_then(|form| form.control(&id))
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| id.clone());
+        self.prop_coalesce = None;
+        self.drag_grabbed = None;
+        self.drag_orig.clear();
+        self.resize_members.clear();
+        if let Some(pos) = self.selected_controls.iter().position(|s| s == &id) {
+            self.selected_controls.remove(pos);
+            if self.selected_control.as_deref() == Some(id.as_str()) {
+                self.selected_control = self.selected_controls.last().cloned();
+            }
+            self.log(format!(
+                "Removed {name} from selection ({} selected).",
+                self.selected_controls.len()
+            ));
+        } else {
+            self.selected_controls.push(id.clone());
+            self.selected_control = Some(id);
+            self.log(format!(
+                "Added {name} to selection ({} selected, {name} is primary).",
+                self.selected_controls.len()
+            ));
+        }
+    }
+
+    /// Lasso released (Tier 2): select every VISIBLE
+    /// control the band intersects (hidden controls are
+    /// not lasso-selectable — Ctrl+A or the hierarchy list
+    /// reaches those). Additive (Ctrl-drag) unions with
+    /// the current set; plain replaces it. Primary is the
+    /// last control the band caught (z-order), or
+    /// unchanged when an additive band caught nothing.
+    fn designer_lasso_select(&mut self, band: (f32, f32, f32, f32), additive: bool) {
+        let hits: Vec<String> = match &self.form {
+            Some(form) => form
+                .controls
+                .iter()
+                .filter(|c| c.visible && rect_intersects_lasso((c.x, c.y, c.w, c.h), band))
+                .map(|c| c.id.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        self.prop_coalesce = None;
+        self.drag_grabbed = None;
+        self.drag_orig.clear();
+        self.resize_members.clear();
+        if additive {
+            if hits.is_empty() {
+                self.log(format!(
+                    "Lasso caught nothing — selection unchanged ({} selected).",
+                    self.selected_controls.len()
+                ));
+                return;
+            }
+            for id in &hits {
+                if !self.selected_controls.contains(id) {
+                    self.selected_controls.push(id.clone());
+                }
+            }
+            self.selected_control = hits.last().cloned();
+            self.log(format!(
+                "Lasso added {} {} ({} selected).",
+                hits.len(),
+                plural(hits.len(), "control", "controls"),
+                self.selected_controls.len()
+            ));
+        } else if hits.is_empty() {
+            self.set_selection(None);
+            self.log("Lasso caught nothing — selection cleared.");
+        } else {
+            self.selected_control = hits.last().cloned();
+            self.selected_controls = hits;
+            self.log(format!(
+                "Lasso selected {} {}.",
+                self.selected_controls.len(),
+                plural(self.selected_controls.len(), "control", "controls")
+            ));
+        }
+    }
+
+    /// Align / distribute / make-same-size (Tier 2), from
+    /// the Properties buttons or Ctrl+Alt+letter. Acts on
+    /// the unlocked members only; locked members neither
+    /// move nor define the reference box, and the log
+    /// says when they were skipped. Same-size copies the
+    /// PRIMARY's size (even when the primary is locked —
+    /// it is the reference, it does not move), falling
+    /// back to the first movable member. One undo entry.
+    fn designer_layout_op(&mut self, op: LayoutOp) {
+        let (movable, locked) = self.movable_selection();
+        let locked_note = if locked > 0 {
+            format!(
+                " {locked} locked {} skipped — unlock to include.",
+                if locked == 1 { "control" } else { "controls" }
+            )
+        } else {
+            String::new()
+        };
+        if movable.len() < 2 {
+            self.log(format!(
+                "{} needs at least 2 unlocked selected controls ({} movable).{locked_note}",
+                op.label(),
+                movable.len()
+            ));
+            return;
+        }
+        if op.needs_three() && movable.len() < 3 {
+            self.log(format!(
+                "{} needs at least 3 unlocked selected controls ({} movable).{locked_note}",
+                op.label(),
+                movable.len()
+            ));
+            return;
+        }
+        let Some(before) = self.form.clone() else {
+            return;
+        };
+        let reference = self
+            .selected_control()
+            .map(|c| (c.w, c.h))
+            .unwrap_or((movable[0].1 .2, movable[0].1 .3));
+        let rects: Vec<(i32, i32, u32, u32)> = movable.iter().map(|(_, r)| *r).collect();
+        let new_rects = layout_op_rects(op, &rects, reference, before.width, before.height);
+        if new_rects == rects {
+            self.log(format!(
+                "{}: selection already there, nothing moved.{locked_note}",
+                op.label()
+            ));
+            return;
+        }
+        if let Some(form) = &mut self.form {
+            for ((id, _), rect) in movable.iter().zip(&new_rects) {
+                form.resize_control(id, rect.0, rect.1, rect.2, rect.3);
+            }
+        }
+        self.push_form_undo(before);
+        self.log(format!(
+            "{}: {} {}.{locked_note}",
+            op.label(),
+            movable.len(),
+            plural(movable.len(), "control", "controls")
+        ));
     }
 
     fn clear_selection(&mut self) {
@@ -7516,6 +7938,9 @@ impl App {
         self.prop_coalesce = None;
         self.gesture_before = None;
         self.resize_orig = None;
+        self.drag_grabbed = None;
+        self.drag_orig.clear();
+        self.resize_members.clear();
         self.form_dirty = true;
     }
 
@@ -8587,6 +9012,9 @@ impl Application for App {
             form_redo_stack: Vec::new(),
             gesture_before: None,
             resize_orig: None,
+            drag_grabbed: None,
+            drag_orig: Vec::new(),
+            resize_members: Vec::new(),
             flex_schema: FormSchema::default_empty(),
             flex_schema_choice: FlexSchemaChoice::Empty,
             flex_selected: Some("root_column".to_string()),
@@ -9005,6 +9433,11 @@ impl Application for App {
             | Message::PasteControls
             | Message::ZOrderSelected(_)
             | Message::ToggleLockSelected
+            | Message::CanvasToggleSelect(_)
+            | Message::CanvasCtrlEmptyClick
+            | Message::CanvasLassoSelect(..)
+            | Message::CanvasLassoCancelled
+            | Message::DesignerLayoutOp(_)
             | Message::FlexSchemaSelected(_)
             | Message::FlexSelect(_)
             | Message::FlexLabelChanged(_)
@@ -11332,38 +11765,73 @@ impl Application for App {
             Message::CanvasDragBegin(id) => {
                 // Grabbing a control outside the multi-
                 // selection resets to single-select; grabbing
-                // inside it keeps the set (drag moves the
-                // grabbed control; nudge moves the set).
+                // a member keeps the set and drags the whole
+                // set (Tier 2 group drag; locked members
+                // stay put). The grabbed member becomes
+                // primary and is the one grid/guide snap
+                // acts on; the rest follow by the same delta.
                 if self.selected_controls.contains(&id) {
-                    self.selected_control = Some(id);
+                    self.selected_control = Some(id.clone());
                 } else {
-                    self.set_selection(Some(id));
+                    self.set_selection(Some(id.clone()));
                 }
+                let grabbed_locked = self
+                    .form
+                    .as_ref()
+                    .and_then(|form| form.control(&id))
+                    .is_some_and(|c| c.locked);
+                if grabbed_locked && self.selected_controls.len() > 1 {
+                    self.log(
+                        "That control is locked, so it cannot start a group drag — grab an unlocked member; locked members stay put.",
+                    );
+                }
+                self.drag_grabbed = Some(id);
+                self.drag_orig = self.movable_selection().0;
+                self.resize_members.clear();
                 self.begin_form_gesture();
                 Task::none()
             }
             Message::CanvasDragTo(fx, fy) => {
-                if self.selected_control().is_some_and(|c| c.locked) {
-                    return Task::none();
+                // Lazily seed the gesture origins if a drag
+                // arrives without a begin (headless tests):
+                // the primary is the grabbed control.
+                if self.drag_orig.is_empty() {
+                    self.drag_grabbed = self.selected_control.clone();
+                    self.drag_orig = self.movable_selection().0;
+                    if self.gesture_before.is_none() {
+                        self.begin_form_gesture();
+                    }
                 }
+                let Some(grabbed) = self.drag_grabbed.clone() else {
+                    return Task::none();
+                };
+                let Some(&(_, grabbed_orig)) = self.drag_orig.iter().find(|(id, _)| id == &grabbed)
+                else {
+                    // Grabbed control is locked (absent from
+                    // the movable set): nothing moves.
+                    return Task::none();
+                };
                 let snap = self.settings.designer_grid_snap;
                 let fx = snap_to_grid(fx, snap);
                 let fy = snap_to_grid(fy, snap);
                 // Alignment guides (Tier 1): grid snap first,
-                // then snap-to-other-controls/form centre
-                // within 6 units wins and draws guide lines.
-                let (fx, fy) = match (&self.form, &self.selected_control) {
-                    (Some(form), Some(id)) => {
+                // then snap the GRABBED control to other
+                // controls/form centre within 6 units.
+                // Fellow movable members are not snap targets
+                // (they move with it); locked members are.
+                let (fx, fy) = match &self.form {
+                    Some(form) => {
+                        let movable_ids: Vec<&str> =
+                            self.drag_orig.iter().map(|(id, _)| id.as_str()).collect();
                         let others: Vec<(i32, i32, u32, u32)> = form
                             .controls
                             .iter()
-                            .filter(|c| &c.id != id)
+                            .filter(|c| !movable_ids.contains(&c.id.as_str()))
                             .map(|c| (c.x, c.y, c.w, c.h))
                             .collect();
-                        let size = form.control(id).map(|c| (c.w, c.h)).unwrap_or((0, 0));
                         let (pos, guides) = snap_move_to_guides(
                             (fx, fy),
-                            size,
+                            (grabbed_orig.2, grabbed_orig.3),
                             &others,
                             form.width,
                             form.height,
@@ -11372,56 +11840,89 @@ impl Application for App {
                         self.designer_guides = guides;
                         pos
                     }
-                    _ => (fx, fy),
+                    None => (fx, fy),
                 };
-                if let Some(id) = self.selected_control.clone() {
-                    let before = self
-                        .form
-                        .as_ref()
-                        .and_then(|form| form.control(&id))
-                        .map(|c| (c.x, c.y));
-                    if let Some(form) = &mut self.form {
-                        form.move_control(&id, fx as i32, fy as i32);
+                // One delta for the whole set, clamped so
+                // the set stops as a rigid body at the form
+                // edge; applied to the gesture origins, so
+                // dragging back restores exact positions.
+                let orig_rects: Vec<(i32, i32, u32, u32)> =
+                    self.drag_orig.iter().map(|(_, r)| *r).collect();
+                let Some(form) = &self.form else {
+                    return Task::none();
+                };
+                let (dx, dy) = clamp_group_delta(
+                    &orig_rects,
+                    fx.round() as i32 - grabbed_orig.0,
+                    fy.round() as i32 - grabbed_orig.1,
+                    form.width,
+                    form.height,
+                );
+                let before: Vec<(String, (i32, i32))> = self
+                    .drag_orig
+                    .iter()
+                    .filter_map(|(id, _)| {
+                        self.form
+                            .as_ref()
+                            .and_then(|form| form.control(id))
+                            .map(|c| (id.clone(), (c.x, c.y)))
+                    })
+                    .collect();
+                if let Some(form) = &mut self.form {
+                    for (id, rect) in &self.drag_orig {
+                        form.move_control(id, rect.0 + dx, rect.1 + dy);
                     }
-                    let after = self
-                        .form
+                }
+                let changed = before.iter().any(|(id, pos)| {
+                    self.form
                         .as_ref()
-                        .and_then(|form| form.control(&id))
-                        .map(|c| (c.x, c.y));
-                    if before != after {
-                        self.commit_form_gesture_change();
-                    }
+                        .and_then(|form| form.control(id))
+                        .is_some_and(|c| (c.x, c.y) != *pos)
+                });
+                if changed {
+                    self.commit_form_gesture_change();
                 }
                 Task::none()
             }
             Message::CanvasResizeBegin(handle) => {
-                if self.selected_control().is_some_and(|c| c.locked) {
+                // Handles sit on the movable members'
+                // bounding box (Tier 2 group resize; single
+                // selection = the control itself). Locked
+                // members are excluded and stay put.
+                let (movable, locked) = self.movable_selection();
+                if movable.is_empty() {
                     self.resize_orig = None;
+                    self.resize_members.clear();
+                    if locked > 0 {
+                        self.log("Selection is locked — resize blocked until unlocked (Ctrl+L).");
+                    }
                     return Task::none();
                 }
-                self.resize_orig = self.selected_control.clone().and_then(|id| {
-                    self.form
-                        .as_ref()
-                        .and_then(|form| form.control(&id))
-                        .map(|c| (handle, (c.x, c.y, c.w, c.h)))
-                });
+                let rects: Vec<(i32, i32, u32, u32)> = movable.iter().map(|(_, r)| *r).collect();
+                self.resize_orig = selection_bbox(&rects).map(|bbox| (handle, bbox));
+                self.resize_members = movable;
+                self.drag_grabbed = None;
+                self.drag_orig.clear();
                 if self.resize_orig.is_some() {
                     self.begin_form_gesture();
                 }
                 Task::none()
             }
             Message::CanvasResizeTo(dx, dy) => {
-                if let (Some((handle, orig)), Some(id)) =
-                    (self.resize_orig, self.selected_control.clone())
-                {
+                if let Some((handle, orig_bbox)) = self.resize_orig {
+                    if self.resize_members.is_empty() {
+                        self.resize_members = self.movable_selection().0;
+                    }
                     if let Some(form) = &mut self.form {
-                        // Moving edge(s) snap to the 20-unit
-                        // grid when grid snap is on, free when
-                        // off — same toggle as place/move.
-                        // Properties X/Y/W/H read the control
-                        // live, so they track the drag.
+                        // The bounding box resizes exactly like
+                        // a single control did (grid snap on
+                        // the moving edge, guide snap after);
+                        // members then scale proportionally
+                        // from the original box into the new
+                        // one. Properties X/Y/W/H read the
+                        // primary live, so they track the drag.
                         let rect = resize_rect(
-                            orig,
+                            orig_bbox,
                             handle,
                             dx,
                             dy,
@@ -11430,12 +11931,15 @@ impl Application for App {
                             form.width,
                             form.height,
                         );
-                        // Guide snap on the moving edge(s),
-                        // after grid snap (guide wins in range).
+                        let member_ids: Vec<&str> = self
+                            .resize_members
+                            .iter()
+                            .map(|(id, _)| id.as_str())
+                            .collect();
                         let others: Vec<(i32, i32, u32, u32)> = form
                             .controls
                             .iter()
-                            .filter(|c| c.id != id)
+                            .filter(|c| !member_ids.contains(&c.id.as_str()))
                             .map(|c| (c.x, c.y, c.w, c.h))
                             .collect();
                         let (rect, guides) = snap_resize_to_guides(
@@ -11447,10 +11951,30 @@ impl Application for App {
                             6.0,
                         );
                         self.designer_guides = guides;
-                        let before = form.control(&id).map(|c| (c.x, c.y, c.w, c.h));
-                        form.resize_control(&id, rect.0, rect.1, rect.2, rect.3);
-                        let after = form.control(&id).map(|c| (c.x, c.y, c.w, c.h));
-                        if before != after {
+                        let member_rects: Vec<(i32, i32, u32, u32)> =
+                            self.resize_members.iter().map(|(_, r)| *r).collect();
+                        let scaled = scale_rects_to_bbox(
+                            &member_rects,
+                            orig_bbox,
+                            rect,
+                            form.width,
+                            form.height,
+                        );
+                        let before: Vec<(String, (i32, i32, u32, u32))> = self
+                            .resize_members
+                            .iter()
+                            .filter_map(|(id, _)| {
+                                form.control(id).map(|c| (id.clone(), (c.x, c.y, c.w, c.h)))
+                            })
+                            .collect();
+                        for ((id, _), rect) in self.resize_members.iter().zip(&scaled) {
+                            form.resize_control(id, rect.0, rect.1, rect.2, rect.3);
+                        }
+                        let changed = before.iter().any(|(id, rect)| {
+                            form.control(id)
+                                .is_some_and(|c| (c.x, c.y, c.w, c.h) != *rect)
+                        });
+                        if changed {
                             self.commit_form_gesture_change();
                         }
                     }
@@ -11462,9 +11986,13 @@ impl Application for App {
                 // Release commits the gesture: form_dirty was
                 // set on its first change; Save / Run writes
                 // the .form.json and regenerates code from it,
-                // exactly as after a drag-move.
+                // exactly as after a drag-move. One undo entry
+                // per gesture, however many members moved.
                 self.gesture_before = None;
                 self.resize_orig = None;
+                self.drag_grabbed = None;
+                self.drag_orig.clear();
+                self.resize_members.clear();
                 Task::none()
             }
             Message::FormUndo => {
@@ -11509,6 +12037,34 @@ impl Application for App {
             }
             Message::ToggleLockSelected => {
                 self.designer_toggle_lock();
+                Task::none()
+            }
+            Message::CanvasToggleSelect(id) => {
+                self.designer_guides.clear();
+                self.designer_toggle_select(id);
+                Task::none()
+            }
+            Message::CanvasCtrlEmptyClick => {
+                self.log(format!(
+                    "Ctrl-click on empty space — selection unchanged ({} selected). Ctrl-drag to add by lasso.",
+                    self.selected_controls.len()
+                ));
+                Task::none()
+            }
+            Message::CanvasLassoSelect(band, additive) => {
+                self.designer_guides.clear();
+                self.designer_lasso_select(band, additive);
+                Task::none()
+            }
+            Message::CanvasLassoCancelled => {
+                self.log(format!(
+                    "Lasso cancelled — selection unchanged ({} selected).",
+                    self.selected_controls.len()
+                ));
+                Task::none()
+            }
+            Message::DesignerLayoutOp(op) => {
+                self.designer_layout_op(op);
                 Task::none()
             }
             Message::FlexSchemaSelected(choice) => {
@@ -17508,10 +18064,75 @@ impl App {
                 if self.selected_controls.len() > 1 {
                     items.push(
                         widget::text(format!(
-                            "{} selected — Properties edits the primary ({}); nudge/delete/duplicate act on all.",
+                            "{} selected — Properties edits the primary ({}, highlight border); drag moves the set, handles resize its box.",
                             self.selected_controls.len(),
                             control.name
                         ))
+                        .into(),
+                    );
+                    // Tier 2 align/distribute/same-size, in
+                    // its existing home (Properties, only
+                    // while a multi-selection exists — no
+                    // panel or window rearrangement). Locked
+                    // members are skipped and the log says so.
+                    let locked = self.movable_selection().1;
+                    let op_button = |label: &'static str, op: LayoutOp| {
+                        widget::button::standard(label)
+                            .on_press(Message::DesignerLayoutOp(op))
+                            .width(Length::Fill)
+                            .into()
+                    };
+                    items.push(self.caps_head("Align selection"));
+                    items.push(
+                        widget::row(vec![
+                            op_button("Left", LayoutOp::AlignLeft),
+                            op_button("Centre", LayoutOp::AlignCentre),
+                            op_button("Right", LayoutOp::AlignRight),
+                        ])
+                        .spacing(4)
+                        .into(),
+                    );
+                    items.push(
+                        widget::row(vec![
+                            op_button("Top", LayoutOp::AlignTop),
+                            op_button("Middle", LayoutOp::AlignMiddle),
+                            op_button("Bottom", LayoutOp::AlignBottom),
+                        ])
+                        .spacing(4)
+                        .into(),
+                    );
+                    items.push(self.caps_head("Distribute (3+)"));
+                    items.push(
+                        widget::row(vec![
+                            op_button("Horizontal", LayoutOp::DistributeHorizontal),
+                            op_button("Vertical", LayoutOp::DistributeVertical),
+                        ])
+                        .spacing(4)
+                        .into(),
+                    );
+                    items.push(self.caps_head(&format!("Same size as {}", control.name)));
+                    items.push(
+                        widget::row(vec![
+                            op_button("Width", LayoutOp::SameWidth),
+                            op_button("Height", LayoutOp::SameHeight),
+                            op_button("Both", LayoutOp::SameBoth),
+                        ])
+                        .spacing(4)
+                        .into(),
+                    );
+                    if locked > 0 {
+                        items.push(
+                            widget::text(format!(
+                                "{locked} locked {} — align/distribute/same-size skip locked; group drag leaves them put.",
+                                if locked == 1 { "control" } else { "controls" }
+                            ))
+                            .into(),
+                        );
+                    }
+                    items.push(
+                        widget::text(
+                            "Keys: Ctrl+Alt+L/C/R/T/M/B align, H/V distribute, W/E/S same width/height/both.",
+                        )
                         .into(),
                     );
                 }
@@ -17773,7 +18394,7 @@ impl App {
                         Message::FormSwatchBg,
                     ));
                     items
-                        .push(widget::text("Click a control to edit it; Esc returns here.").into());
+                        .push(widget::text("Click a control to edit it; Esc returns here. Ctrl-click adds/removes from the selection; drag empty canvas to lasso (Ctrl-drag adds).").into());
                 } else {
                     items.push(
                         widget::text("No control selected — click one on the canvas.").into(),
@@ -18965,6 +19586,9 @@ mod tests {
             form_redo_stack: Vec::new(),
             gesture_before: None,
             resize_orig: None,
+            drag_grabbed: None,
+            drag_orig: Vec::new(),
+            resize_members: Vec::new(),
             flex_schema: FormSchema::default_empty(),
             flex_schema_choice: FlexSchemaChoice::Empty,
             flex_selected: Some("root_column".to_string()),
@@ -20756,6 +21380,401 @@ mod tests {
         assert_eq!(app.selected_controls.len(), 1);
         let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::Escape), none);
         assert!(app.selected_control.is_none());
+    }
+
+    // --- Tier 2 multi-select completion ---
+
+    fn logged(app: &App, needle: &str) -> bool {
+        app.console_lines.iter().any(|l| l.text.contains(needle))
+    }
+
+    #[test]
+    fn tier2_ctrl_click_toggle_and_lasso_select() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 80.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::Label, 300.0, 80.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 200.0));
+        let ids: Vec<String> = app
+            .form
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        // Ctrl-click adds (new primary), removes non-primary
+        // (primary kept), removes primary (falls back).
+        app.set_selection(Some(ids[0].clone()));
+        let _ = app.update(Message::CanvasToggleSelect(ids[1].clone()));
+        assert_eq!(app.selected_controls, vec![ids[0].clone(), ids[1].clone()]);
+        assert_eq!(app.selected_control.as_deref(), Some(ids[1].as_str()));
+        let _ = app.update(Message::CanvasToggleSelect(ids[0].clone()));
+        assert_eq!(app.selected_controls, vec![ids[1].clone()]);
+        assert_eq!(app.selected_control.as_deref(), Some(ids[1].as_str()));
+        let _ = app.update(Message::CanvasToggleSelect(ids[1].clone()));
+        assert!(app.selected_controls.is_empty());
+        assert!(app.selected_control.is_none());
+        assert!(logged(&app, "Removed Label1 from selection"));
+        // Ctrl-click empty: visible no-op, set unchanged.
+        app.set_selection(Some(ids[0].clone()));
+        let _ = app.update(Message::CanvasCtrlEmptyClick);
+        assert_eq!(app.selected_controls, vec![ids[0].clone()]);
+        assert!(logged(&app, "Ctrl-click on empty space"));
+        // Lasso intersecting (band clips Button1's corner):
+        // replaces the set, primary is the last caught.
+        let _ = app.update(Message::CanvasLassoSelect(
+            (200.0, 100.0, 60.0, 20.0),
+            false,
+        ));
+        assert_eq!(app.selected_controls, vec![ids[0].clone()]);
+        // Additive lasso unions.
+        let _ = app.update(Message::CanvasLassoSelect((290.0, 70.0, 150.0, 50.0), true));
+        assert_eq!(app.selected_controls, vec![ids[0].clone(), ids[1].clone()]);
+        assert_eq!(app.selected_control.as_deref(), Some(ids[1].as_str()));
+        // Additive band catching nothing: unchanged + logged.
+        let _ = app.update(Message::CanvasLassoSelect((500.0, 400.0, 50.0, 50.0), true));
+        assert_eq!(app.selected_controls.len(), 2);
+        assert!(logged(&app, "Lasso caught nothing"));
+        // Plain band catching nothing clears.
+        let _ = app.update(Message::CanvasLassoSelect(
+            (500.0, 400.0, 50.0, 50.0),
+            false,
+        ));
+        assert!(app.selected_controls.is_empty());
+        // Hidden controls are not lasso-selectable.
+        app.set_selection(Some(ids[1].clone()));
+        let _ = app.update(Message::PropVisibleToggled(false));
+        let _ = app.update(Message::CanvasLassoSelect(
+            (290.0, 70.0, 150.0, 50.0),
+            false,
+        ));
+        assert!(app.selected_controls.is_empty(), "hidden Label1 skipped");
+    }
+
+    #[test]
+    fn tier2_group_drag_moves_set_locked_stays_one_undo() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        app.settings.designer_grid_snap = false;
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 80.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::Label, 300.0, 80.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 200.0));
+        let ids: Vec<String> = app
+            .form
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        // Lock the third, select all three.
+        app.set_selection(Some(ids[2].clone()));
+        let _ = app.update(Message::ToggleLockSelected);
+        app.selected_controls = ids.clone();
+        app.selected_control = Some(ids[0].clone());
+        let entries = app.form_undo_stack.len();
+        // Drag member 1 by (+40, +40) in two moves: member 2
+        // follows by the same delta, locked member 3 stays,
+        // the whole gesture is one undo entry.
+        let _ = app.update(Message::CanvasDragBegin(ids[0].clone()));
+        let _ = app.update(Message::CanvasDragTo(120.0, 100.0));
+        let _ = app.update(Message::CanvasDragTo(140.0, 120.0));
+        let _ = app.update(Message::CanvasDragEnd);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!((form.controls[0].x, form.controls[0].y), (140, 120));
+        assert_eq!((form.controls[1].x, form.controls[1].y), (340, 120));
+        assert_eq!((form.controls[2].x, form.controls[2].y), (100, 200));
+        assert_eq!(app.form_undo_stack.len(), entries + 1, "one undo entry");
+        let _ = app.update(Message::FormUndo);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!((form.controls[0].x, form.controls[1].x), (100, 300));
+        let _ = app.update(Message::FormRedo);
+        // Rigid clamp: dragging far past the corner stops
+        // the set at the form edge, relative offsets kept.
+        let _ = app.update(Message::CanvasDragBegin(ids[0].clone()));
+        let _ = app.update(Message::CanvasDragTo(5000.0, 5000.0));
+        let _ = app.update(Message::CanvasDragEnd);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.controls[1].x + form.controls[1].w as i32, 640);
+        assert_eq!(form.controls[0].x, 640 - 120 - 200);
+        assert_eq!(form.controls[0].y + form.controls[0].h as i32, 480);
+        assert_eq!((form.controls[2].x, form.controls[2].y), (100, 200));
+        // Grabbing the locked member cannot start the drag.
+        let before: Vec<(i32, i32)> = app
+            .form
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .map(|c| (c.x, c.y))
+            .collect();
+        let _ = app.update(Message::CanvasDragBegin(ids[2].clone()));
+        let _ = app.update(Message::CanvasDragTo(300.0, 300.0));
+        let _ = app.update(Message::CanvasDragEnd);
+        let after: Vec<(i32, i32)> = app
+            .form
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .map(|c| (c.x, c.y))
+            .collect();
+        assert_eq!(before, after);
+        assert!(logged(&app, "cannot start a group drag"));
+        // Grid snap acts on the grabbed member, delta follows.
+        let _ = app.update(Message::FormUndo);
+        app.settings.designer_grid_snap = true;
+        let _ = app.update(Message::CanvasDragBegin(ids[0].clone()));
+        let _ = app.update(Message::CanvasDragTo(173.0, 147.0));
+        let _ = app.update(Message::CanvasDragEnd);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!((form.controls[0].x, form.controls[0].y), (180, 140));
+        assert_eq!((form.controls[1].x, form.controls[1].y), (380, 140));
+    }
+
+    #[test]
+    fn tier2_group_resize_scales_set_locked_excluded_one_undo() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        app.settings.designer_grid_snap = false;
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 80.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::Label, 300.0, 200.0));
+        let ids: Vec<String> = app
+            .form
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        app.set_selection(Some(ids[0].clone()));
+        let _ = app.update(Message::CanvasToggleSelect(ids[1].clone()));
+        let entries = app.form_undo_stack.len();
+        // Bbox (100,80,320,144); SE drag (+160,+72) scales
+        // both axes by 1.5.
+        let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::Se));
+        let _ = app.update(Message::CanvasResizeTo(80.0, 36.0));
+        let _ = app.update(Message::CanvasResizeTo(160.0, 72.0));
+        let _ = app.update(Message::CanvasDragEnd);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(
+            (
+                form.controls[0].x,
+                form.controls[0].y,
+                form.controls[0].w,
+                form.controls[0].h
+            ),
+            (100, 80, 180, 54)
+        );
+        assert_eq!(
+            (
+                form.controls[1].x,
+                form.controls[1].y,
+                form.controls[1].w,
+                form.controls[1].h
+            ),
+            (400, 260, 180, 36)
+        );
+        assert_eq!(app.form_undo_stack.len(), entries + 1, "one undo entry");
+        let _ = app.update(Message::FormUndo);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!((form.controls[0].w, form.controls[1].x), (120, 300));
+        // Locked member excluded from the box and unscaled.
+        app.set_selection(Some(ids[1].clone()));
+        let _ = app.update(Message::ToggleLockSelected);
+        let _ = app.update(Message::CanvasToggleSelect(ids[0].clone()));
+        let _ = app.update(Message::CanvasResizeBegin(ResizeHandle::Se));
+        let _ = app.update(Message::CanvasResizeTo(60.0, 0.0));
+        let _ = app.update(Message::CanvasDragEnd);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.controls[0].w, 180);
+        assert_eq!(
+            (form.controls[1].x, form.controls[1].y, form.controls[1].w),
+            (300, 200, 120)
+        );
+    }
+
+    #[test]
+    fn tier2_layout_ops_buttons_keys_and_locked_skip() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        app.designer_focused = true;
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 80.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::Label, 300.0, 140.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 200.0, 260.0));
+        // Primary (Button2) becomes the narrow one.
+        let _ = app.update(Message::PropWChanged("60".into()));
+        let ids: Vec<String> = app
+            .form
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        app.selected_controls = ids.clone();
+        app.selected_control = Some(ids[2].clone());
+        // Distribute horizontal: span 100..420, widths
+        // 120+120+60, equal 10-unit gaps, outermost fixed
+        // (Label stays at 300, Button2 moves to 230).
+        let entries = app.form_undo_stack.len();
+        let _ = app.update(Message::DesignerLayoutOp(LayoutOp::DistributeHorizontal));
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(
+            (form.controls[0].x, form.controls[1].x, form.controls[2].x),
+            (100, 300, 230)
+        );
+        assert_eq!(app.form_undo_stack.len(), entries + 1);
+        // Align left via Ctrl+Alt+L (designer key path).
+        let id = window::Id::unique();
+        let ctrl_alt = keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT;
+        let _ = app.handle_key(id, keyboard::Key::Character("l".into()), ctrl_alt);
+        let form = app.form.as_ref().unwrap();
+        assert!(form.controls.iter().all(|c| c.x == 100));
+        // Repeating it moves nothing and adds no undo entry.
+        let entries = app.form_undo_stack.len();
+        let _ = app.update(Message::DesignerLayoutOp(LayoutOp::AlignLeft));
+        assert_eq!(app.form_undo_stack.len(), entries);
+        assert!(logged(&app, "already there"));
+        // Same width copies the primary's 60.
+        let _ = app.update(Message::DesignerLayoutOp(LayoutOp::SameWidth));
+        let form = app.form.as_ref().unwrap();
+        assert!(form.controls.iter().all(|c| c.w == 60));
+        // Lock the Label; align right skips it and says so.
+        app.set_selection(Some(ids[1].clone()));
+        let _ = app.update(Message::ToggleLockSelected);
+        app.selected_controls = ids.clone();
+        app.selected_control = Some(ids[2].clone());
+        let _ = app.update(Message::DesignerLayoutOp(LayoutOp::AlignRight));
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.controls[1].x, 100, "locked Label stays");
+        assert_eq!((form.controls[0].x, form.controls[2].x), (100, 100));
+        // Movable bbox was already right-aligned at x=100..
+        // 160, so instead align top via key: movable move,
+        // locked stays.
+        let _ = app.handle_key(id, keyboard::Key::Character("t".into()), ctrl_alt);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!((form.controls[0].y, form.controls[2].y), (80, 80));
+        assert_eq!(form.controls[1].y, 140, "locked Label stays");
+        assert!(logged(&app, "1 locked control skipped"));
+        // Distribute with two movable: plain refusal.
+        let entries = app.form_undo_stack.len();
+        let _ = app.update(Message::DesignerLayoutOp(LayoutOp::DistributeVertical));
+        assert_eq!(app.form_undo_stack.len(), entries);
+        assert!(logged(&app, "needs at least 3"));
+    }
+
+    #[test]
+    fn tier2_canvas_ctrl_click_lasso_esc_and_group_handles() {
+        use cosmic::iced::core::event::Status;
+        let mut data = canvas_data();
+        let bounds = Rectangle::new(Point::new(0.0, 0.0), Size::new(640.0, 480.0));
+        let mut state = CanvasState::default();
+        let press = |data: &FormCanvasData, state: &mut CanvasState, x: f32, y: f32| {
+            data.update(
+                state,
+                &canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                bounds,
+                mouse::Cursor::Available(Point::new(x, y)),
+            )
+            .map(|a| a.into_inner())
+        };
+        let release = |data: &FormCanvasData, state: &mut CanvasState| {
+            data.update(
+                state,
+                &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                bounds,
+                mouse::Cursor::Available(Point::new(0.0, 0.0)),
+            )
+            .map(|a| a.into_inner())
+        };
+        let button_id = data.form.controls[0].id.clone();
+        // Ctrl tracked from keyboard events; Ctrl-click on
+        // Button1 toggles instead of dragging.
+        let _ = data.update(
+            &mut state,
+            &canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL)),
+            bounds,
+            mouse::Cursor::Unavailable,
+        );
+        let (msg, _, _) = press(&data, &mut state, 150.0, 120.0).unwrap();
+        assert!(matches!(msg, Some(Message::CanvasToggleSelect(id)) if id == button_id));
+        assert!(state.drag.is_none(), "ctrl-click starts no drag");
+        // Ctrl-press empty + drag + Esc: cancelled, captured
+        // (so app-level Esc deselect cannot also fire).
+        let (msg, _, _) = press(&data, &mut state, 10.0, 10.0).unwrap();
+        assert!(msg.is_none(), "lasso press only redraws");
+        let esc = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        };
+        let (msg, _, status) = data
+            .update(
+                &mut state,
+                &canvas::Event::Keyboard(esc),
+                bounds,
+                mouse::Cursor::Unavailable,
+            )
+            .map(|a| a.into_inner())
+            .unwrap();
+        assert!(matches!(msg, Some(Message::CanvasLassoCancelled)));
+        assert_eq!(status, Status::Captured);
+        assert!(release(&data, &mut state).is_none());
+        // Plain lasso: press empty, drag, release selects.
+        let _ = data.update(
+            &mut state,
+            &canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::empty(),
+            )),
+            bounds,
+            mouse::Cursor::Unavailable,
+        );
+        let _ = press(&data, &mut state, 10.0, 10.0);
+        let _ = data.update(
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(250.0, 150.0),
+            }),
+            bounds,
+            mouse::Cursor::Available(Point::new(250.0, 150.0)),
+        );
+        let (msg, _, _) = release(&data, &mut state).unwrap();
+        assert!(
+            matches!(msg, Some(Message::CanvasLassoSelect(band, false))
+                if band == (10.0, 10.0, 240.0, 140.0)),
+            "{msg:?}"
+        );
+        // Plain click on empty still deselects (on release).
+        let _ = press(&data, &mut state, 10.0, 10.0);
+        let (msg, _, _) = release(&data, &mut state).unwrap();
+        assert!(matches!(msg, Some(Message::CanvasSelect(None))));
+        // Place mode wins over lasso.
+        data.pending = Some(ControlKind::Label);
+        let (msg, _, _) = press(&data, &mut state, 10.0, 10.0).unwrap();
+        assert!(matches!(
+            msg,
+            Some(Message::CanvasPlace(ControlKind::Label, _, _))
+        ));
+        data.pending = None;
+        // Group handles: both selected, SE corner of the
+        // bounding box (420, 224) starts a resize.
+        data.selected = Some(button_id.clone());
+        data.selected_set = data.form.controls.iter().map(|c| c.id.clone()).collect();
+        let (msg, _, _) = press(&data, &mut state, 420.0, 224.0).unwrap();
+        assert!(matches!(
+            msg,
+            Some(Message::CanvasResizeBegin(ResizeHandle::Se))
+        ));
     }
 
     #[test]

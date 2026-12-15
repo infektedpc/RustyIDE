@@ -126,6 +126,23 @@ the stub; non-default events are stub-only until codegen wires
 them), hierarchy/control list in z-order (click selects hidden or
 overlapped controls), Ctrl+S saves from the designer, F4 toggles
 Properties, F6 toggles Toolbox, F12 switches form/code.
+
+**Designer Tier 2 multi-select (2026-12-15):** Ctrl-click adds/
+removes a control from the selection (primary = last added,
+highlight border; Ctrl-click empty space is a logged no-op);
+dragging empty canvas lassos every visible control the band
+intersects (Ctrl-drag adds to the set, Esc cancels, plain click
+still deselects); dragging any member moves the whole set
+(locked members stay, the set clamps rigidly inside the form,
+grid/guide snap acts on the grabbed member); resize handles sit
+on the set's bounding box and scale members proportionally;
+Properties shows Align (left/centre/right/top/middle/bottom),
+Distribute (horizontal/vertical, 3+), and Same size as primary
+(width/height/both) buttons while 2+ are selected — locked
+controls are skipped and the Terminal log says so. Keys:
+Ctrl+Alt+L/C/R/T/M/B align, Ctrl+Alt+H/V distribute,
+Ctrl+Alt+W/E/S same width/height/both (designer-focused only).
+Every operation is one undo entry.
 File tabs keep unsaved text when switching (undo history does not survive a
 switch — `EditorContent` is not cloneable).
 
@@ -600,6 +617,20 @@ layout code:
   missing stubs; hierarchy list selects a hidden/overlapped
   control; Ctrl+S saves while designer focused; F4/F6 hide/show
   Properties/Toolbox; F12 flips designer/code. Same docked and
+  undocked.
+- **Tier 2 multi-select check (2026-12-15):** place three
+  controls; Ctrl-click two (borders on both, primary highlight),
+  Ctrl-click one again (drops out); Ctrl-click empty space
+  (selection unchanged, Terminal says so); drag a rubber band
+  around two controls (accent band, both select on release),
+  Ctrl-drag a band around the third (adds), Esc mid-band
+  (selection unchanged); plain click empty deselects; drag any
+  member (whole set moves, one Ctrl+Z undoes); lock one member,
+  group-drag (locked stays) and align (locked skipped, log
+  says so); drag a bounding-box corner handle (set scales);
+  Properties Align/Distribute/Same-size buttons and
+  Ctrl+Alt+L/H/W keys; place-mode click, double-click handler
+  jump, and single resize still behave. Same docked and
   undocked.
 - **Drag check (v3 fix):** drag a control across the form — it must stay under the cursor with no jump on the first move. (Was: `CursorMoved` carried window-absolute coordinates into the canvas-relative mapping, so a drag jumped by bounds.x/scale right and bounds.y/scale down.) Click-to-place a control — it must land where clicked.
 
