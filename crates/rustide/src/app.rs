@@ -19664,9 +19664,26 @@ impl App {
     ) -> Element<'_, Message> {
         let palette = self.palette();
         let selected = self.git_mgr.selected.as_ref() == Some(&(path.to_string(), staged));
-        let (dir, name) = match path.rsplit_once('/') {
-            Some((d, n)) => (format!("{d}/"), n.to_string()),
-            None => ("root".to_string(), path.to_string()),
+        // Collapsed untracked directories arrive as `dir/`;
+        // show the directory as the name, not an empty label.
+        let trimmed = path.strip_suffix('/').unwrap_or(path);
+        let (dir, name) = match trimmed.rsplit_once('/') {
+            Some((d, n)) => (
+                format!("{d}/"),
+                if path.ends_with('/') {
+                    format!("{n}/")
+                } else {
+                    n.to_string()
+                },
+            ),
+            None => (
+                "root".to_string(),
+                if path.ends_with('/') {
+                    format!("{trimmed}/")
+                } else {
+                    trimmed.to_string()
+                },
+            ),
         };
         let mut row_items: Vec<Element<'_, Message>> = vec![
             self.git_chip(letter),
@@ -19873,7 +19890,7 @@ impl App {
             let unstaged = status.unstaged();
             let untracked = status.untracked();
             let conflicts = status.conflicts();
-            if status.is_clean() {
+            if status.is_clean() && status.hidden_untracked.is_empty() {
                 items.push(
                     widget::container(widget::text("No changes — working tree clean."))
                         .padding([4, 12])
@@ -19924,9 +19941,10 @@ impl App {
                     );
                 }
             }
-            if !untracked.is_empty() {
+            if !untracked.is_empty() || !status.hidden_untracked.is_empty() {
                 items.extend(self.git_section_head("Untracked", untracked.len(), None));
-                for entry in untracked {
+                let (visible_untracked, summarised) = git::untracked_display(&untracked);
+                for entry in visible_untracked {
                     items.push(
                         widget::container(self.git_row(
                             '?',
@@ -19937,6 +19955,32 @@ impl App {
                             Message::GitStage(entry.path.clone()),
                         ))
                         .padding([0, 6])
+                        .width(Length::Fill)
+                        .into(),
+                    );
+                }
+                if summarised > 0 {
+                    items.push(
+                        widget::container(
+                            widget::text(format!("+{summarised} more untracked files not shown"))
+                                .size(12)
+                                .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
+                        )
+                        .padding([4, 12])
+                        .width(Length::Fill)
+                        .into(),
+                    );
+                }
+                // Build-output noise: one visible summary line
+                // per target/ group, never stageable rows.
+                for group in &status.hidden_untracked {
+                    items.push(
+                        widget::container(
+                            widget::text(group.summary())
+                                .size(12)
+                                .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
+                        )
+                        .padding([4, 12])
                         .width(Length::Fill)
                         .into(),
                     );
@@ -21822,13 +21866,14 @@ impl App {
         // --- Diff body ---
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         if self.git_mgr.diff_files.is_empty() {
-            items.push(
-                widget::container(widget::text(
-                    "No diff to show — the file matches the index/HEAD, or nothing is selected yet.",
-                ))
-                .padding(14)
-                .into(),
-            );
+            let message = match &selected {
+                Some((path, _)) if path.ends_with('/') => format!(
+                    "{path} is an untracked directory — stage it with + to add its contents, or open its files from the Explorer."
+                ),
+                _ => "No diff to show — the file matches the index/HEAD, or nothing is selected yet."
+                    .to_string(),
+            };
+            items.push(widget::container(widget::text(message)).padding(14).into());
         }
         let selected_staged = selected.as_ref().map(|(_, s)| *s);
         let mono = |text: String, colour: &'static str| {
@@ -28235,6 +28280,7 @@ mod tests {
                 index: 'M',
                 worktree: ' ',
             }],
+            hidden_untracked: Vec::new(),
         });
         app.git_message = "   ".to_string();
         let _ = app.update(Message::GitCommit);
@@ -28262,6 +28308,7 @@ mod tests {
             ahead: 0,
             behind: 0,
             entries: Vec::new(),
+            hidden_untracked: Vec::new(),
         });
         let _ = app.update(Message::GitOpenFile("src/main.rs".to_string()));
         assert_eq!(app.editor_path.as_ref(), Some(&dir.join("src/main.rs")));
@@ -28297,6 +28344,7 @@ mod tests {
                         ahead: 1,
                         behind: 2,
                         entries: Vec::new(),
+                        hidden_untracked: Vec::new(),
                     },
                     branches: Vec::new(),
                     tags: Vec::new(),
@@ -30261,6 +30309,7 @@ mod tests {
             upstream: Some("origin/main".to_string()),
             ahead: 3,
             behind: 2,
+            hidden_untracked: Vec::new(),
         });
         app.git_mgr.diff_files = git::parse_unified_diff(
             "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n",

@@ -465,6 +465,12 @@ Every visible button is wired — there are no decorative controls:
   credentials — a private repo needs the user's credential helper or
   SSH key, and an auth failure says exactly that. Commit still stages
   nothing implicitly. History is a decorated list, not a drawn graph.
+  Untracked status uses `--untracked-files=normal`, so `.gitignore`
+  is honoured and a wholly untracked directory collapses to one
+  `dir/` row; un-ignored `target/` build output is summarised as
+  one visible `target/ — N build output files hidden` line (never
+  stageable, excluded from Stage-all), and untracked rows cap at
+  200 with a visible "+N more" summary.
 - Package builder (backlog round 4): Package in the header runs
   `cargo build --release` streamed to the Terminal, then assembles a
   `.deb` on a worker thread — a failed build never packages a stale

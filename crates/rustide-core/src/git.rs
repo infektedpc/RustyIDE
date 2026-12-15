@@ -12,10 +12,15 @@
 //! rust-analyzer and gdb).
 //!
 //! Status comes from `git status --porcelain=v1 -z
-//! --untracked-files=all`: the `-z` form is NUL-separated with
+//! --untracked-files=normal`: the `-z` form is NUL-separated with
 //! no path quoting, so paths with spaces or non-ASCII survive
 //! intact, and a rename/copy carries its original path as the
-//! following NUL field. Every operation first resolves the
+//! following NUL field. `normal` (not `all`) lets git collapse
+//! a wholly untracked directory to one `dir/` entry and keeps
+//! `.gitignore` honoured; untracked `target/` build output that
+//! no `.gitignore` covers is then partitioned into a visible
+//! summary ([`HiddenUntracked`]) instead of flooding the panel
+//! with thousands of build files. Every operation first resolves the
 //! repository root (`rev-parse --show-toplevel`) and runs
 //! there, so a project opened in a subdirectory of a repo
 //! still gets root-relative paths that resolve back to real
@@ -72,6 +77,57 @@ impl GitEntry {
     }
 }
 
+/// Why an untracked path is summarised instead of listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiddenReason {
+    /// Cargo build output under a `target/` directory.
+    BuildOutput,
+    /// Git's own internals under `.git/` (git normally never
+    /// reports these; filtered defensively).
+    GitInternal,
+}
+
+impl HiddenReason {
+    pub fn label(&self) -> &'static str {
+        match self {
+            HiddenReason::BuildOutput => "build output",
+            HiddenReason::GitInternal => "git internals",
+        }
+    }
+}
+
+/// One summarised group of untracked noise: every untracked
+/// file under `path` (a `target/` or `.git/` prefix), shown as
+/// a single visible line with its file count — never silently
+/// dropped, and never offered for staging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenUntracked {
+    /// Directory prefix with trailing slash, e.g. `target/`
+    /// or `crates/x/target/`.
+    pub path: String,
+    /// Files under the prefix; `None` when the count could
+    /// not be read (or exceeded the counting cap).
+    pub count: Option<usize>,
+    pub reason: HiddenReason,
+}
+
+impl HiddenUntracked {
+    /// The panel's one-line summary, e.g.
+    /// `target/ — 4688 build files hidden (add target/ to .gitignore)`.
+    pub fn summary(&self) -> String {
+        let count = match self.count {
+            Some(n) => format!("{n} {} files hidden", self.reason.label()),
+            None => format!("{} hidden", self.reason.label()),
+        };
+        match self.reason {
+            HiddenReason::BuildOutput => {
+                format!("{} — {count} (add {} to .gitignore)", self.path, self.path)
+            }
+            HiddenReason::GitInternal => format!("{} — {count}", self.path),
+        }
+    }
+}
+
 /// A snapshot of one repository: its root, the checked-out
 /// branch (from `.git/HEAD`, via [`git_branch`]), and every
 /// changed path.
@@ -80,6 +136,10 @@ pub struct GitStatus {
     pub root: PathBuf,
     pub branch: Option<String>,
     pub entries: Vec<GitEntry>,
+    /// Summarised untracked noise (`target/`, `.git/`), shown
+    /// as visible summary lines, excluded from `entries` and
+    /// from change counts.
+    pub hidden_untracked: Vec<HiddenUntracked>,
     /// Upstream of the current branch (`origin/main`), if set.
     pub upstream: Option<String>,
     /// Commits ahead of / behind the upstream (0 without one).
@@ -194,18 +254,122 @@ pub fn parse_porcelain_z(bytes: &[u8]) -> Vec<GitEntry> {
     entries
 }
 
+/// The noise prefix of an untracked path, if it lives under a
+/// `target/` or `.git/` directory at any depth: `target/`,
+/// `target/debug/app`, `crates/x/target/` and
+/// `crates/x/target/debug/app` all map to their `…/target/`
+/// prefix. A *file* merely named `target` or `.git` (a
+/// worktree pointer) is not noise.
+pub fn noise_prefix(path: &str) -> Option<(String, HiddenReason)> {
+    let is_dir = path.ends_with('/');
+    let components: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+    for (i, component) in components.iter().enumerate() {
+        let reason = match *component {
+            "target" => HiddenReason::BuildOutput,
+            ".git" => HiddenReason::GitInternal,
+            _ => continue,
+        };
+        // Noise only when the component is a directory: more
+        // path follows it, or the path itself is that directory.
+        if i + 1 < components.len() || is_dir {
+            return Some((format!("{}/", components[..=i].join("/")), reason));
+        }
+        return None;
+    }
+    None
+}
+
+/// Split parsed entries into the listable ones and summarised
+/// untracked noise. Only *untracked* noise is hidden: a staged
+/// or tracked `target/` file stays visible like any change.
+/// Group counts are exact for individually listed files; a
+/// collapsed `target/` directory entry leaves the count
+/// `None` for [`status`] to fill by counting on disk.
+pub fn partition_untracked_noise(entries: Vec<GitEntry>) -> (Vec<GitEntry>, Vec<HiddenUntracked>) {
+    let mut kept = Vec::new();
+    let mut hidden: Vec<HiddenUntracked> = Vec::new();
+    for entry in entries {
+        let noise = entry
+            .is_untracked()
+            .then(|| noise_prefix(&entry.path))
+            .flatten();
+        match noise {
+            Some((prefix, reason)) => {
+                let collapsed_dir = entry.path == prefix;
+                match hidden.iter_mut().find(|h| h.path == prefix) {
+                    Some(group) => {
+                        group.count = match (group.count, collapsed_dir) {
+                            (Some(n), false) => Some(n + 1),
+                            _ => None,
+                        };
+                    }
+                    None => hidden.push(HiddenUntracked {
+                        path: prefix,
+                        count: (!collapsed_dir).then_some(1),
+                        reason,
+                    }),
+                }
+            }
+            None => kept.push(entry),
+        }
+    }
+    (kept, hidden)
+}
+
+/// Most untracked rows the panel renders; the rest become one
+/// visible "+N more" summary line instead of thousands of rows.
+pub const UNTRACKED_DISPLAY_CAP: usize = 200;
+
+/// The untracked rows to render plus how many are summarised
+/// away (0 when everything fits).
+pub fn untracked_display<'a, 'b>(untracked: &'b [&'a GitEntry]) -> (&'b [&'a GitEntry], usize) {
+    if untracked.len() > UNTRACKED_DISPLAY_CAP {
+        (
+            &untracked[..UNTRACKED_DISPLAY_CAP],
+            untracked.len() - UNTRACKED_DISPLAY_CAP,
+        )
+    } else {
+        (untracked, 0)
+    }
+}
+
+/// Count files under `dir` (symlinks counted, never followed),
+/// giving up past `cap` files (`None`) so a huge build tree
+/// cannot stall a status refresh.
+pub fn count_files_capped(dir: &Path, cap: usize) -> Option<usize> {
+    let mut count = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in std::fs::read_dir(&current).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else {
+                count += 1;
+                if count > cap {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(count)
+}
+
 // --- Command construction (pure, unit-tested) ---
 
 fn args(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
 
-/// `git -C <root> status --porcelain=v1 -z --untracked-files=all`
-/// (the `-C <root>` prefix is added by [`run_git`]).
-/// `--untracked-files=all` lists files inside untracked
-/// directories individually, so each one can be staged alone.
+/// `git -C <root> status --porcelain=v1 -z
+/// --untracked-files=normal` (the `-C <root>` prefix is added
+/// by [`run_git`]). `normal` collapses a wholly untracked
+/// directory to one `dir/` entry (staging it stages its
+/// contents) and honours `.gitignore`; `all` flooded the
+/// panel with every file under an un-ignored `target/`.
 pub fn status_args() -> Vec<String> {
-    args(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    args(&["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
 }
 
 pub fn stage_args(paths: &[String]) -> Vec<String> {
@@ -214,8 +378,19 @@ pub fn stage_args(paths: &[String]) -> Vec<String> {
     out
 }
 
+/// Stage everything except build output: hidden `target/`
+/// noise must not ride along with Stage-all just because the
+/// repo has no `.gitignore` covering it. The glob exclude
+/// covers nested `crates/x/target/` too (verified live).
 pub fn stage_all_args() -> Vec<String> {
-    args(&["add", "-A"])
+    args(&[
+        "add",
+        "-A",
+        "--",
+        ".",
+        ":(exclude)target",
+        ":(exclude,glob)**/target/**",
+    ])
 }
 
 pub fn unstage_args(paths: &[String]) -> Vec<String> {
@@ -357,9 +532,18 @@ pub fn status(git: &Path, dir: &Path) -> Result<GitStatus, GitError> {
     } else {
         (0, 0)
     };
+    let (entries, mut hidden_untracked) = partition_untracked_noise(parse_porcelain_z(&out));
+    // Collapsed noise directories carry no count from git;
+    // count their files on disk (capped) for the summary line.
+    for group in &mut hidden_untracked {
+        if group.count.is_none() {
+            group.count = count_files_capped(&root.join(&group.path), 100_000);
+        }
+    }
     Ok(GitStatus {
         branch: git_branch(&root),
-        entries: parse_porcelain_z(&out),
+        entries,
+        hidden_untracked,
         upstream,
         ahead,
         behind,
@@ -1429,6 +1613,11 @@ pub fn diff_text(git: &Path, dir: &Path, path: &str, staged: bool) -> Result<Str
         // it against /dev/null instead (exit 1 means "differs",
         // which is the expected success here).
         let st = status(git, &root)?;
+        if path.ends_with('/') && st.untracked().iter().any(|e| e.path == path) {
+            // A collapsed untracked directory has no file
+            // diff; empty here, the panel explains why.
+            return Ok(String::new());
+        }
         if st.untracked().iter().any(|e| e.path == path) {
             let out = run_git(
                 git,
@@ -1682,6 +1871,9 @@ pub fn snapshot(git: &Path, dir: &Path) -> Result<GitSnapshot, GitError> {
     let untracked_stats = status
         .untracked()
         .iter()
+        // Collapsed untracked directories have no single-file
+        // line count; reading one would just fail anyway.
+        .filter(|entry| !entry.path.ends_with('/'))
         .map(|entry| {
             let additions = std::fs::read(root.join(&entry.path))
                 .ok()
@@ -1794,6 +1986,7 @@ mod tests {
                 entry("c.rs", ' ', 'D'),
                 entry("d.txt", '?', '?'),
             ],
+            hidden_untracked: Vec::new(),
         };
         let paths = |list: Vec<&GitEntry>| list.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
         assert_eq!(paths(status.staged()), vec!["a.rs", "b.rs"]);
@@ -1803,17 +1996,113 @@ mod tests {
     }
 
     #[test]
+    fn noise_prefix_shapes() {
+        assert_eq!(
+            noise_prefix("target/"),
+            Some(("target/".into(), HiddenReason::BuildOutput))
+        );
+        assert_eq!(
+            noise_prefix("target/debug/app"),
+            Some(("target/".into(), HiddenReason::BuildOutput))
+        );
+        assert_eq!(
+            noise_prefix("crates/x/target/debug/app"),
+            Some(("crates/x/target/".into(), HiddenReason::BuildOutput))
+        );
+        assert_eq!(
+            noise_prefix(".git/config"),
+            Some((".git/".into(), HiddenReason::GitInternal))
+        );
+        // Files merely named target/.git, and lookalikes, stay.
+        assert_eq!(noise_prefix("target"), None);
+        assert_eq!(noise_prefix(".git"), None);
+        assert_eq!(noise_prefix("src/target.rs"), None);
+        assert_eq!(noise_prefix("targets/app"), None);
+        assert_eq!(noise_prefix("newdir/file.txt"), None);
+    }
+
+    #[test]
+    fn partition_hides_only_untracked_noise() {
+        let entries = vec![
+            entry("target/", '?', '?'),
+            entry("crates/x/target/debug/a", '?', '?'),
+            entry("crates/x/target/debug/b", '?', '?'),
+            entry("src/new.rs", '?', '?'),
+            entry("newdir/", '?', '?'),
+            // Staged/tracked target files stay visible.
+            entry("target/kept.txt", 'A', ' '),
+            entry("src/main.rs", ' ', 'M'),
+        ];
+        let (kept, hidden) = partition_untracked_noise(entries);
+        let kept_paths: Vec<&str> = kept.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            kept_paths,
+            vec!["src/new.rs", "newdir/", "target/kept.txt", "src/main.rs"]
+        );
+        assert_eq!(hidden.len(), 2);
+        // Collapsed directory: count filled later from disk.
+        assert_eq!(hidden[0].path, "target/");
+        assert_eq!(hidden[0].count, None);
+        // Individually listed files: exact count.
+        assert_eq!(hidden[1].path, "crates/x/target/");
+        assert_eq!(hidden[1].count, Some(2));
+        assert_eq!(
+            hidden[1].summary(),
+            "crates/x/target/ — 2 build output files hidden (add crates/x/target/ to .gitignore)"
+        );
+    }
+
+    #[test]
+    fn untracked_display_caps_with_summary_count() {
+        let entries: Vec<GitEntry> = (0..UNTRACKED_DISPLAY_CAP + 5)
+            .map(|i| entry(&format!("f{i}.txt"), '?', '?'))
+            .collect();
+        let refs: Vec<&GitEntry> = entries.iter().collect();
+        let (visible, summarised) = untracked_display(&refs);
+        assert_eq!(visible.len(), UNTRACKED_DISPLAY_CAP);
+        assert_eq!(summarised, 5);
+        let (visible, summarised) = untracked_display(&refs[..3]);
+        assert_eq!(visible.len(), 3);
+        assert_eq!(summarised, 0);
+    }
+
+    #[test]
+    fn count_files_capped_counts_and_caps() {
+        let dir =
+            std::env::temp_dir().join(format!("rustide-test-gitcount-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("debug/deps")).unwrap();
+        fs::write(dir.join("debug/app"), "x").unwrap();
+        fs::write(dir.join("debug/deps/lib.rlib"), "x").unwrap();
+        fs::write(dir.join(".rustc_info.json"), "x").unwrap();
+        assert_eq!(count_files_capped(&dir, 100), Some(3));
+        assert_eq!(count_files_capped(&dir, 2), None);
+        assert_eq!(count_files_capped(&dir.join("missing"), 100), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn command_construction() {
         assert_eq!(
             status_args(),
-            vec!["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+            vec!["status", "--porcelain=v1", "-z", "--untracked-files=normal"]
         );
         let paths = vec!["src/main.rs".to_string(), "a b.txt".to_string()];
         assert_eq!(
             stage_args(&paths),
             vec!["add", "--", "src/main.rs", "a b.txt"]
         );
-        assert_eq!(stage_all_args(), vec!["add", "-A"]);
+        assert_eq!(
+            stage_all_args(),
+            vec![
+                "add",
+                "-A",
+                "--",
+                ".",
+                ":(exclude)target",
+                ":(exclude,glob)**/target/**"
+            ]
+        );
         assert_eq!(
             unstage_args(&paths),
             vec!["restore", "--staged", "--", "src/main.rs", "a b.txt"]
@@ -1981,11 +2270,13 @@ mod tests {
 
         fs::write(base.join("src/main.rs"), "fn main() {}\n").unwrap();
         let st = status(&git, &base).unwrap();
+        // --untracked-files=normal collapses the wholly
+        // untracked src/ directory to one entry.
         assert_eq!(st.untracked().len(), 1);
-        assert_eq!(st.untracked()[0].path, "src/main.rs");
+        assert_eq!(st.untracked()[0].path, "src/");
         assert!(st.branch.is_some());
 
-        stage(&git, &base, &["src/main.rs".to_string()]).unwrap();
+        stage(&git, &base, &["src/".to_string()]).unwrap();
         let st = status(&git, &base).unwrap();
         assert_eq!(st.staged().len(), 1);
 
@@ -1993,6 +2284,7 @@ mod tests {
         unstage(&git, &base, &["src/main.rs".to_string()]).unwrap();
         let st = status(&git, &base).unwrap();
         assert_eq!(st.untracked().len(), 1);
+        assert_eq!(st.untracked()[0].path, "src/");
         assert!(st.staged().is_empty());
 
         stage_all(&git, &base).unwrap();
@@ -2019,6 +2311,33 @@ mod tests {
         stage_all(&git, &base).unwrap();
         commit(&git, &base, "second commit").unwrap();
         assert!(status(&git, &base).unwrap().is_clean());
+
+        // Build noise without a .gitignore: target/ collapses
+        // into one hidden summary with an on-disk count, real
+        // untracked files stay listed, Stage-all skips target/.
+        fs::create_dir_all(base.join("target/debug/deps")).unwrap();
+        fs::write(base.join("target/debug/app"), "x").unwrap();
+        fs::write(base.join("target/debug/deps/lib.rlib"), "x").unwrap();
+        fs::write(base.join("target/.rustc_info.json"), "x").unwrap();
+        fs::write(base.join("loose.txt"), "hi\n").unwrap();
+        let st = status(&git, &base).unwrap();
+        assert_eq!(st.untracked().len(), 1);
+        assert_eq!(st.untracked()[0].path, "loose.txt");
+        assert_eq!(st.hidden_untracked.len(), 1);
+        assert_eq!(st.hidden_untracked[0].path, "target/");
+        assert_eq!(st.hidden_untracked[0].count, Some(3));
+        stage_all(&git, &base).unwrap();
+        let st = status(&git, &base).unwrap();
+        assert_eq!(st.staged().len(), 1);
+        assert_eq!(st.staged()[0].path, "loose.txt");
+        assert_eq!(st.hidden_untracked.len(), 1);
+        // With a .gitignore, git itself excludes target/: no
+        // summary line needed at all.
+        fs::write(base.join(".gitignore"), "target/\n").unwrap();
+        let st = status(&git, &base).unwrap();
+        assert!(st.hidden_untracked.is_empty());
+        assert_eq!(st.untracked().len(), 1);
+        assert_eq!(st.untracked()[0].path, ".gitignore");
 
         let _ = fs::remove_dir_all(&base);
     }
