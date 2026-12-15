@@ -25,7 +25,17 @@
 //! * `widget::Space::new()` takes no arguments in this iced —
 //!   size comes from `.width()` / `.height()`.
 //!
-//! No drag-and-drop, toolbox placement, or LSP sync here —
+//! Flex Stage A (2026-12-15) adds the dual-mode canvas: the
+//! design tree above, plus a live preview interpreter
+//! ([`FlexRender::Preview`]) rendering real project
+//! `forms/*.form.ron` forms with ephemeral
+//! `rustide_core::flex_preview::PreviewState` at
+//! Mobile/Tablet/Desktop/Fluid viewport presets. Preview
+//! never mutates the schema; Custom widgets are named
+//! placeholders. FlexRow (Stage B) and SubForms (Stage C)
+//! are not here yet.
+//!
+//! No drag-and-drop or toolbox placement here —
 //! drag-and-drop is a later milestone, LSP sync is Milestone 4.
 //! Undo/redo + debounced codegen (Milestone 3) live in the app
 //! crate (`app.rs`): inspector edits go through `CommandHistory`
@@ -45,8 +55,6 @@
 //! the mode toggle, holds the state, and wraps the inspector in
 //! its 260px panel container.
 
-use std::collections::HashMap;
-
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer::{self, Renderer as _};
 use cosmic::iced::advanced::widget::{self as iced_widget, Tree};
@@ -55,6 +63,7 @@ use cosmic::iced::{mouse, Border, Color, Event, Length, Rectangle, Shadow, Size}
 use cosmic::widget;
 use cosmic::{Element, Renderer, Theme};
 
+use rustide_core::flex_preview::{PreviewEvent, PreviewState, ViewportPreset};
 use rustide_core::form::{format_items, format_number};
 use rustide_core::layout::plural;
 use rustide_core::theme::ThemePalette;
@@ -63,15 +72,6 @@ use rustide_core::ui_schema::{
 };
 
 use crate::app::Message;
-
-/// Which sample schema the Flex canvas renders (Milestone 2 has no
-/// `.form.ron` loading yet — that comes with the history/scaffold
-/// work in Milestone 3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FlexSchemaChoice {
-    Empty,
-    LoginDemo,
-}
 
 /// Minimum size of an empty Column/Row in the preview, so it is
 /// visible and clickable and has somewhere to drop a first child
@@ -402,262 +402,389 @@ fn is_container(kind: &WidgetKind) -> bool {
     kind.is_container()
 }
 
-/// Recursively convert one schema node into a real cosmic widget
-/// wrapped in a [`DesignNode`]. Stateful widgets render from the
-/// dummy preview maps (`text_values` for TextInput state fields,
-/// `toggle_values` for Toggler state fields) so they look realistic
-/// without compiled user code; unmapped fields render empty/off.
-/// Inner buttons have no `on_press` and inner inputs no `on_input`
-/// — the `DesignNode` captures clicks before they can fire, which
-/// is the whole point of the decorator.
+/// How the flex tree renders (Flex Stage A dual-mode canvas).
+/// `Design`: every node wrapped in a [`DesignNode`] that
+/// captures clicks for selection — inner widgets never fire,
+/// values are the authored defaults. `Preview`: no decorator,
+/// real libcosmic widgets wired to the ephemeral
+/// [`PreviewState`] — toggles/sliders/inputs/dropdowns work
+/// live, button presses are reported (handlers never run:
+/// there is no compiled user code in the IDE), and nothing
+/// writes back into the schema.
+#[derive(Debug, Clone, Copy)]
+pub enum FlexRender<'a> {
+    Design { selected_id: Option<&'a str> },
+    Preview { state: &'a PreviewState },
+}
+
+impl FlexRender<'_> {
+    fn is_preview(self) -> bool {
+        matches!(self, FlexRender::Preview { .. })
+    }
+
+    fn bool_value(self, id: &str, authored: bool) -> bool {
+        match self {
+            FlexRender::Design { .. } => authored,
+            FlexRender::Preview { state } => state.bool_or(id, authored),
+        }
+    }
+
+    fn text_value(self, id: &str) -> String {
+        match self {
+            FlexRender::Design { .. } => String::new(),
+            FlexRender::Preview { state } => state.text_or_empty(id),
+        }
+    }
+
+    fn float_value(self, id: &str, authored: f64) -> f64 {
+        match self {
+            FlexRender::Design { .. } => authored,
+            FlexRender::Preview { state } => state.float_or(id, authored),
+        }
+    }
+
+    fn selected_value(self, id: &str, authored: Option<usize>) -> Option<usize> {
+        match self {
+            FlexRender::Design { .. } => authored,
+            FlexRender::Preview { state } => state.selected_or(id, authored),
+        }
+    }
+}
+
+/// Empty-container placeholder: design mode keeps the minimum
+/// clickable space (spec section 7); preview mode shows a
+/// labelled box instead of a silent blank, so an empty
+/// Column/Row/Frame/ScrollArea reads as empty on purpose.
+fn empty_container<'a>(mode: FlexRender<'a>, what: &str) -> Element<'a, Message> {
+    if mode.is_preview() {
+        widget::container(widget::text(format!("(empty {what} — nothing to preview)")))
+            .padding(8)
+            .into()
+    } else {
+        widget::Space::new()
+            .width(Length::Fixed(EMPTY_CONTAINER_MIN_PX))
+            .height(Length::Fixed(EMPTY_CONTAINER_MIN_PX))
+            .into()
+    }
+}
+
+/// Recursively convert one schema node into a real cosmic
+/// widget. Design mode wraps it in a [`DesignNode`] (selection
+/// capture); preview mode returns the bare live widget with
+/// callbacks emitting [`PreviewEvent`]s. Every `WidgetKind`
+/// arm is implemented live except `Custom`, which is a named
+/// placeholder proxy (live cargo sub-build is a later stage,
+/// stated on the box itself).
 pub fn render_flex_node<'a>(
     node: &'a WidgetNode,
-    selected_id: Option<&'a str>,
-    text_values: &'a HashMap<String, String>,
-    toggle_values: &'a HashMap<String, bool>,
+    mode: FlexRender<'a>,
     palette: ThemePalette,
 ) -> Element<'a, Message> {
     let width = size_rule_to_length(&node.layout.width);
     let height = size_rule_to_length(&node.layout.height);
     let pad = node.layout.padding;
+    let preview = mode.is_preview();
+    let id = node.id.clone();
 
-    let inner: Element<'a, Message> =
-        match &node.kind {
-            WidgetKind::Column { spacing, children } => {
-                let mut kids: Vec<Element<'a, Message>> = children
-                    .iter()
-                    .map(|c| render_flex_node(c, selected_id, text_values, toggle_values, palette))
-                    .collect();
-                if kids.is_empty() {
-                    // Minimum preview size so an empty container is
-                    // visible and clickable (spec section 7).
-                    kids.push(
-                        widget::Space::new()
-                            .width(Length::Fixed(EMPTY_CONTAINER_MIN_PX))
-                            .height(Length::Fixed(EMPTY_CONTAINER_MIN_PX))
-                            .into(),
-                    );
-                }
-                widget::column(kids)
-                    .spacing(*spacing)
-                    .padding(pad)
-                    .width(width)
-                    .height(height)
-                    .into()
+    let inner: Element<'a, Message> = match &node.kind {
+        WidgetKind::Column { spacing, children } => {
+            let mut kids: Vec<Element<'a, Message>> = children
+                .iter()
+                .map(|c| render_flex_node(c, mode, palette))
+                .collect();
+            if kids.is_empty() {
+                kids.push(empty_container(mode, "Column"));
             }
-            WidgetKind::Row { spacing, children } => {
-                let mut kids: Vec<Element<'a, Message>> = children
-                    .iter()
-                    .map(|c| render_flex_node(c, selected_id, text_values, toggle_values, palette))
-                    .collect();
-                if kids.is_empty() {
-                    kids.push(
-                        widget::Space::new()
-                            .width(Length::Fixed(EMPTY_CONTAINER_MIN_PX))
-                            .height(Length::Fixed(EMPTY_CONTAINER_MIN_PX))
-                            .into(),
-                    );
-                }
-                widget::row(kids)
-                    .spacing(*spacing)
-                    .padding(pad)
-                    .width(width)
-                    .height(height)
-                    .into()
-            }
-            WidgetKind::Text { content, size } => {
-                let text = widget::text(content.as_str()).width(width).height(height);
-                match size {
-                    Some(n) => text.size(*n).into(),
-                    None => text.into(),
-                }
-            }
-            WidgetKind::Button {
-                label,
-                style,
-                on_press: _,
-            } => {
-                let btn = match style {
-                    ButtonStyle::Suggested => widget::button::suggested(label.as_str()),
-                    ButtonStyle::Destructive => widget::button::destructive(label.as_str()),
-                    ButtonStyle::Text => widget::button::text(label.as_str()),
-                    ButtonStyle::Standard => widget::button::standard(label.as_str()),
-                };
-                btn.width(width).into()
-            }
-            WidgetKind::TextInput {
-                placeholder,
-                state_field,
-                on_input: _,
-            } => {
-                // Pass the owned String, not a borrow of it: the
-                // local `value` would not live long enough, but as a
-                // `Cow::Owned` inside the widget it is fine.
-                let value = text_values.get(state_field).cloned().unwrap_or_default();
-                widget::text_input(placeholder.as_str(), value)
-                    .width(width)
-                    .into()
-            }
-            WidgetKind::Toggler {
-                label,
-                state_field,
-                on_toggle: _,
-            } => {
-                let checked = toggle_values.get(state_field).copied().unwrap_or(false);
-                widget::toggler(checked)
-                    .label(label.clone())
-                    .width(width)
-                    .into()
-            }
-            WidgetKind::ScrollArea { spacing, children } => {
-                let mut kids: Vec<Element<'a, Message>> = children
-                    .iter()
-                    .map(|c| render_flex_node(c, selected_id, text_values, toggle_values, palette))
-                    .collect();
-                if kids.is_empty() {
-                    kids.push(
-                        widget::Space::new()
-                            .width(Length::Fixed(EMPTY_CONTAINER_MIN_PX))
-                            .height(Length::Fixed(EMPTY_CONTAINER_MIN_PX))
-                            .into(),
-                    );
-                }
-                widget::scrollable(
-                    widget::column(kids)
-                        .spacing(*spacing)
-                        .padding(pad)
-                        .width(Length::Fill),
-                )
+            widget::column(kids)
+                .spacing(*spacing)
+                .padding(pad)
                 .width(width)
                 .height(height)
                 .into()
+        }
+        WidgetKind::Row { spacing, children } => {
+            let mut kids: Vec<Element<'a, Message>> = children
+                .iter()
+                .map(|c| render_flex_node(c, mode, palette))
+                .collect();
+            if kids.is_empty() {
+                kids.push(empty_container(mode, "Row"));
             }
-            WidgetKind::Frame {
-                title,
-                spacing,
-                children,
-            } => {
-                let mut kids: Vec<Element<'a, Message>> = vec![
-                    widget::text(title.as_str()).into(),
-                    widget::divider::horizontal::default().into(),
-                ];
-                kids.extend(children.iter().map(|c| {
-                    render_flex_node(c, selected_id, text_values, toggle_values, palette)
-                }));
-                if children.is_empty() {
-                    kids.push(
-                        widget::Space::new()
-                            .width(Length::Fixed(EMPTY_CONTAINER_MIN_PX))
-                            .height(Length::Fixed(EMPTY_CONTAINER_MIN_PX))
-                            .into(),
-                    );
-                }
-                widget::container(widget::column(kids).spacing(*spacing).width(Length::Fill))
-                    .padding(pad)
-                    .width(width)
-                    .height(height)
-                    .into()
-            }
-            WidgetKind::CheckBox { label, checked, .. } => widget::checkbox(*checked)
-                .label(label.as_str())
+            widget::row(kids)
+                .spacing(*spacing)
+                .padding(pad)
                 .width(width)
-                .into(),
-            WidgetKind::Slider {
-                min, max, value, ..
-            } => {
-                // Required callback: a dummy that selects this node.
-                // The DesignNode captures the press first, so the
-                // slider never actually moves in the preview.
-                let id = node.id.clone();
-                let (lo, hi) = if max > min {
-                    (*min, *max)
-                } else {
-                    (*min, *min + 1.0)
-                };
-                widget::slider(lo..=hi, *value, move |_| Message::FlexSelect(id.clone()))
+                .height(height)
+                .into()
+        }
+        WidgetKind::Text { content, size } => {
+            let text = widget::text(content.as_str()).width(width).height(height);
+            match size {
+                Some(n) => text.size(*n).into(),
+                None => text.into(),
+            }
+        }
+        WidgetKind::Button {
+            label,
+            style,
+            on_press,
+        } => {
+            let btn = match style {
+                ButtonStyle::Suggested => widget::button::suggested(label.as_str()),
+                ButtonStyle::Destructive => widget::button::destructive(label.as_str()),
+                ButtonStyle::Text => widget::button::text(label.as_str()),
+                ButtonStyle::Standard => widget::button::standard(label.as_str()),
+            };
+            if preview {
+                let handler = on_press.clone();
+                btn.on_press(Message::FlexPreviewEvent(PreviewEvent::Pressed {
+                    id,
+                    handler,
+                }))
+                .width(width)
+                .into()
+            } else {
+                btn.width(width).into()
+            }
+        }
+        WidgetKind::TextInput { placeholder, .. } => {
+            let input = widget::text_input(placeholder.as_str(), mode.text_value(&id));
+            if preview {
+                input
+                    .on_input(move |value| {
+                        Message::FlexPreviewEvent(PreviewEvent::TextChanged {
+                            id: id.clone(),
+                            value,
+                        })
+                    })
+                    .width(width)
+                    .into()
+            } else {
+                input.width(width).into()
+            }
+        }
+        WidgetKind::Toggler { label, .. } => {
+            let toggler = widget::toggler(mode.bool_value(&id, false)).label(label.clone());
+            if preview {
+                toggler
+                    .on_toggle(move |value| {
+                        Message::FlexPreviewEvent(PreviewEvent::BoolChanged {
+                            id: id.clone(),
+                            value,
+                        })
+                    })
+                    .width(width)
+                    .into()
+            } else {
+                toggler.width(width).into()
+            }
+        }
+        WidgetKind::ScrollArea { spacing, children } => {
+            let mut kids: Vec<Element<'a, Message>> = children
+                .iter()
+                .map(|c| render_flex_node(c, mode, palette))
+                .collect();
+            if kids.is_empty() {
+                kids.push(empty_container(mode, "ScrollArea"));
+            }
+            widget::scrollable(
+                widget::column(kids)
+                    .spacing(*spacing)
+                    .padding(pad)
+                    .width(Length::Fill),
+            )
+            .width(width)
+            .height(height)
+            .into()
+        }
+        WidgetKind::Frame {
+            title,
+            spacing,
+            children,
+        } => {
+            let mut kids: Vec<Element<'a, Message>> = vec![
+                widget::text(title.as_str()).into(),
+                widget::divider::horizontal::default().into(),
+            ];
+            kids.extend(children.iter().map(|c| render_flex_node(c, mode, palette)));
+            if children.is_empty() {
+                kids.push(empty_container(mode, "Frame"));
+            }
+            widget::container(widget::column(kids).spacing(*spacing).width(Length::Fill))
+                .padding(pad)
+                .width(width)
+                .height(height)
+                .into()
+        }
+        WidgetKind::CheckBox { label, checked, .. } => {
+            let checkbox = widget::checkbox(mode.bool_value(&id, *checked)).label(label.as_str());
+            if preview {
+                checkbox
+                    .on_toggle(move |value| {
+                        Message::FlexPreviewEvent(PreviewEvent::BoolChanged {
+                            id: id.clone(),
+                            value,
+                        })
+                    })
+                    .width(width)
+                    .into()
+            } else {
+                checkbox.width(width).into()
+            }
+        }
+        WidgetKind::Slider {
+            min, max, value, ..
+        } => {
+            let (lo, hi) = if max > min {
+                (*min, *max)
+            } else {
+                (*min, *min + 1.0)
+            };
+            let current = mode.float_value(&id, *value as f64) as f32;
+            if preview {
+                widget::slider(lo..=hi, current, move |v| {
+                    Message::FlexPreviewEvent(PreviewEvent::FloatChanged {
+                        id: id.clone(),
+                        value: v as f64,
+                    })
+                })
+                .width(width)
+                .into()
+            } else {
+                // Required callback: a dummy that selects this
+                // node. The DesignNode captures the press first,
+                // so the slider never moves in design mode.
+                widget::slider(lo..=hi, current, move |_| Message::FlexSelect(id.clone()))
                     .width(width)
                     .into()
             }
-            WidgetKind::Dropdown {
-                items, selected, ..
-            } => {
-                let id = node.id.clone();
-                widget::dropdown(items.clone(), *selected, move |_| {
+        }
+        WidgetKind::Dropdown {
+            items, selected, ..
+        } => {
+            let current = mode.selected_value(&id, *selected);
+            if preview {
+                widget::dropdown(items.clone(), current, move |index| {
+                    Message::FlexPreviewEvent(PreviewEvent::Selected {
+                        id: id.clone(),
+                        index,
+                    })
+                })
+                .into()
+            } else {
+                widget::dropdown(items.clone(), current, move |_| {
                     Message::FlexSelect(id.clone())
                 })
                 .into()
             }
-            WidgetKind::RadioGroup {
-                items, selected, ..
-            } => {
-                let id = node.id.clone();
-                let radios: Vec<Element<'a, Message>> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| {
-                        let id = id.clone();
-                        widget::radio(widget::text(item.as_str()), i, *selected, move |_| {
+        }
+        WidgetKind::RadioGroup {
+            items, selected, ..
+        } => {
+            let current = mode.selected_value(&id, *selected);
+            let radios: Vec<Element<'a, Message>> = items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let id = id.clone();
+                    if preview {
+                        widget::radio(widget::text(item.as_str()), i, current, move |index| {
+                            Message::FlexPreviewEvent(PreviewEvent::Selected {
+                                id: id.clone(),
+                                index,
+                            })
+                        })
+                        .into()
+                    } else {
+                        widget::radio(widget::text(item.as_str()), i, current, move |_| {
                             Message::FlexSelect(id.clone())
                         })
                         .into()
-                    })
-                    .collect();
+                    }
+                })
+                .collect();
+            if radios.is_empty() {
+                empty_container(mode, "RadioGroup")
+            } else {
                 widget::column(radios).spacing(4).width(width).into()
             }
-            WidgetKind::ProgressBar { value } => {
-                widget::determinate_linear((*value / 100.0).clamp(0.0, 1.0))
+        }
+        WidgetKind::ProgressBar { value } => {
+            widget::determinate_linear((*value / 100.0).clamp(0.0, 1.0))
+                .width(width)
+                .into()
+        }
+        WidgetKind::Spinner => widget::indeterminate_circular().into(),
+        WidgetKind::Image { path } => {
+            if !path.is_empty() && std::path::Path::new(path).exists() {
+                widget::image(path.clone())
                     .width(width)
+                    .height(height)
                     .into()
-            }
-            WidgetKind::Spinner => widget::indeterminate_circular().into(),
-            WidgetKind::Image { path } => {
-                if !path.is_empty() && std::path::Path::new(path).exists() {
-                    widget::image(path.clone())
-                        .width(width)
-                        .height(height)
-                        .into()
+            } else {
+                let label = if path.is_empty() {
+                    "Image (no file chosen)".to_string()
                 } else {
-                    let label = if path.is_empty() {
-                        "Image (no file chosen)".to_string()
-                    } else {
-                        format!("Image missing: {path}")
-                    };
-                    widget::container(widget::text(label))
-                        .padding(pad)
-                        .width(width)
-                        .height(height)
-                        .into()
-                }
-            }
-            WidgetKind::Divider => widget::divider::horizontal::default().width(width).into(),
-            WidgetKind::SearchInput {
-                placeholder,
-                state_field,
-                on_input: _,
-            } => {
-                let value = text_values.get(state_field).cloned().unwrap_or_default();
-                widget::search_input(placeholder.as_str(), value)
-                    .width(width)
-                    .into()
-            }
-            WidgetKind::SpinBox {
-                label,
-                value,
-                min,
-                max,
-                step,
-                ..
-            } => {
-                let id = node.id.clone();
-                let (lo, hi) = if max > min {
-                    (*min, *max)
-                } else {
-                    (*min, *min + 1.0)
+                    format!("Image missing: {path}")
                 };
-                let step = if *step > 0.0 { *step } else { 1.0 };
+                widget::container(widget::text(label))
+                    .padding(pad)
+                    .width(width)
+                    .height(height)
+                    .into()
+            }
+        }
+        WidgetKind::Divider => widget::divider::horizontal::default().width(width).into(),
+        WidgetKind::SearchInput { placeholder, .. } => {
+            let input = widget::search_input(placeholder.as_str(), mode.text_value(&id));
+            if preview {
+                input
+                    .on_input(move |value| {
+                        Message::FlexPreviewEvent(PreviewEvent::TextChanged {
+                            id: id.clone(),
+                            value,
+                        })
+                    })
+                    .width(width)
+                    .into()
+            } else {
+                input.width(width).into()
+            }
+        }
+        WidgetKind::SpinBox {
+            label,
+            value,
+            min,
+            max,
+            step,
+            ..
+        } => {
+            let (lo, hi) = if max > min {
+                (*min, *max)
+            } else {
+                (*min, *min + 1.0)
+            };
+            let step = if *step > 0.0 { *step } else { 1.0 };
+            let current = mode.float_value(&id, *value);
+            if preview {
                 widget::spin_button(
-                    format!("{label}: {}", format_number(*value)),
-                    *value,
+                    format!("{label}: {}", format_number(current)),
+                    current,
+                    step,
+                    lo,
+                    hi,
+                    move |v| {
+                        Message::FlexPreviewEvent(PreviewEvent::FloatChanged {
+                            id: id.clone(),
+                            value: v,
+                        })
+                    },
+                )
+                .into()
+            } else {
+                widget::spin_button(
+                    format!("{label}: {}", format_number(current)),
+                    current,
                     step,
                     lo,
                     hi,
@@ -665,104 +792,137 @@ pub fn render_flex_node<'a>(
                 )
                 .into()
             }
-            WidgetKind::ListBox {
-                items, selected, ..
-            } => {
-                let rows: Vec<Element<'a, Message>> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| {
-                        if *selected == Some(i) {
-                            widget::button::standard(item.as_str())
-                        } else {
-                            widget::button::text(item.as_str())
-                        }
+        }
+        WidgetKind::ListBox {
+            items, selected, ..
+        } => {
+            let current = mode.selected_value(&id, *selected);
+            let rows: Vec<Element<'a, Message>> = items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let btn = if current == Some(i) {
+                        widget::button::standard(item.as_str())
+                    } else {
+                        widget::button::text(item.as_str())
+                    };
+                    if preview {
+                        let id = id.clone();
+                        btn.on_press(Message::FlexPreviewEvent(PreviewEvent::Selected {
+                            id,
+                            index: i,
+                        }))
                         .width(Length::Fill)
                         .into()
-                    })
-                    .collect();
+                    } else {
+                        btn.width(Length::Fill).into()
+                    }
+                })
+                .collect();
+            if rows.is_empty() {
+                empty_container(mode, "ListBox")
+            } else {
                 widget::scrollable(widget::column(rows).spacing(2).width(Length::Fill))
                     .width(width)
                     .height(height)
                     .into()
             }
-            WidgetKind::Tabs {
-                pages, selected, ..
-            } => {
-                let strip: Vec<Element<'a, Message>> = pages
-                    .iter()
-                    .enumerate()
-                    .map(|(i, page)| {
-                        if *selected == Some(i) {
-                            widget::button::standard(page.title.as_str())
-                        } else {
-                            widget::button::text(page.title.as_str())
-                        }
+        }
+        WidgetKind::Tabs {
+            pages, selected, ..
+        } => {
+            let current = mode.selected_value(&id, *selected);
+            let strip: Vec<Element<'a, Message>> = pages
+                .iter()
+                .enumerate()
+                .map(|(i, page)| {
+                    let btn = if current == Some(i) {
+                        widget::button::standard(page.title.as_str())
+                    } else {
+                        widget::button::text(page.title.as_str())
+                    };
+                    if preview {
+                        let id = id.clone();
+                        btn.on_press(Message::FlexPreviewEvent(PreviewEvent::Selected {
+                            id,
+                            index: i,
+                        }))
                         .into()
+                    } else {
+                        btn.into()
+                    }
+                })
+                .collect();
+            let body = current
+                .and_then(|i| pages.get(i))
+                .map(|page| page.text.as_str())
+                .unwrap_or("");
+            widget::column(vec![
+                widget::row(strip).spacing(4).into(),
+                widget::container(widget::text(body))
+                    .padding(8)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+            ])
+            .spacing(4)
+            .width(width)
+            .height(height)
+            .into()
+        }
+        WidgetKind::Custom {
+            module_path,
+            constructor_fn,
+            args,
+        } => {
+            // Placeholder proxy (Stage A): the real component
+            // lives in the user's crate; a live cargo sub-build
+            // is a later stage. The box says so, by name.
+            let mut summary = format!(
+                "[Custom] {module_path}::{constructor_fn} (placeholder — custom widgets don't run in preview yet)"
+            );
+            if !args.is_empty() {
+                let parts: Vec<String> = args
+                    .iter()
+                    .map(|(k, v)| {
+                        let v_str = match v {
+                            ParamValue::String(s) => format!("\"{s}\""),
+                            ParamValue::Bool(b) => b.to_string(),
+                            ParamValue::U16(n) => n.to_string(),
+                            ParamValue::F32(f) => f.to_string(),
+                        };
+                        format!("{k}: {v_str}")
                     })
                     .collect();
-                let body = selected
-                    .and_then(|i| pages.get(i))
-                    .map(|page| page.text.as_str())
-                    .unwrap_or("");
-                widget::column(vec![
-                    widget::row(strip).spacing(4).into(),
-                    widget::container(widget::text(body))
-                        .padding(8)
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into(),
-                ])
-                .spacing(4)
+                summary.push_str(&format!(" ({})", parts.join(", ")));
+            }
+            widget::container(widget::text(summary))
+                .padding(pad)
                 .width(width)
                 .height(height)
                 .into()
-            }
-            WidgetKind::Custom {
-                module_path,
-                constructor_fn,
-                args,
-            } => {
-                // Proxy placeholder: the real component lives in the
-                // user's crate, not in the IDE binary (spec section 14).
-                let mut summary = format!("[Custom] {module_path}::{constructor_fn}");
-                if !args.is_empty() {
-                    let parts: Vec<String> = args
-                        .iter()
-                        .map(|(k, v)| {
-                            let v_str = match v {
-                                ParamValue::String(s) => format!("\"{s}\""),
-                                ParamValue::Bool(b) => b.to_string(),
-                                ParamValue::U16(n) => n.to_string(),
-                                ParamValue::F32(f) => f.to_string(),
-                            };
-                            format!("{k}: {v_str}")
-                        })
-                        .collect();
-                    summary.push_str(&format!(" ({})", parts.join(", ")));
-                }
-                widget::container(widget::text(summary))
-                    .padding(pad)
-                    .width(width)
-                    .height(height)
-                    .into()
-            }
-        };
+        }
+    };
 
-    Element::new(DesignNode::new(
-        node.id.clone(),
-        selected_id == Some(node.id.as_str()),
-        is_container(&node.kind),
-        inner,
-        Box::new(Message::FlexSelect),
-        palette,
-    ))
+    match mode {
+        FlexRender::Design { selected_id } => Element::new(DesignNode::new(
+            node.id.clone(),
+            selected_id == Some(node.id.as_str()),
+            is_container(&node.kind),
+            inner,
+            Box::new(Message::FlexSelect),
+            palette,
+        )),
+        // Preview: bare live widget, no click capture.
+        FlexRender::Preview { .. } => inner,
+    }
 }
 
-/// The demo login schema from the M1 codegen tests (spec section 5):
-/// username TextInput + Sign In Button in a root Column. Offered in
-/// Flex mode next to the empty default schema so the flex canvas
-/// has something real to show without a `.form.ron` file on disk.
+/// The sample login schema (username TextInput + Sign In
+/// Button in a root Column), shown only when the open project
+/// has no `.form.ron` yet — always labelled "Sample" in the
+/// picker, never silently passed off as a project form
+/// (Flex Stage A). Real project forms load from `forms/`.
 pub fn login_demo_schema() -> FormSchema {
     FormSchema {
         struct_name: "LoginForm".to_string(),
@@ -818,63 +978,181 @@ pub fn login_demo_schema() -> FormSchema {
 /// The Flex canvas view, as a standalone free function: it takes
 /// everything it renders as explicit parameters, so the later
 /// panel-shell milestone can host it in its own floating window.
-/// The schema picker + preview live here; the Absolute/Flex switch
-/// is the designer window's tab row (the shell in `app.rs`), not a
-/// mode row passed in. No drag-and-drop or toolbox placement —
-/// those are later milestones. Undo/redo + debounced codegen
-/// (Milestone 3) are wired by the shell in `app.rs`, not here.
+/// The form picker lives in the left column (`app.rs`); this
+/// centre column's existing header row carries the Stage A
+/// controls — Design/Preview toggle + viewport presets — so no
+/// panel moves (Erin's layout lock). Design mode is the
+/// click-to-select tree; preview mode is the live interpreter
+/// at the preset size, centred and scrollable both ways when
+/// the preset is larger than the pane. Undo/redo + debounced
+/// codegen are wired by the shell in `app.rs`, not here.
 pub fn flex_design_view<'a>(
-    schema_choice: FlexSchemaChoice,
     schema: &'a FormSchema,
+    source_label: &str,
+    preview: bool,
+    preview_state: &'a PreviewState,
+    viewport: ViewportPreset,
     selected_id: Option<&'a str>,
-    text_values: &'a HashMap<String, String>,
-    toggle_values: &'a HashMap<String, bool>,
     palette: ThemePalette,
 ) -> Element<'a, Message> {
-    let schema_row = widget::row(vec![
-        widget::text("Form:").into(),
-        widget::button::standard(if schema_choice == FlexSchemaChoice::Empty {
-            "Empty ✓"
+    let mut header: Vec<Element<'a, Message>> = vec![
+        widget::text("Flex:").into(),
+        widget::button::standard(if preview { "Design" } else { "Design ✓" })
+            .on_press(Message::FlexPreviewToggled(false))
+            .into(),
+        widget::button::standard(if preview { "Preview ✓" } else { "Preview" })
+            .on_press(Message::FlexPreviewToggled(true))
+            .into(),
+    ];
+    for preset in ViewportPreset::all() {
+        let label = if preset == viewport {
+            format!("{} ✓", preset.label())
         } else {
-            "Empty"
-        })
-        .on_press(Message::FlexSchemaSelected(FlexSchemaChoice::Empty))
-        .into(),
-        widget::button::standard(if schema_choice == FlexSchemaChoice::LoginDemo {
-            "Login demo ✓"
-        } else {
-            "Login demo"
-        })
-        .on_press(Message::FlexSchemaSelected(FlexSchemaChoice::LoginDemo))
-        .into(),
+            preset.label().to_string()
+        };
+        header.push(
+            widget::button::standard(label)
+                .on_press(Message::FlexViewportSelected(preset))
+                .into(),
+        );
+    }
+    header.push(
         widget::text(format!(
-            "{} — {}",
+            "{} · {} — {}",
+            source_label,
             schema.struct_name,
             plural(schema.root.count_nodes(), "node", "nodes")
         ))
         .into(),
-    ])
-    .spacing(8);
-    let preview = render_flex_node(
-        &schema.root,
-        selected_id,
-        text_values,
-        toggle_values,
-        palette,
     );
-    widget::column(vec![
-        schema_row.into(),
-        widget::container(
-            widget::scrollable(preview)
+
+    let mut rows: Vec<Element<'a, Message>> = vec![widget::row(header).spacing(8).into()];
+    if preview {
+        let status = preview_state.last_action.clone().unwrap_or_else(|| {
+            "Live preview — widgets work, the design is unchanged. \
+                 Button handlers are reported, not run."
+                .to_string()
+        });
+        rows.push(
+            widget::row(vec![
+                widget::text(status).into(),
+                widget::button::standard("Reset preview")
+                    .on_press(Message::FlexPreviewReset)
+                    .into(),
+            ])
+            .spacing(8)
+            .into(),
+        );
+    }
+
+    let canvas: Element<'a, Message> = if preview {
+        let live = render_flex_node(
+            &schema.root,
+            FlexRender::Preview {
+                state: preview_state,
+            },
+            palette,
+        );
+        match viewport.size() {
+            Some((w, h)) => {
+                // Fixed preset frame, centred in the pane;
+                // scrolls both ways when the pane is smaller
+                // (Mobile/Tablet/Desktop vs a narrow designer).
+                let frame = widget::container(live)
+                    .width(Length::Fixed(w))
+                    .height(Length::Fixed(h));
+                widget::scrollable(
+                    widget::container(frame)
+                        .width(Length::Fill)
+                        .align_x(cosmic::iced::alignment::Horizontal::Center),
+                )
+                .direction(cosmic::iced::widget::scrollable::Direction::Both {
+                    vertical: cosmic::iced::widget::scrollable::Scrollbar::new(),
+                    horizontal: cosmic::iced::widget::scrollable::Scrollbar::new(),
+                })
                 .width(Length::Fill)
-                .height(Length::Fill),
+                .height(Length::Fill)
+                .into()
+            }
+            None => widget::container(live)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        }
+    } else {
+        let design = render_flex_node(&schema.root, FlexRender::Design { selected_id }, palette);
+        widget::scrollable(design)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    };
+    rows.push(
+        widget::container(canvas)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+    );
+    widget::column(rows).spacing(8).height(Length::Fill).into()
+}
+
+/// Preview-mode right panel: what the live state holds, in the
+/// inspector's existing home. Read-only — editing happens in
+/// Design mode; this proves preview state is separate and
+/// ephemeral, and Reset reseeds it from authored defaults.
+pub fn flex_preview_inspector_view(state: &PreviewState) -> Element<'_, Message> {
+    let mut items: Vec<Element<'_, Message>> = vec![
+        widget::text::heading("Flex Preview").into(),
+        widget::text(
+            "Live widgets, ephemeral state. Nothing here is saved; \
+             switch to Design and the form is exactly as authored.",
         )
-        .width(Length::Fill)
-        .height(Length::Fill)
         .into(),
-    ])
-    .spacing(8)
+    ];
+    if let Some(action) = &state.last_action {
+        items.push(widget::text(action.clone()).into());
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for (id, value) in &state.bools {
+        lines.push(format!("{id} = {}", if *value { "on" } else { "off" }));
+    }
+    for (id, value) in &state.strings {
+        lines.push(format!("{id} = \"{value}\""));
+    }
+    for (id, value) in &state.floats {
+        lines.push(format!("{id} = {}", format_number(*value)));
+    }
+    for (id, value) in &state.selected {
+        lines.push(format!(
+            "{id} = {}",
+            value
+                .map(|i| format!("#{i}"))
+                .unwrap_or_else(|| "none".into())
+        ));
+    }
+    for (id, count) in &state.presses {
+        lines.push(format!("{id} pressed ×{count}"));
+    }
+    lines.sort();
+    if lines.is_empty() {
+        items.push(widget::text("No stateful widgets in this form.").into());
+    } else {
+        for line in lines {
+            items.push(widget::text(line).into());
+        }
+    }
+    items.push(
+        widget::button::standard("Reset preview")
+            .on_press(Message::FlexPreviewReset)
+            .into(),
+    );
+    widget::scrollable(
+        widget::column(items)
+            .spacing(8)
+            .padding(8)
+            .width(Length::Fill),
+    )
     .height(Length::Fill)
+    .width(Length::Fill)
     .into()
 }
 
@@ -1088,23 +1366,39 @@ mod tests {
         // proves the mapping runs end-to-end (it cannot prove the
         // pixels — see the on-box checks in the M2 report).
         let schema = sample_schema();
-        let text_values = HashMap::new();
-        let toggle_values = HashMap::new();
         let _el = render_flex_node(
             &schema.root,
-            Some("btn_sign_in"),
-            &text_values,
-            &toggle_values,
+            FlexRender::Design {
+                selected_id: Some("btn_sign_in"),
+            },
             rustide_core::theme::ThemeId::PlutoDark.palette(),
         );
         let empty = FormSchema::default_empty();
         let _el2 = render_flex_node(
             &empty.root,
-            None,
-            &text_values,
-            &toggle_values,
+            FlexRender::Design { selected_id: None },
             rustide_core::theme::ThemeId::PlutoLight.palette(),
         );
+        // Preview mode constructs the live tree too, seeded
+        // from the schema (Stage A).
+        let state = PreviewState::from_schema(&schema);
+        let _el3 = render_flex_node(
+            &schema.root,
+            FlexRender::Preview { state: &state },
+            rustide_core::theme::ThemeId::PlutoDark.palette(),
+        );
+        for preset in ViewportPreset::all() {
+            let _view = flex_design_view(
+                &schema,
+                "Sample",
+                true,
+                &state,
+                preset,
+                None,
+                rustide_core::theme::ThemeId::PlutoDark.palette(),
+            );
+        }
+        let _inspector = flex_preview_inspector_view(&state);
     }
 
     #[test]
@@ -1206,17 +1500,26 @@ mod tests {
                 spacing: 4,
                 children: vec![],
             },
+            WidgetKind::Custom {
+                module_path: "crate::widgets".into(),
+                constructor_fn: "gauge".into(),
+                args: Default::default(),
+            },
         ];
-        let text_values = HashMap::new();
-        let toggle_values = HashMap::new();
+        let state = PreviewState::default();
         for (i, kind) in kinds.into_iter().enumerate() {
             assert!(!kind_label(&kind).is_empty());
             let node = leaf(&format!("n{i}"), kind);
+            // Both modes construct every kind headlessly:
+            // design (selection capture) and live preview.
             let _el = render_flex_node(
                 &node,
-                None,
-                &text_values,
-                &toggle_values,
+                FlexRender::Design { selected_id: None },
+                rustide_core::theme::ThemeId::PlutoDark.palette(),
+            );
+            let _live = render_flex_node(
+                &node,
+                FlexRender::Preview { state: &state },
                 rustide_core::theme::ThemeId::PlutoDark.palette(),
             );
         }

@@ -55,6 +55,10 @@ use rustide_core::db::{
     self, Database, DbValue, GridPage, NewColumn, ObjectKind, QueryOutcome, TableInfo,
 };
 use rustide_core::explorer::{self, TreeNode};
+use rustide_core::flex_preview::{
+    form_ron_stem, list_form_ron_files, load_form_schema, preferred_form_ron, PreviewEvent,
+    PreviewState, ViewportPreset,
+};
 use rustide_core::form::{
     format_hex_color, format_number, hsv_to_rgb, items_add, items_move, items_remove,
     parse_hex_color, parse_iso_date, parse_items, rgb_to_hsv, stored_path_for, Control,
@@ -104,7 +108,9 @@ use crate::dap::{
     stack_trace_params, terminate_params, thread_params, threads_params, variables_params,
     DapEvent, DapFrame, DapScope, DapStatus, DapVariable, DAP_ID_BASE,
 };
-use crate::flex::{flex_design_view, flex_inspector_view, login_demo_schema, FlexSchemaChoice};
+use crate::flex::{
+    flex_design_view, flex_inspector_view, flex_preview_inspector_view, login_demo_schema,
+};
 use crate::lsp::{CompletionItem, LspDiagnostic, LspEvent, LspLocation, LspStatus};
 
 // Colours come from the selected theme's palette
@@ -2100,7 +2106,21 @@ pub enum Message {
     // inspector edits on the in-memory FormSchema. Milestone 3
     // routes those edits through CommandHistory and debounced
     // disk sync (FlexUndo / FlexRedo / the 150 ms flush).
-    FlexSchemaSelected(FlexSchemaChoice),
+    /// Stage A: load a real project `forms/*.form.ron`.
+    FlexFormSelected(PathBuf),
+    /// Stage A: show the labelled sample (only offered when
+    /// the project has no `.form.ron`, or to peek at it).
+    FlexSampleSelected,
+    /// Stage A: write the sample into the project as a real
+    /// form file and keep editing that.
+    FlexSaveSampleAsProject,
+    /// Stage A dual-mode canvas: true = live preview
+    /// interpreter, false = design tree. Entering preview
+    /// reseeds ephemeral state; leaving restores design.
+    FlexPreviewToggled(bool),
+    FlexViewportSelected(ViewportPreset),
+    FlexPreviewEvent(PreviewEvent),
+    FlexPreviewReset,
     FlexSelect(String),
     FlexLabelChanged(String),
     FlexPlaceholderChanged(String),
@@ -4581,10 +4601,19 @@ pub struct App {
     // Flex-tree designer (v5 Milestone 2). Separate state from
     // the v4 form above: switching modes never loses either side.
     flex_schema: FormSchema,
-    flex_schema_choice: FlexSchemaChoice,
+    /// Stage A: the project `.form.ron` currently loaded, or
+    /// `None` when showing the labelled sample. Edits sync
+    /// back to this exact file.
+    flex_loaded_path: Option<PathBuf>,
+    /// Stage A: every `forms/*.form.ron` in the open project,
+    /// rescanned on project open / form switch.
+    flex_project_forms: Vec<PathBuf>,
     flex_selected: Option<String>,
-    flex_text_values: HashMap<String, String>,
-    flex_toggle_values: HashMap<String, bool>,
+    /// Stage A dual-mode canvas + ephemeral preview state
+    /// (never saved, never in history) + viewport preset.
+    flex_preview: bool,
+    flex_preview_state: PreviewState,
+    flex_viewport: ViewportPreset,
     // Flex undo/redo + debounced codegen (v5 Milestone 3).
     // History is for the flex FormSchema only — the v4 absolute
     // form model has no history and is untouched.
@@ -6661,11 +6690,72 @@ impl App {
     /// where `<snake>` is the schema's struct name in snake_case
     /// (`LoginForm` -> `login_form`). None when no project is
     /// open — flex edits then stay in memory only.
+    /// Stage A: rescan the open project's `forms/*.form.ron`.
+    /// With `load_preferred`, also load the preferred form
+    /// (main_form first) — or fall back to the labelled sample
+    /// when the project has none. Called on project open, so
+    /// the Flex designer opens on a real project form instead
+    /// of the old hardcoded Empty/Login-demo choice.
+    fn flex_rescan_project_forms(&mut self, load_preferred: bool) {
+        self.flex_project_forms = match &self.project {
+            Some(project) => list_form_ron_files(&project.forms_dir()),
+            None => Vec::new(),
+        };
+        if load_preferred {
+            match preferred_form_ron(&self.flex_project_forms) {
+                Some(path) => self.flex_load_project_form(&path),
+                None => self.flex_show_sample(),
+            }
+        }
+    }
+
+    /// Load one project `.form.ron` into the Flex designer.
+    /// A parse/read failure is logged with the reason and the
+    /// current form stays put — never a silent sample swap.
+    fn flex_load_project_form(&mut self, path: &std::path::Path) {
+        match load_form_schema(path) {
+            Ok(schema) => {
+                self.flex_schema = schema;
+                self.flex_loaded_path = Some(path.to_path_buf());
+                self.flex_history = CommandHistory::new();
+                self.flex_selected = Some(self.flex_schema.root.id.clone());
+                self.flex_preview_state = PreviewState::from_schema(&self.flex_schema);
+                self.log(format!("Flex loaded {}", path.display()));
+            }
+            Err(e) => self.log(format!("Flex load failed: {e}")),
+        }
+    }
+
+    /// Show the labelled sample login form. Only the source
+    /// when no project `.form.ron` exists (or Erin peeks);
+    /// edits stay in memory until saved as a project form.
+    fn flex_show_sample(&mut self) {
+        self.flex_schema = login_demo_schema();
+        self.flex_loaded_path = None;
+        self.flex_history = CommandHistory::new();
+        self.flex_selected = Some(self.flex_schema.root.id.clone());
+        self.flex_preview_state = PreviewState::from_schema(&self.flex_schema);
+    }
+
+    /// Header/picker source label: the loaded file's stem, or
+    /// an honest "Sample" tag.
+    fn flex_source_label(&self) -> String {
+        match &self.flex_loaded_path {
+            Some(path) => format!("{}.form.ron", form_ron_stem(path)),
+            None => "Sample (not in project)".to_string(),
+        }
+    }
+
     fn flex_sync_paths(&self) -> Option<(PathBuf, PathBuf)> {
         let project = self.project.as_ref()?;
-        let stem = struct_to_snake(&self.flex_schema.struct_name);
+        // Stage A: a loaded project form syncs back to its own
+        // file (ui module named after the file stem); the
+        // sample has no file and never writes into a project
+        // unasked — "Save sample as project form" does that.
+        let ron_path = self.flex_loaded_path.clone()?;
+        let stem = form_ron_stem(&ron_path);
         Some((
-            project.forms_dir().join(format!("{stem}.form.ron")),
+            ron_path,
             project.path.join("src").join(format!("{stem}.ui.rs")),
         ))
     }
@@ -6708,7 +6798,15 @@ impl App {
                     Err(e) => self.log(format!("Flex save failed: {e}")),
                 }
             }
-            None => self.log("Flex: no project open — edits kept in memory only."),
+            None => {
+                if self.project.is_some() {
+                    self.log(
+                        "Flex: sample form — edits kept in memory only                          (Save sample as project form writes it to forms/).",
+                    );
+                } else {
+                    self.log("Flex: no project open — edits kept in memory only.");
+                }
+            }
         }
     }
 
@@ -7965,6 +8063,10 @@ impl App {
         self.file_texts.clear();
         self.designer_form_tabs.clear();
         self.designer_active = DesignerActive::Flex;
+        // Stage A: Flex opens on a real project .form.ron
+        // (main_form preferred), sample only when none exists.
+        self.flex_preview = false;
+        self.flex_rescan_project_forms(true);
         self.outline.clear();
         self.outline_dirty = false;
         // A new project expands the Explorer in the code pane.
@@ -9175,7 +9277,9 @@ impl App {
                         ("l", false) => self.designer_toggle_lock(),
                         _ => {}
                     }
-                } else if self.designer_active == DesignerActive::Flex {
+                } else if self.designer_active == DesignerActive::Flex && !self.flex_preview {
+                    // Preview mode: Ctrl+Z/Y must not mutate
+                    // the design under a live preview.
                     let changed = if c.as_str() == "z" && !modifiers.shift() {
                         self.flex_history.undo(&mut self.flex_schema.root)
                     } else if c.as_str() == "z" || c.as_str() == "y" {
@@ -12874,11 +12978,13 @@ impl Application for App {
             drag_moved: false,
             drag_clamp_rects: Vec::new(),
             resize_members: Vec::new(),
-            flex_schema: FormSchema::default_empty(),
-            flex_schema_choice: FlexSchemaChoice::Empty,
+            flex_schema: login_demo_schema(),
+            flex_loaded_path: None,
+            flex_project_forms: Vec::new(),
             flex_selected: Some("root_column".to_string()),
-            flex_text_values: HashMap::new(),
-            flex_toggle_values: HashMap::new(),
+            flex_preview: false,
+            flex_preview_state: PreviewState::default(),
+            flex_viewport: ViewportPreset::Fluid,
             flex_history: CommandHistory::new(),
             flex_codegen_dirty: false,
             flex_codegen_due: None,
@@ -13384,7 +13490,13 @@ impl Application for App {
             | Message::ContextMenuClose
             | Message::TabOrderMove(..)
             | Message::TabOrderBadgesToggled(_)
-            | Message::FlexSchemaSelected(_)
+            | Message::FlexFormSelected(_)
+            | Message::FlexSampleSelected
+            | Message::FlexSaveSampleAsProject
+            | Message::FlexPreviewToggled(_)
+            | Message::FlexViewportSelected(_)
+            | Message::FlexPreviewEvent(_)
+            | Message::FlexPreviewReset
             | Message::FlexSelect(_)
             | Message::FlexLabelChanged(_)
             | Message::FlexPlaceholderChanged(_)
@@ -16734,18 +16846,70 @@ impl Application for App {
                 self.designer_hierarchy_select(id);
                 Task::none()
             }
-            Message::FlexSchemaSelected(choice) => {
-                // Flush any pending edits for the outgoing schema
-                // first, then switch: the history belongs to one
-                // tree, so it resets with the schema.
+            Message::FlexFormSelected(path) => {
+                // Flush pending edits for the outgoing form
+                // first; history belongs to one tree and
+                // resets inside the loader.
                 self.flex_flush_codegen();
-                self.flex_history = CommandHistory::new();
-                self.flex_schema_choice = choice;
-                self.flex_schema = match choice {
-                    FlexSchemaChoice::Empty => FormSchema::default_empty(),
-                    FlexSchemaChoice::LoginDemo => login_demo_schema(),
-                };
-                self.flex_selected = Some("root_column".to_string());
+                self.flex_load_project_form(&path);
+                self.flex_rescan_project_forms(false);
+                Task::none()
+            }
+            Message::FlexSampleSelected => {
+                self.flex_flush_codegen();
+                self.flex_show_sample();
+                Task::none()
+            }
+            Message::FlexSaveSampleAsProject => {
+                // Write the sample into forms/ as a real form
+                // and keep editing that file from here on.
+                match &self.project {
+                    Some(project) => {
+                        let stem = struct_to_snake(&self.flex_schema.struct_name);
+                        let ron_path = project.forms_dir().join(format!("{stem}.form.ron"));
+                        let ui_path = project.path.join("src").join(format!("{stem}.ui.rs"));
+                        match sync_form_to_disk(&self.flex_schema, &ron_path, &ui_path) {
+                            Ok(()) => {
+                                self.flex_loaded_path = Some(ron_path.clone());
+                                self.flex_rescan_project_forms(false);
+                                self.log(format!(
+                                    "Flex sample saved as {} + {}",
+                                    ron_path.display(),
+                                    ui_path.display()
+                                ));
+                                self.lsp_notify_watched(&[ron_path, ui_path]);
+                            }
+                            Err(e) => self.log(format!("Flex sample save failed: {e}")),
+                        }
+                    }
+                    None => {
+                        self.log("Flex: no project open — open a project before saving the sample.")
+                    }
+                }
+                Task::none()
+            }
+            Message::FlexPreviewToggled(preview) => {
+                self.flex_preview = preview;
+                if preview {
+                    // Fresh ephemeral state from authored
+                    // defaults on every entry; the design is
+                    // never touched by preview interactions.
+                    self.flex_preview_state = PreviewState::from_schema(&self.flex_schema);
+                }
+                Task::none()
+            }
+            Message::FlexViewportSelected(preset) => {
+                self.flex_viewport = preset;
+                Task::none()
+            }
+            Message::FlexPreviewEvent(event) => {
+                // Ephemeral only: no history, no dirty flag,
+                // no disk. The summary is the visible result.
+                self.flex_preview_state.apply(event);
+                Task::none()
+            }
+            Message::FlexPreviewReset => {
+                self.flex_preview_state = PreviewState::from_schema(&self.flex_schema);
                 Task::none()
             }
             Message::FlexSelect(id) => {
@@ -16804,13 +16968,17 @@ impl Application for App {
                 Task::none()
             }
             Message::FlexUndo => {
-                if self.flex_history.undo(&mut self.flex_schema.root) {
+                if self.flex_preview {
+                    self.log("Flex preview: undo is a Design-mode action — design unchanged.");
+                } else if self.flex_history.undo(&mut self.flex_schema.root) {
                     self.flex_mark_dirty();
                 }
                 Task::none()
             }
             Message::FlexRedo => {
-                if self.flex_history.redo(&mut self.flex_schema.root) {
+                if self.flex_preview {
+                    self.log("Flex preview: redo is a Design-mode action — design unchanged.");
+                } else if self.flex_history.redo(&mut self.flex_schema.root) {
                     self.flex_mark_dirty();
                 }
                 Task::none()
@@ -23043,17 +23211,19 @@ impl App {
             (
                 self.flex_left_view(left_width),
                 flex_design_view(
-                    self.flex_schema_choice,
                     &self.flex_schema,
+                    &self.flex_source_label(),
+                    self.flex_preview,
+                    &self.flex_preview_state,
+                    self.flex_viewport,
                     self.flex_selected.as_deref(),
-                    &self.flex_text_values,
-                    &self.flex_toggle_values,
                     self.palette(),
                 ),
-                widget::container(flex_inspector_view(
-                    &self.flex_schema,
-                    self.flex_selected.as_deref(),
-                ))
+                widget::container(if self.flex_preview {
+                    flex_preview_inspector_view(&self.flex_preview_state)
+                } else {
+                    flex_inspector_view(&self.flex_schema, self.flex_selected.as_deref())
+                })
                 .width(Length::Fixed(right_width))
                 .height(Length::Fill)
                 .into(),
@@ -23090,8 +23260,15 @@ impl App {
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default()
                 )
+            } else if self.project.is_some() {
+                "Sample form — not saved to project".to_string()
             } else {
                 "No project open".to_string()
+            };
+            let sync = if self.flex_preview {
+                format!("Preview ({}) · {sync}", self.flex_viewport.label())
+            } else {
+                sync
             };
             (format!("{} {}", n, plural(n, "node", "nodes")), sync)
         } else {
@@ -23251,35 +23428,67 @@ impl App {
     /// do exist instead of an empty panel.
     fn flex_left_view(&self, width: f32) -> Element<'_, Message> {
         let palette = self.palette();
-        let items: Vec<Element<'_, Message>> = vec![
-            self.caps_head("Form"),
-            widget::button::standard(if self.flex_schema_choice == FlexSchemaChoice::Empty {
-                "Empty ✓"
+        // Stage A form picker, in the existing left column:
+        // real project forms/*.form.ron first; the sample is
+        // labelled and only the source when none exists.
+        let mut items: Vec<Element<'_, Message>> = vec![self.caps_head("Form")];
+        if self.flex_project_forms.is_empty() {
+            items.push(
+                widget::text(if self.project.is_some() {
+                    "No .form.ron in this project's forms/ yet — showing the sample."
+                } else {
+                    "No project open — showing the sample."
+                })
+                .into(),
+            );
+        }
+        for path in &self.flex_project_forms {
+            let loaded = self.flex_loaded_path.as_ref() == Some(path);
+            let label = format!(
+                "{}.form.ron{}",
+                form_ron_stem(path),
+                if loaded { " ✓" } else { "" }
+            );
+            items.push(
+                widget::button::standard(label)
+                    .on_press(Message::FlexFormSelected(path.clone()))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        let sample_loaded = self.flex_loaded_path.is_none();
+        items.push(
+            widget::button::standard(if sample_loaded {
+                "Sample login ✓ (not in project)"
             } else {
-                "Empty"
+                "Sample login (not in project)"
             })
-            .on_press(Message::FlexSchemaSelected(FlexSchemaChoice::Empty))
+            .on_press(Message::FlexSampleSelected)
             .width(Length::Fill)
             .into(),
-            widget::button::standard(if self.flex_schema_choice == FlexSchemaChoice::LoginDemo {
-                "Login demo ✓"
-            } else {
-                "Login demo"
-            })
-            .on_press(Message::FlexSchemaSelected(FlexSchemaChoice::LoginDemo))
-            .width(Length::Fill)
-            .into(),
+        );
+        if sample_loaded && self.project.is_some() {
+            items.push(
+                widget::button::standard("Save sample as project form")
+                    .on_press(Message::FlexSaveSampleAsProject)
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        items.push(
             widget::text(format!(
                 "{} — {}",
                 self.flex_schema.struct_name,
                 plural(self.flex_schema.root.count_nodes(), "node", "nodes")
             ))
             .into(),
+        );
+        items.push(
             widget::text(
-                "Flex preview — real libcosmic widgets from the .form.ron tree schema (v5 M2)",
+                "Design: click to select, inspector edits save to the .form.ron.                  Preview: live widgets at Mobile/Tablet/Desktop/Fluid sizes,                  state is ephemeral and never saved.",
             )
             .into(),
-        ];
+        );
         widget::container(
             widget::scrollable(
                 widget::column(items)
@@ -26710,11 +26919,13 @@ mod tests {
             drag_moved: false,
             drag_clamp_rects: Vec::new(),
             resize_members: Vec::new(),
-            flex_schema: FormSchema::default_empty(),
-            flex_schema_choice: FlexSchemaChoice::Empty,
+            flex_schema: login_demo_schema(),
+            flex_loaded_path: None,
+            flex_project_forms: Vec::new(),
             flex_selected: Some("root_column".to_string()),
-            flex_text_values: HashMap::new(),
-            flex_toggle_values: HashMap::new(),
+            flex_preview: false,
+            flex_preview_state: PreviewState::default(),
+            flex_viewport: ViewportPreset::Fluid,
             flex_history: CommandHistory::new(),
             flex_codegen_dirty: false,
             flex_codegen_due: None,

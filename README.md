@@ -299,8 +299,19 @@ Explorer depth (recursive tree, filter, file operations)
 + Project Properties (startup form, run args/env/working
 directory); Stage 8 code editor (replace, project
 search/replace, rust-analyzer definition/hover/rename/
-format, bookmarks, F9+gutter breakpoints). Flex designer
-work follows Tier 2, as Erin queued it.
+format, bookmarks, F9+gutter breakpoints). Flex Stage A
+(2026-12-15, as Erin queued it after Tier 2): the Flex tab
+loads real project `forms/*.form.ron` files (sample login
+only when none exists, labelled as sample, savable into the
+project), and a Design/Preview toggle swaps the
+click-to-select tree for a live interpreter — real widgets
+with ephemeral state keyed by node id (toggles, sliders,
+inputs, dropdowns, radios, lists, tabs all work; button
+presses are reported, handlers not run; preview never
+mutates or saves the design) at Mobile 390×844 / Tablet
+768×1024 / Desktop 1280×800 / Fluid viewport presets.
+Custom widgets render as named placeholders. FlexRow
+(Stage B) and SubForms + codegen (Stage C) follow.
 
 File tabs keep unsaved text when switching (undo history does not survive a
 switch — `EditorContent` is not cloneable).

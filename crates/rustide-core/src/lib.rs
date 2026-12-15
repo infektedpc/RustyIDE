@@ -11,6 +11,7 @@ pub mod codegen;
 pub mod console;
 pub mod db;
 pub mod explorer;
+pub mod flex_preview;
 pub mod form;
 pub mod git;
 pub mod highlight;
