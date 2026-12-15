@@ -105,6 +105,217 @@ pub fn window_to_form(
     canvas_to_form(t, wx - bounds_x, wy - bounds_y)
 }
 
+// ---------------------------------------------------------------------
+// Canvas zoom / pan / rulers (Tier 2 Stage 6, 2026-12-15).
+//
+// The designer view state is `zoom: Option<f32>` (`None` = fit the
+// whole form, the pre-Stage-6 behaviour exactly) plus a pan offset
+// in canvas pixels. `Some(scale)` is an absolute scale: 1.0 draws
+// one form unit as one canvas pixel (100%), 2.0 is 200%, and so on.
+// Every hit-test / drag / resize / guide / lasso path already works
+// in form space through `canvas_to_form`, so zoom and pan only
+// change the transform they share — the math below is the whole
+// feature, and it is pure so it is tested headlessly.
+// ---------------------------------------------------------------------
+
+/// Zoom presets the designer's −/+ buttons and Ctrl+=/Ctrl+− step
+/// through (50/100/150/200% are all in the ladder).
+pub const ZOOM_STEPS: [f32; 8] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0];
+/// Hard zoom bounds (Ctrl+wheel can land between presets).
+pub const ZOOM_MIN: f32 = 0.1;
+pub const ZOOM_MAX: f32 = 4.0;
+
+/// Clamp a zoom scale into the supported range; NaN degrades to
+/// 100% rather than poisoning the transform.
+pub fn clamp_zoom(scale: f32) -> f32 {
+    if scale.is_nan() {
+        1.0
+    } else {
+        scale.clamp(ZOOM_MIN, ZOOM_MAX)
+    }
+}
+
+/// The next preset above (`direction > 0`) or below the current
+/// zoom. From Fit (`None`) + lands on 100% and − on 50% — the app
+/// does not know the fit scale (only the canvas sees its bounds),
+/// so Fit steps to the nearest honest preset instead of guessing.
+/// At the ladder ends the end preset is returned (the caller logs
+/// "already at maximum/minimum" when it does not change).
+pub fn zoom_step(current: Option<f32>, direction: i32) -> f32 {
+    let Some(current) = current else {
+        return if direction >= 0 { 1.0 } else { 0.5 };
+    };
+    if direction >= 0 {
+        ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|step| *step > current + 0.001)
+            .unwrap_or(ZOOM_MAX)
+    } else {
+        ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|step| *step < current - 0.001)
+            .unwrap_or(ZOOM_STEPS[0])
+    }
+}
+
+/// The canvas transform for a zoom/pan view state. Fit (`None`)
+/// with zero pan is exactly [`canvas_transform`]; a pan offset
+/// shifts the form within the bounds (the form may extend past
+/// the bounds at zoom > fit — the draw path clips everything to
+/// the canvas bounds, and hit-testing is form-space, so a control
+/// half off-canvas is still hit exactly where it is painted).
+pub fn canvas_transform_zoomed(
+    form_w: f32,
+    form_h: f32,
+    bounds_w: f32,
+    bounds_h: f32,
+    zoom: Option<f32>,
+    pan: (f32, f32),
+) -> CanvasTransform {
+    let Some(scale) = zoom else {
+        let fit = canvas_transform(form_w, form_h, bounds_w, bounds_h);
+        if fit.scale <= 0.0 {
+            return fit;
+        }
+        return CanvasTransform {
+            scale: fit.scale,
+            ox: fit.ox + pan.0,
+            oy: fit.oy + pan.1,
+        };
+    };
+    if form_w <= 0.0 || form_h <= 0.0 || bounds_w <= 0.0 || bounds_h <= 0.0 {
+        return CanvasTransform {
+            scale: 0.0,
+            ox: 0.0,
+            oy: 0.0,
+        };
+    }
+    let scale = clamp_zoom(scale);
+    CanvasTransform {
+        scale,
+        ox: (bounds_w - form_w * scale) / 2.0 + pan.0,
+        oy: (bounds_h - form_h * scale) / 2.0 + pan.1,
+    }
+}
+
+/// Ctrl+wheel zoom anchored at the cursor: returns the new
+/// `(scale, pan)` that keeps the form point under the cursor
+/// (canvas-relative `cursor`) at the same canvas pixel. Pure, so
+/// the anchor invariant is a unit test, not a hope.
+pub fn zoom_at_cursor(
+    form: (f32, f32),
+    bounds: (f32, f32),
+    zoom: Option<f32>,
+    pan: (f32, f32),
+    cursor: (f32, f32),
+    new_scale: f32,
+) -> (f32, (f32, f32)) {
+    let (form_w, form_h) = form;
+    let (bounds_w, bounds_h) = bounds;
+    let new_scale = clamp_zoom(new_scale);
+    let before = canvas_transform_zoomed(form_w, form_h, bounds_w, bounds_h, zoom, pan);
+    if before.scale <= 0.0 {
+        return (new_scale, pan);
+    }
+    let (fx, fy) = canvas_to_form(before, cursor.0, cursor.1);
+    // Solve pan so the same form point lands on the cursor pixel:
+    // cursor = (bounds - form*scale)/2 + pan + f*scale.
+    let pan_x = cursor.0 - (bounds_w - form_w * new_scale) / 2.0 - fx * new_scale;
+    let pan_y = cursor.1 - (bounds_h - form_h * new_scale) / 2.0 - fy * new_scale;
+    (new_scale, (pan_x, pan_y))
+}
+
+/// Ruler tick spacing in form units for a canvas scale: the
+/// smallest 1/2/5×10ⁿ step whose on-screen spacing is at least
+/// ~56px, so labels never collide at any zoom. Origin is the
+/// form corner — tick `k` sits at form coordinate `k * step`.
+pub fn ruler_step(scale: f32) -> f32 {
+    if scale <= 0.0 || scale.is_nan() {
+        return 100.0;
+    }
+    for step in [
+        1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0,
+    ] {
+        if step * scale >= 56.0 {
+            return step;
+        }
+    }
+    10000.0
+}
+
+/// Drag-rectangle creation rect (Tier 2 Stage 6): normalise the
+/// two form-space corners, snap both edges to the grid when snap
+/// is on, enforce the minimum control size, and clamp the whole
+/// rect inside the form. Returns `(x, y, w, h)` in form units.
+pub fn creation_rect(
+    start: (f32, f32),
+    current: (f32, f32),
+    snap: bool,
+    grid: f32,
+    form_w: u32,
+    form_h: u32,
+) -> (i32, i32, u32, u32) {
+    let (mut x0, mut x1) = (start.0.min(current.0), start.0.max(current.0));
+    let (mut y0, mut y1) = (start.1.min(current.1), start.1.max(current.1));
+    if snap && grid > 0.0 {
+        x0 = (x0 / grid).round() * grid;
+        x1 = (x1 / grid).round() * grid;
+        y0 = (y0 / grid).round() * grid;
+        y1 = (y1 / grid).round() * grid;
+    }
+    let mut x = x0.round() as i32;
+    let mut y = y0.round() as i32;
+    let mut w = ((x1 - x0).round() as i32).max(0) as u32;
+    let mut h = ((y1 - y0).round() as i32).max(0) as u32;
+    // Minimum size first, then clamp inside the form (a rect
+    // dragged past the edge keeps its size and shifts back,
+    // like add_control's whole-control clamp).
+    w = w.max(MIN_CONTROL_W).min(form_w.max(1));
+    h = h.max(MIN_CONTROL_H).min(form_h.max(1));
+    x = x.clamp(0, form_w.saturating_sub(w) as i32);
+    y = y.clamp(0, form_h.saturating_sub(h) as i32);
+    (x, y, w, h)
+}
+
+/// Context-menu geometry (Tier 2 Stage 6): the menu box for a
+/// right-click at canvas-relative `(x, y)` — fixed width, one
+/// row per item, flipped/clamped so the whole box stays inside
+/// the canvas bounds. Returns `(x, y, w, h)` in canvas pixels.
+pub const CONTEXT_MENU_WIDTH: f32 = 248.0;
+pub const CONTEXT_MENU_ROW_H: f32 = 24.0;
+
+pub fn context_menu_rect(
+    x: f32,
+    y: f32,
+    bounds_w: f32,
+    bounds_h: f32,
+    rows: usize,
+) -> (f32, f32, f32, f32) {
+    let w = CONTEXT_MENU_WIDTH.min(bounds_w.max(0.0));
+    let h = (rows as f32 * CONTEXT_MENU_ROW_H).min(bounds_h.max(0.0));
+    let x = x.clamp(0.0, (bounds_w - w).max(0.0));
+    let y = y.clamp(0.0, (bounds_h - h).max(0.0));
+    (x, y, w, h)
+}
+
+/// The menu row under a canvas-relative point, `None` when the
+/// point is outside the menu box (the outside-click close).
+pub fn context_menu_row_at(
+    rect: (f32, f32, f32, f32),
+    rows: usize,
+    px: f32,
+    py: f32,
+) -> Option<usize> {
+    if px < rect.0 || px >= rect.0 + rect.2 || py < rect.1 || py >= rect.1 + rect.3 {
+        return None;
+    }
+    let row = ((py - rect.1) / CONTEXT_MENU_ROW_H) as usize;
+    (row < rows).then_some(row)
+}
+
 /// Fixed side panels + Fill centre: (left, centre, right) widths for
 /// the middle row. The three parts always sum to `available` (never
 /// more), the centre gets exactly the remainder, and a side is
@@ -1626,5 +1837,139 @@ mod tests {
         // minimum-sized members, never zero/inverted.
         let tiny = layout_op_rects(LayoutOp::SameBoth, &rects, (4, 4), 640, 480);
         assert_eq!((tiny[1].2, tiny[1].3), (MIN_CONTROL_W, MIN_CONTROL_H));
+    }
+
+    #[test]
+    fn zoomed_transform_fit_is_the_old_transform_and_pan_shifts() {
+        // Fit + no pan: bit-identical to the pre-zoom transform,
+        // so every existing hit-test/drag number is unchanged.
+        let fit = canvas_transform(640.0, 480.0, 800.0, 600.0);
+        assert_eq!(
+            canvas_transform_zoomed(640.0, 480.0, 800.0, 600.0, None, (0.0, 0.0)),
+            fit
+        );
+        let panned = canvas_transform_zoomed(640.0, 480.0, 800.0, 600.0, None, (30.0, -12.0));
+        assert_eq!(panned.scale, fit.scale);
+        assert_eq!((panned.ox, panned.oy), (fit.ox + 30.0, fit.oy - 12.0));
+        // 200%: scale exactly 2, form centred then panned; the
+        // origin goes negative (form larger than bounds) and
+        // canvas_to_form still inverts control_rect exactly.
+        let t = canvas_transform_zoomed(640.0, 480.0, 800.0, 600.0, Some(2.0), (10.0, 20.0));
+        assert_eq!(t.scale, 2.0);
+        assert_eq!(
+            (t.ox, t.oy),
+            ((800.0 - 1280.0) / 2.0 + 10.0, (600.0 - 960.0) / 2.0 + 20.0)
+        );
+        let (cx, cy, _, _) = control_rect(t, 100.0, 50.0, 120.0, 36.0);
+        assert_eq!(canvas_to_form(t, cx, cy), (100.0, 50.0));
+        // Degenerate bounds / NaN zoom never poison the transform.
+        assert_eq!(
+            canvas_transform_zoomed(640.0, 480.0, 0.0, 600.0, Some(2.0), (0.0, 0.0)).scale,
+            0.0
+        );
+        assert_eq!(clamp_zoom(f32::NAN), 1.0);
+        assert_eq!(clamp_zoom(99.0), ZOOM_MAX);
+        assert_eq!(clamp_zoom(0.001), ZOOM_MIN);
+    }
+
+    #[test]
+    fn zoom_steps_walk_the_preset_ladder() {
+        assert_eq!(zoom_step(None, 1), 1.0);
+        assert_eq!(zoom_step(None, -1), 0.5);
+        assert_eq!(zoom_step(Some(1.0), 1), 1.5);
+        assert_eq!(zoom_step(Some(1.5), 1), 2.0);
+        assert_eq!(zoom_step(Some(2.0), -1), 1.5);
+        assert_eq!(zoom_step(Some(0.5), -1), 0.25);
+        // Ends stay put (caller logs already-at-limit).
+        assert_eq!(zoom_step(Some(4.0), 1), 4.0);
+        assert_eq!(zoom_step(Some(0.25), -1), 0.25);
+        // A Ctrl+wheel scale between presets steps to the next.
+        assert_eq!(zoom_step(Some(1.2), 1), 1.5);
+        assert_eq!(zoom_step(Some(1.2), -1), 1.0);
+    }
+
+    #[test]
+    fn zoom_at_cursor_keeps_the_form_point_under_the_cursor() {
+        for (zoom, pan, cursor, new_scale) in [
+            (None, (0.0, 0.0), (400.0, 300.0), 2.0),
+            (Some(1.0), (0.0, 0.0), (123.0, 456.0), 0.5),
+            (Some(2.0), (-200.0, -100.0), (700.0, 80.0), 1.0),
+            (Some(0.5), (40.0, 40.0), (10.0, 590.0), 4.0),
+        ] {
+            let before = canvas_transform_zoomed(640.0, 480.0, 800.0, 600.0, zoom, pan);
+            let form_point = canvas_to_form(before, cursor.0, cursor.1);
+            let (scale, new_pan) =
+                zoom_at_cursor((640.0, 480.0), (800.0, 600.0), zoom, pan, cursor, new_scale);
+            assert_eq!(scale, new_scale);
+            let after = canvas_transform_zoomed(640.0, 480.0, 800.0, 600.0, Some(scale), new_pan);
+            let back = canvas_to_form(after, cursor.0, cursor.1);
+            assert!(
+                (back.0 - form_point.0).abs() < 0.01 && (back.1 - form_point.1).abs() < 0.01,
+                "anchor moved: {form_point:?} -> {back:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ruler_step_adapts_to_zoom() {
+        assert_eq!(ruler_step(4.0), 20.0);
+        assert_eq!(ruler_step(2.0), 50.0);
+        assert_eq!(ruler_step(1.0), 100.0);
+        assert_eq!(ruler_step(0.5), 200.0);
+        assert_eq!(ruler_step(0.25), 500.0);
+        assert_eq!(ruler_step(0.0), 100.0);
+        // Spacing on screen is always readable but not sparse.
+        for scale in [0.1, 0.3, 0.75, 1.0, 1.5, 3.0, 4.0] {
+            let px = ruler_step(scale) * scale;
+            assert!((56.0..280.0).contains(&px), "scale {scale}: {px}px");
+        }
+    }
+
+    #[test]
+    fn creation_rect_snaps_minimum_and_form_clamp() {
+        // Dragged up-left, snap on: edges snap to the 20 grid.
+        assert_eq!(
+            creation_rect((123.0, 87.0), (23.0, 47.0), true, 20.0, 640, 480),
+            (20, 40, 100, 40)
+        );
+        // Snap off: exact rect.
+        assert_eq!(
+            creation_rect((23.0, 47.0), (123.0, 87.0), false, 20.0, 640, 480),
+            (23, 47, 100, 40)
+        );
+        // Tiny drag grows to the minimum control size.
+        assert_eq!(
+            creation_rect((100.0, 100.0), (104.0, 103.0), false, 20.0, 640, 480),
+            (100, 100, MIN_CONTROL_W, MIN_CONTROL_H)
+        );
+        // Past the form edge: size kept, shifted back inside.
+        assert_eq!(
+            creation_rect((600.0, 440.0), (760.0, 560.0), false, 20.0, 640, 480),
+            (480, 360, 160, 120)
+        );
+    }
+
+    #[test]
+    fn context_menu_rect_clamps_inside_bounds_and_rows_hit() {
+        let rect = context_menu_rect(700.0, 550.0, 800.0, 600.0, 10);
+        assert_eq!(rect.2, CONTEXT_MENU_WIDTH);
+        assert!(rect.0 + rect.2 <= 800.0 && rect.1 + rect.3 <= 600.0);
+        assert_eq!(
+            context_menu_row_at(rect, 10, rect.0 + 4.0, rect.1 + 4.0),
+            Some(0)
+        );
+        assert_eq!(
+            context_menu_row_at(
+                rect,
+                10,
+                rect.0 + 4.0,
+                rect.1 + 9.0 * CONTEXT_MENU_ROW_H + 2.0
+            ),
+            Some(9)
+        );
+        assert_eq!(context_menu_row_at(rect, 10, 10.0, 10.0), None);
+        // More rows than fit: box caps at the bounds height.
+        let tall = context_menu_rect(0.0, 0.0, 800.0, 200.0, 40);
+        assert_eq!(tall.3, 200.0);
     }
 }

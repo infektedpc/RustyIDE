@@ -804,6 +804,40 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
         out.push_str("use std::collections::HashMap;\n");
     }
     out.push('\n');
+    // Tab order (Tier 2 Stage 6): libcosmic/iced has no
+    // tab-index property — Tab traversal (focus_next) walks
+    // the widget tree, which here is the layer stack in
+    // z-order, so the designed order cannot be imposed
+    // without reordering the painting. Emit it honestly as
+    // data + the limit, instead of pretending: the const is
+    // the designer's order for manual focus wiring, and
+    // when it matches creation/z-order the runtime Tab
+    // order already follows it.
+    // Hidden controls (or hidden ancestors) emit no widget,
+    // so they are not in the runtime order either.
+    let tab_order: Vec<String> = form
+        .tab_order()
+        .iter()
+        .filter(|id| form.is_effectively_visible(id))
+        .filter_map(|id| form.control(id))
+        .map(|c| c.name.clone())
+        .collect();
+    if !tab_order.is_empty() {
+        let names = tab_order
+            .iter()
+            .map(|name| format!("{name:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "/// Designed tab order (Properties > Tab order in RustyIDE).\n\
+             /// NOTE: libcosmic has no tab-index API — Tab walks the\n\
+             /// widget tree (the layer stack, in z-order), so this\n\
+             /// order is recorded here for manual focus wiring and\n\
+             /// is not imposed on traversal.\n\
+             #[allow(dead_code)]\n\
+             const TAB_ORDER: &[&str] = &[{names}];\n\n"
+        ));
+    }
     let entry = match mode {
         ProgramMode::Standalone => "fn main()",
         ProgramMode::UiModule => "pub fn run()",
@@ -4783,5 +4817,24 @@ mod ui_codegen_tests {
             out.contains("Length::Fixed(24"),
             "Fixed length missing:\n{out}"
         );
+    }
+
+    #[test]
+    fn tab_order_emitted_as_data_with_libcosmic_limit_note() {
+        let mut form = Form::new("FMain", 640, 480);
+        form.add_control(ControlKind::Button, 10, 10);
+        form.add_control(ControlKind::Label, 10, 60);
+        let text = form.add_control(ControlKind::TextBox, 10, 100).id.clone();
+        assert!(form.move_tab_order(&text, -1));
+        let code = form_to_rust_code(&form);
+        assert!(
+            code.contains("const TAB_ORDER: &[&str] = &[\"TextBox1\", \"Button1\"];"),
+            "tab order const missing:\n{code}"
+        );
+        assert!(code.contains("libcosmic has no tab-index API"), "{code}");
+        // No focusable controls: no const, no noise.
+        let mut empty = Form::new("FMain", 640, 480);
+        empty.add_control(ControlKind::Label, 10, 10);
+        assert!(!form_to_rust_code(&empty).contains("TAB_ORDER"));
     }
 }

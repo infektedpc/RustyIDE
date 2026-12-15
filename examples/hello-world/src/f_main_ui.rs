@@ -10,6 +10,14 @@ use cosmic::iced::{widget::stack, Length, Padding};
 use cosmic::widget;
 use cosmic::{executor, Application, Element};
 
+/// Designed tab order (Properties > Tab order in RustyIDE).
+/// NOTE: libcosmic has no tab-index API — Tab walks the
+/// widget tree (the layer stack, in z-order), so this
+/// order is recorded here for manual focus wiring and
+/// is not imposed on traversal.
+#[allow(dead_code)]
+const TAB_ORDER: &[&str] = &["Button1"];
+
 pub fn run() -> cosmic::iced::Result {
     let settings = Settings::default()
         .client_decorations(true)

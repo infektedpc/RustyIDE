@@ -255,6 +255,35 @@ impl ControlKind {
         matches!(self, ControlKind::Timer)
     }
 
+    /// Whether Tab can land on this kind in the generated
+    /// program (Tier 2 Stage 6 tab-order editor): interactive
+    /// controls yes; labels, containers, display-only kinds
+    /// and the non-visual Timer no. Toolbar/StatusBar are
+    /// bars of buttons/text with no single focus target in
+    /// the generated code, so they are not in the order.
+    pub fn is_focusable(self) -> bool {
+        matches!(
+            self,
+            ControlKind::Button
+                | ControlKind::TextBox
+                | ControlKind::SearchBox
+                | ControlKind::TextArea
+                | ControlKind::PasswordBox
+                | ControlKind::DateBox
+                | ControlKind::FileChooser
+                | ControlKind::CheckBox
+                | ControlKind::Toggler
+                | ControlKind::RadioGroup
+                | ControlKind::Dropdown
+                | ControlKind::ListBox
+                | ControlKind::ColorButton
+                | ControlKind::Slider
+                | ControlKind::SpinBox
+                | ControlKind::Tabs
+                | ControlKind::MenuButton
+        )
+    }
+
     /// Whether this kind can hold child controls (Tier 2
     /// real flat containers, 2026-12-15): Panel, Frame and
     /// Tabs. ScrollArea sits in the toolbox Containers
@@ -490,6 +519,18 @@ pub struct Control {
     /// see [`Control::effective_interval_ms`]).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub interval_ms: u32,
+    /// Tab-order position (Tier 2 Stage 6): `None` = not
+    /// explicitly ordered, so the control sorts after every
+    /// ordered one in creation order — a form that never
+    /// opened the tab-order editor tabs in creation order,
+    /// exactly as before. The editor materialises 0..n on
+    /// the first move. Only focusable kinds take part (see
+    /// [`ControlKind::is_focusable`]); copies start unordered
+    /// (they append to the end). `serde(default)` +
+    /// skip-when-None so older `.form.json` files load and
+    /// re-save without churn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_index: Option<u32>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -602,6 +643,7 @@ impl Control {
             },
             filter: String::new(),
             interval_ms: if kind == ControlKind::Timer { 1000 } else { 0 },
+            tab_index: None,
         }
     }
 
@@ -1473,6 +1515,9 @@ impl Form {
             copy.id = format!("c{}", self.next_id);
             self.next_id += 1;
             copy.locked = false;
+            // A copy appends to the tab order instead of
+            // duplicating the source's position.
+            copy.tab_index = None;
             copy.x += dx;
             copy.y += dy;
             id_map.push((source.id.clone(), copy.id.clone()));
@@ -2137,6 +2182,63 @@ impl Form {
             let child_id = child.id.clone();
             self.push_hierarchy(&child_id, depth + 1, out);
         }
+    }
+
+    // ---- Tab order (Tier 2 Stage 6) ----------------------
+    // Pure order ops over the focusable controls. Default
+    // (no `tab_index` anywhere) is creation order — the
+    // `controls` Vec order a control was added in, which
+    // z-order moves can later change; the editor's first
+    // move materialises explicit indices so the order then
+    // survives z-order changes.
+
+    /// Focusable control ids in tab order: explicitly
+    /// ordered controls by `tab_index` first, then unordered
+    /// ones in creation (Vec) order. Non-focusable kinds
+    /// never appear, whatever a hand-edited file says.
+    pub fn tab_order(&self) -> Vec<String> {
+        let mut focusable: Vec<(usize, &Control)> = self
+            .controls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.kind.is_focusable())
+            .collect();
+        focusable.sort_by_key(|(creation, c)| (c.tab_index.unwrap_or(u32::MAX), *creation));
+        focusable.into_iter().map(|(_, c)| c.id.clone()).collect()
+    }
+
+    /// 1-based tab position of a control, for the canvas
+    /// number badges and the editor rows. `None` for
+    /// non-focusable / unknown controls.
+    pub fn tab_position(&self, id: &str) -> Option<usize> {
+        self.tab_order()
+            .iter()
+            .position(|seen| seen == id)
+            .map(|pos| pos + 1)
+    }
+
+    /// Move a control one step in the tab order
+    /// (`delta` −1 = earlier, +1 = later), materialising
+    /// explicit `tab_index` values for every focusable
+    /// control. Returns `false` when nothing moved (already
+    /// at that end, non-focusable, or unknown id) so the UI
+    /// can log the reason instead of a silent nothing.
+    pub fn move_tab_order(&mut self, id: &str, delta: i32) -> bool {
+        let mut order = self.tab_order();
+        let Some(pos) = order.iter().position(|seen| seen == id) else {
+            return false;
+        };
+        let target = pos as i32 + delta.signum();
+        if delta == 0 || target < 0 || target as usize >= order.len() {
+            return false;
+        }
+        order.swap(pos, target as usize);
+        for (index, member) in order.iter().enumerate() {
+            if let Some(c) = self.control_mut(member) {
+                c.tab_index = Some(index as u32);
+            }
+        }
+        true
     }
 
     // ---- Menus (Tier 2 menu editor) ----------------------
@@ -3414,5 +3516,47 @@ mod tests {
         let back = Form::from_json(&f.to_json().unwrap()).unwrap();
         assert_eq!(back, f);
         assert!(ControlKind::Label.has_font() && !ControlKind::Image.has_font());
+    }
+
+    #[test]
+    fn tab_order_defaults_to_creation_order_focusable_only() {
+        let mut f = Form::new("FMain", 640, 480);
+        let b = f.add_control(ControlKind::Button, 10, 10).id.clone();
+        let label = f.add_control(ControlKind::Label, 10, 60).id.clone();
+        let text = f.add_control(ControlKind::TextBox, 10, 100).id.clone();
+        let timer = f.add_control(ControlKind::Timer, 10, 150).id.clone();
+        // Creation order, Label/Timer excluded.
+        assert_eq!(f.tab_order(), vec![b.clone(), text.clone()]);
+        assert_eq!(f.tab_position(&b), Some(1));
+        assert_eq!(f.tab_position(&text), Some(2));
+        assert_eq!(f.tab_position(&label), None);
+        assert_eq!(f.tab_position(&timer), None);
+        // No tab_index in the JSON until the editor moves one:
+        // older files load and re-save without churn.
+        assert!(!f.to_json().unwrap().contains("tab_index"));
+        // Move TextBox earlier: indices materialise, order flips.
+        assert!(f.move_tab_order(&text, -1));
+        assert_eq!(f.tab_order(), vec![text.clone(), b.clone()]);
+        assert_eq!(f.control(&text).unwrap().tab_index, Some(0));
+        assert_eq!(f.control(&b).unwrap().tab_index, Some(1));
+        // Ends and non-focusable refuse (caller logs the reason).
+        assert!(!f.move_tab_order(&text, -1));
+        assert!(!f.move_tab_order(&b, 1));
+        assert!(!f.move_tab_order(&label, 1));
+        assert!(!f.move_tab_order("nope", 1));
+        // A fresh control appends; a duplicate appends too
+        // (never two controls at one position).
+        let check = f.add_control(ControlKind::CheckBox, 10, 200).id.clone();
+        assert_eq!(f.tab_order(), vec![text.clone(), b.clone(), check]);
+        let copy = f.duplicate_control(&text).unwrap();
+        assert_eq!(f.tab_position(&copy), Some(4));
+        assert_eq!(f.control(&copy).unwrap().tab_index, None);
+        // Round-trip keeps the explicit order.
+        let back = Form::from_json(&f.to_json().unwrap()).unwrap();
+        assert_eq!(back.tab_order(), f.tab_order());
+        // Z-order moves no longer disturb an explicit order.
+        let mut g = f.clone();
+        g.bring_to_front(&text);
+        assert_eq!(g.tab_order(), f.tab_order());
     }
 }

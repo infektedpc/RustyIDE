@@ -65,11 +65,12 @@ use rustide_core::history::{read_property, CommandHistory, EditCommand, Property
 use rustide_core::i18n::{self, Catalog};
 use rustide_core::icon::{self, IconImage, Rgba, ICON_SIZES};
 use rustide_core::layout::{
-    canvas_to_form, canvas_transform, clamp_group_delta, clamp_rect_to, clip_rect_to_bounds,
-    control_rect, form_rect, lasso_rect, layout_op_rects, nudge_rect, plural,
-    rect_intersects_lasso, resize_by_key, resize_handle_at, resize_rect, scale_rects_to_bbox,
-    selection_bbox, snap_move_to_guides, snap_resize_to_guides, snap_value, truncate_middle,
-    window_to_form, Guide, LayoutOp, Rect, ResizeHandle, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
+    canvas_to_form, canvas_transform_zoomed, clamp_group_delta, clamp_rect_to, clip_rect_to_bounds,
+    context_menu_rect, context_menu_row_at, control_rect, creation_rect, form_rect, lasso_rect,
+    layout_op_rects, nudge_rect, plural, rect_intersects_lasso, resize_by_key, resize_handle_at,
+    resize_rect, ruler_step, scale_rects_to_bbox, selection_bbox, snap_move_to_guides,
+    snap_resize_to_guides, snap_value, truncate_middle, window_to_form, zoom_at_cursor, zoom_step,
+    Guide, LayoutOp, Rect, ResizeHandle, CONTEXT_MENU_ROW_H, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
 };
 use rustide_core::mcp::{self, McpClient, McpServerConfig, McpTool};
 use rustide_core::outline::{fn_at_line, outline_items, OutlineItem};
@@ -422,6 +423,10 @@ fn snap_to_grid(value: f32, snap: bool) -> f32 {
 /// little larger than the drawn square.
 const HANDLE_PX: f32 = 12.0;
 const HANDLE_GRAB_PX: f32 = 9.0;
+/// Ruler strip thickness inside the canvas top/left edges
+/// (Tier 2 Stage 6). Canvas-internal chrome: it overlays
+/// the canvas edges, no panel moves. Dragging a ruler pans.
+const RULER_PX: f32 = 18.0;
 
 /// Which designer the designer (docked whole pane or popped
 /// window) shows. `Form(i)` is the i-th opened `.form.json`
@@ -1240,6 +1245,52 @@ pub enum ZOrder {
     Backward,
 }
 
+/// One row action in the designer canvas context menu
+/// (Tier 2 Stage 6). The canvas draws the menu and reports
+/// the chosen row; the app maps it onto the same designer
+/// operations the buttons/keys use, so menu and keyboard
+/// can never drift. `Notice` is a disabled row's reason —
+/// clicking it logs the reason, never a silent nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CtxAction {
+    Duplicate,
+    Copy,
+    Cut,
+    Paste,
+    Delete,
+    ZOrder(ZOrder),
+    ToggleLock,
+    /// Expand/collapse the inline Events rows.
+    ToggleEvents,
+    /// Insert/jump to this event's handler (Events list).
+    Event(String),
+    /// Expand/collapse the inline Embed-in rows.
+    ToggleEmbed,
+    /// Embed the primary into this container.
+    EmbedIn(String),
+    Unembed,
+    /// Show Properties for the selection.
+    Properties,
+    SelectAll,
+    ZoomFit,
+    Zoom100,
+    Notice(String),
+}
+
+/// Open canvas context menu (Tier 2 Stage 6): canvas-pixel
+/// anchor, the control right-clicked (`None` = empty
+/// canvas), and which inline submenu is expanded. Rows are
+/// built fresh in `view()` from live state, so lock /
+/// clipboard / parent state can never go stale.
+#[derive(Debug, Clone)]
+struct ContextMenuState {
+    x: f32,
+    y: f32,
+    target: Option<String>,
+    events_open: bool,
+    embed_open: bool,
+}
+
 /// Which colour the Properties picker is editing (Tier 2
 /// property editors): control Bg, control Fg, or form Bg.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1739,6 +1790,42 @@ pub enum Message {
     /// Hierarchy-list click: select, revealing the
     /// control's tab page when it sits in Tabs.
     HierarchySelect(String),
+    // Tier 2 canvas zoom/pan/rulers, drag-rect creation,
+    // toolbox double-click insert, tab-order editor and
+    // control context menu (2026-12-15). Zoom is `None` =
+    // Fit or an absolute scale (1.0 = 100%); pan is a
+    // canvas-pixel offset. Both live in app state and are
+    // handed to the canvas each view — layout untouched.
+    /// −/+ step through the zoom presets (status bar,
+    /// Ctrl+= / Ctrl+−).
+    DesignerZoomStep(i32),
+    /// Back to Fit, pan reset (status bar, Ctrl+0,
+    /// context menu).
+    DesignerZoomFit,
+    /// Absolute zoom + pan from the canvas (Ctrl+wheel
+    /// anchored at the cursor, context-menu 100%).
+    DesignerZoomSet(f32, (f32, f32)),
+    /// Pan offset from a middle-drag / Space-drag / ruler
+    /// drag / plain wheel scroll on the canvas.
+    DesignerPanTo(f32, f32),
+    /// Drag-rectangle creation released: kind + form-space
+    /// rect (x, y, w, h) before snap/min/clamp.
+    CanvasPlaceRect(ControlKind, (f32, f32, f32, f32)),
+    /// Esc during a drag-rectangle placement: drag
+    /// cancelled, kind stays armed.
+    CanvasPlaceCancelled,
+    /// Right-click on the canvas: target control (or
+    /// `None` for empty canvas) + canvas-pixel anchor.
+    CanvasContextMenu(Option<String>, f32, f32),
+    /// A context-menu row was chosen.
+    ContextMenuAction(CtxAction),
+    /// Close the context menu (outside click / Esc).
+    ContextMenuClose,
+    /// Tab-order editor: move this control one step
+    /// (−1 earlier, +1 later).
+    TabOrderMove(String, i32),
+    /// Show/hide the tab-order number badges on the canvas.
+    TabOrderBadgesToggled(bool),
     /// Generate a complete libcosmic program from the open form
     /// into `src/bin/<form>.rs` in the open project.
     GenerateFormProgram,
@@ -1908,6 +1995,33 @@ struct FormCanvasData {
     /// title strip, borders) follows it; authored control
     /// bg/fg colours are user data and stay as authored.
     palette: ThemePalette,
+    /// Canvas zoom/pan view state (Tier 2 Stage 6):
+    /// `None` zoom = Fit. The transform is the only thing
+    /// these change — every gesture already works in form
+    /// space through it.
+    zoom: Option<f32>,
+    pan: (f32, f32),
+    /// Draw tab-order number badges on focusable controls.
+    tab_badges: bool,
+    /// Open context menu snapshot (anchor + built rows),
+    /// drawn as a canvas overlay at the cursor.
+    context_menu: Option<CanvasContextMenu>,
+}
+
+/// Context-menu snapshot the canvas draws/hit-tests: rows
+/// are built by the app from live state each view.
+#[derive(Clone)]
+struct CanvasContextMenu {
+    x: f32,
+    y: f32,
+    rows: Vec<CtxRow>,
+}
+
+#[derive(Clone)]
+struct CtxRow {
+    label: String,
+    action: CtxAction,
+    enabled: bool,
 }
 
 /// Drag state held by the canvas program: a move grab, a
@@ -1922,6 +2036,11 @@ struct CanvasState {
     drag: Option<DragInfo>,
     last_click: Option<(Instant, f32, f32)>,
     modifiers: keyboard::Modifiers,
+    /// Space held (Space-drag pan, Tier 2 Stage 6).
+    /// Tracked from keyboard events like the modifiers;
+    /// cleared on release / focus loss so it can never
+    /// stick and eat a later click.
+    space_down: bool,
 }
 
 enum DragInfo {
@@ -1949,6 +2068,22 @@ enum DragInfo {
         current: (f32, f32),
         additive: bool,
     },
+    /// Drag-rectangle creation (Tier 2 Stage 6): an armed
+    /// toolbox kind dragged on the canvas. Release with a
+    /// real rect creates sized to it; release near the
+    /// press is the plain click-place at default size.
+    Place {
+        kind: ControlKind,
+        start: (f32, f32),
+        current: (f32, f32),
+    },
+    /// Pan drag (middle button, Space+left, or ruler
+    /// drag): canvas-pixel start + the pan offset when
+    /// the drag began, so moves publish absolute pan.
+    Pan {
+        start_px: (f32, f32),
+        orig_pan: (f32, f32),
+    },
 }
 
 impl FormCanvasData {
@@ -1957,11 +2092,13 @@ impl FormCanvasData {
     /// `rustide_core::layout::canvas_transform` so the numbers are
     /// unit-tested headlessly.
     fn transform_struct(&self, bounds: Rectangle) -> rustide_core::layout::CanvasTransform {
-        canvas_transform(
+        canvas_transform_zoomed(
             self.form.width as f32,
             self.form.height as f32,
             bounds.width,
             bounds.height,
+            self.zoom,
+            self.pan,
         )
     }
 
@@ -2841,27 +2978,49 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
             }
             canvas::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 state.modifiers = *modifiers;
-                if *key == keyboard::Key::Named(keyboard::key::Named::Escape)
-                    && matches!(state.drag, Some(DragInfo::Lasso { .. }))
-                {
-                    state.drag = None;
-                    // Captured, so the app-level Esc (deselect)
-                    // does not also fire: cancelling the lasso
-                    // leaves the selection exactly as it was.
-                    return Some(
-                        canvas::Action::publish(Message::CanvasLassoCancelled).and_capture(),
-                    );
+                if *key == keyboard::Key::Character(" ".into()) {
+                    state.space_down = true;
+                }
+                if *key == keyboard::Key::Named(keyboard::key::Named::Escape) {
+                    // Esc closes the context menu first, then
+                    // cancels a lasso / placement drag. Captured
+                    // so the app-level Esc (deselect/disarm)
+                    // does not also fire.
+                    if self.context_menu.is_some() {
+                        return Some(
+                            canvas::Action::publish(Message::ContextMenuClose).and_capture(),
+                        );
+                    }
+                    match state.drag.take() {
+                        Some(DragInfo::Lasso { .. }) => {
+                            return Some(
+                                canvas::Action::publish(Message::CanvasLassoCancelled)
+                                    .and_capture(),
+                            );
+                        }
+                        Some(DragInfo::Place { .. }) => {
+                            return Some(
+                                canvas::Action::publish(Message::CanvasPlaceCancelled)
+                                    .and_capture(),
+                            );
+                        }
+                        other => state.drag = other,
+                    }
                 }
                 return None;
             }
-            canvas::Event::Keyboard(keyboard::Event::KeyReleased { modifiers, .. }) => {
+            canvas::Event::Keyboard(keyboard::Event::KeyReleased { key, modifiers, .. }) => {
                 state.modifiers = *modifiers;
+                if *key == keyboard::Key::Character(" ".into()) {
+                    state.space_down = false;
+                }
                 return None;
             }
             canvas::Event::Window(window::Event::Unfocused) => {
-                // Never carry a stale Ctrl (or a half-finished
-                // gesture) across a focus loss.
+                // Never carry a stale Ctrl/Space (or a
+                // half-finished gesture) across a focus loss.
                 state.modifiers = keyboard::Modifiers::empty();
+                state.space_down = false;
                 state.drag = None;
                 return None;
             }
@@ -2873,6 +3032,37 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
         match mouse_event {
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
                 let pos = cursor.position_in(bounds)?;
+                // Context menu open: a press on a row runs it,
+                // a press anywhere else just closes (swallowed,
+                // so closing never also starts a drag/lasso).
+                if let Some(menu) = &self.context_menu {
+                    let rect = context_menu_rect(
+                        menu.x,
+                        menu.y,
+                        bounds.width,
+                        bounds.height,
+                        menu.rows.len(),
+                    );
+                    return Some(canvas::Action::publish(
+                        match context_menu_row_at(rect, menu.rows.len(), pos.x, pos.y) {
+                            Some(row) => Message::ContextMenuAction(menu.rows[row].action.clone()),
+                            None => Message::ContextMenuClose,
+                        },
+                    ));
+                }
+                // Pan: Space+drag anywhere, or drag starting
+                // on a ruler strip while zoomed. At Fit the
+                // rulers are visual only — corner clicks keep
+                // selecting/placing exactly as before Stage 6.
+                if state.space_down
+                    || (self.zoom.is_some() && (pos.x < RULER_PX || pos.y < RULER_PX))
+                {
+                    state.drag = Some(DragInfo::Pan {
+                        start_px: (pos.x, pos.y),
+                        orig_pan: self.pan,
+                    });
+                    return Some(canvas::Action::request_redraw());
+                }
                 let (fx, fy) = self.to_form(bounds, pos);
                 let ctrl = state.modifiers.command();
                 // Double-click: same spot within 400 ms. Only
@@ -2890,9 +3080,17 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                     Some((Instant::now(), fx, fy))
                 };
                 if let Some(kind) = self.pending {
-                    // Toolbox placement: click places the control
-                    // (Ctrl or not — place mode wins).
-                    return Some(canvas::Action::publish(Message::CanvasPlace(kind, fx, fy)));
+                    // Toolbox placement (Ctrl or not — place
+                    // mode wins): press starts a drag-rect;
+                    // release without dragging is the plain
+                    // click-place at default size, dragging
+                    // sizes the new control to the rect.
+                    state.drag = Some(DragInfo::Place {
+                        kind,
+                        start: (fx, fy),
+                        current: (fx, fy),
+                    });
+                    return Some(canvas::Action::request_redraw());
                 }
                 if ctrl {
                     // Ctrl-click toggles a control in/out of
@@ -3006,6 +3204,18 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                         *current = (fx, fy);
                         Some(canvas::Action::request_redraw())
                     }
+                    DragInfo::Place { current, .. } => {
+                        *current = (fx, fy);
+                        Some(canvas::Action::request_redraw())
+                    }
+                    // Pan works in canvas pixels: publish the
+                    // absolute offset (orig + pixel delta).
+                    DragInfo::Pan { start_px, orig_pan } => {
+                        Some(canvas::Action::publish(Message::DesignerPanTo(
+                            orig_pan.0 + (position.x - bounds.x - start_px.0),
+                            orig_pan.1 + (position.y - bounds.y - start_px.1),
+                        )))
+                    }
                 }
             }
             mouse::Event::ButtonReleased(mouse::Button::Left) => match state.drag.take() {
@@ -3041,8 +3251,104 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                         )))
                     }
                 }
+                Some(DragInfo::Place {
+                    kind,
+                    start,
+                    current,
+                }) => {
+                    let band = lasso_rect(start, current);
+                    if band.2 < 4.0 && band.3 < 4.0 {
+                        // A click, not a rect: default size.
+                        Some(canvas::Action::publish(Message::CanvasPlace(
+                            kind, start.0, start.1,
+                        )))
+                    } else {
+                        Some(canvas::Action::publish(Message::CanvasPlaceRect(
+                            kind, band,
+                        )))
+                    }
+                }
+                Some(DragInfo::Pan { .. }) => Some(canvas::Action::request_redraw()),
                 None => None,
             },
+            // Middle-drag pans from anywhere on the canvas.
+            mouse::Event::ButtonPressed(mouse::Button::Middle) => {
+                let pos = cursor.position_in(bounds)?;
+                if self.context_menu.is_some() {
+                    return Some(canvas::Action::publish(Message::ContextMenuClose));
+                }
+                state.drag = Some(DragInfo::Pan {
+                    start_px: (pos.x, pos.y),
+                    orig_pan: self.pan,
+                });
+                Some(canvas::Action::request_redraw())
+            }
+            mouse::Event::ButtonReleased(mouse::Button::Middle) => {
+                if matches!(state.drag, Some(DragInfo::Pan { .. })) {
+                    state.drag = None;
+                    Some(canvas::Action::request_redraw())
+                } else {
+                    None
+                }
+            }
+            // Right-click: context menu at the cursor, on the
+            // control under it or the empty canvas. A pending
+            // placement stays armed behind the menu.
+            mouse::Event::ButtonPressed(mouse::Button::Right) => {
+                let pos = cursor.position_in(bounds)?;
+                let (fx, fy) = self.to_form(bounds, pos);
+                let target = self.hit_test(fx, fy).map(|c| c.id.clone());
+                Some(canvas::Action::publish(Message::CanvasContextMenu(
+                    target, pos.x, pos.y,
+                )))
+            }
+            // Wheel: Ctrl+wheel zooms anchored at the cursor;
+            // plain wheel pans (Shift = horizontal). The
+            // canvas is not inside a scrollable, so nothing
+            // else wants the wheel here.
+            mouse::Event::WheelScrolled { delta } => {
+                let pos = cursor.position_in(bounds)?;
+                if self.context_menu.is_some() {
+                    return Some(canvas::Action::publish(Message::ContextMenuClose));
+                }
+                let (dx, dy) = match delta {
+                    mouse::ScrollDelta::Lines { x, y } => (*x * 40.0, *y * 40.0),
+                    mouse::ScrollDelta::Pixels { x, y } => (*x, *y),
+                };
+                if state.modifiers.command() {
+                    if dy == 0.0 {
+                        return None;
+                    }
+                    let current = self.transform_struct(bounds).scale;
+                    if current <= 0.0 {
+                        return None;
+                    }
+                    // One notch (dy 40) = ×1.1; smooth
+                    // trackpad deltas scale proportionally.
+                    let factor = (1.0015f32).powf(dy);
+                    let (scale, pan) = zoom_at_cursor(
+                        (self.form.width as f32, self.form.height as f32),
+                        (bounds.width, bounds.height),
+                        self.zoom,
+                        self.pan,
+                        (pos.x, pos.y),
+                        current * factor,
+                    );
+                    Some(canvas::Action::publish(Message::DesignerZoomSet(
+                        scale, pan,
+                    )))
+                } else if state.modifiers.shift() {
+                    Some(canvas::Action::publish(Message::DesignerPanTo(
+                        self.pan.0 + dy,
+                        self.pan.1,
+                    )))
+                } else {
+                    Some(canvas::Action::publish(Message::DesignerPanTo(
+                        self.pan.0 + dx,
+                        self.pan.1 + dy,
+                    )))
+                }
+            }
             _ => None,
         }
     }
@@ -3056,441 +3362,50 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let t = canvas_transform(
-            self.form.width as f32,
-            self.form.height as f32,
-            bounds.width,
-            bounds.height,
-        );
+        let t = self.transform_struct(bounds);
         if t.scale <= 0.0 {
             return vec![frame.into_geometry()];
         }
-        // Clip EVERYTHING to the canvas bounds (0, 0, bw, bh).
-        // iced's Canvas does not clip geometry to its bounds, so a
-        // form rect computed from stale or intermediate bounds —
-        // e.g. the 776x582 form rect left over from a maximise ->
-        // un-maximise resize, which painted #2E2E2E over the
-        // Console in the 2026-12-08 v4 screenshot — would otherwise
+        // Clip EVERYTHING form-related to the canvas bounds.
+        // iced's Canvas does not clip geometry to its bounds, so
+        // a form rect from stale bounds (the 2026-12-08 v4
+        // maximise -> un-maximise paint-over) or, since Stage 6,
+        // a zoomed/panned form larger than the canvas would
         // paint over the Toolbox, Properties and Console. The
-        // transform already fits the form inside the bounds, so in
-        // the normal case this clip is a no-op (see the
-        // `form_rect_from_current_bounds_never_needs_clipping`
-        // test); it only bites when the bounds are wrong.
-        let Some((fx, fy, fw, fh)) = clip_rect_to_bounds(
-            form_rect(t, self.form.width as f32, self.form.height as f32),
-            bounds.width,
-            bounds.height,
-        ) else {
-            return vec![frame.into_geometry()];
-        };
-        let scale = t.scale;
-        // Drop shadow behind the form, so it reads as a real window.
-        // Clipped to the bounds like everything else: the +4 offset
-        // must never push it over a neighbouring panel.
-        if let Some((sx, sy, sw, sh)) =
-            clip_rect_to_bounds((fx + 4.0, fy + 4.0, fw, fh), bounds.width, bounds.height)
-        {
-            frame.fill(
-                &Path::rectangle(Point::new(sx, sy), Size::new(sw, sh)),
-                Fill::from(Color::from_rgba(0.0, 0.0, 0.0, self.palette.shadow_alpha)),
-            );
-        }
-        // Form background from the theme palette (Pluto Dark:
-        // Joel's #2E2E2E base; Pluto Light: near-white with
-        // dark grid/name tags, never white-on-off-white).
-        frame.fill(
-            &Path::rectangle(Point::new(fx, fy), Size::new(fw, fh)),
-            Fill::from(hex_color(if self.form.bg.trim().is_empty() {
-                self.palette.canvas_background
-            } else {
-                self.form.bg.as_str()
-            })),
+        // form rect itself is now unclipped (title strip and
+        // grid stay glued to the form at any zoom/pan); this
+        // one clip is the guarantee. Rulers and the context
+        // menu draw after, inside the bounds by construction.
+        frame.with_clip(
+            Rectangle::new(Point::new(0.0, 0.0), bounds.size()),
+            |frame| draw_form_canvas(self, frame, state, bounds, t),
         );
-        // Dotted grid (UI restyle round): the mockup's designer
-        // canvas has a dotted grid. Dots every 20 form units,
-        // only at a scale where they read as dots (below that
-        // they would merge into noise), drawn inside the form
-        // rect by construction — no layout math is touched.
-        if scale >= 0.35 {
-            let step = GRID_SPACING * scale;
-            let mut gy = fy + step;
-            while gy < fy + fh {
-                let mut gx = fx + step;
-                while gx < fx + fw {
-                    frame.fill(
-                        &Path::circle(Point::new(gx, gy), (1.2 * scale).max(0.8)),
-                        Fill::from(hex_color_alpha(
-                            self.palette.canvas_grid,
-                            self.palette.canvas_grid_alpha,
-                        )),
-                    );
-                    gx += step;
-                }
-                gy += step;
-            }
-        }
-        // Title bar strip with the form name (drawn first, so a
-        // control placed at the top of the form still paints over it).
-        if scale >= 0.4 {
-            let bar_h = (22.0 * scale).max(10.0);
-            frame.fill(
-                &Path::rectangle(Point::new(fx, fy), Size::new(fw, bar_h)),
-                Fill::from(hex_color(self.palette.canvas_title_background)),
-            );
-            frame.fill_text(Text {
-                content: self.form.display_title().to_string(),
-                position: Point::new(fx + 8.0 * scale, fy + bar_h / 2.0),
-                color: hex_color(self.palette.canvas_title_text),
-                size: (12.0 * scale).max(7.0).into(),
-                align_x: alignment::Horizontal::Left.into(),
-                align_y: alignment::Vertical::Center,
-                ..Default::default()
-            });
-            // Menu titles row (Tier 2 menu editor): the
-            // form's menus preview directly under the title
-            // strip, mirroring the generated program's
-            // header menu bar. Drawn before controls, like
-            // the title strip, so a control placed over it
-            // still paints on top; titles that would run
-            // past the form edge are clipped by stopping.
-            if !self.form.menus.is_empty() {
-                let menu_y = fy + bar_h;
-                frame.fill(
-                    &Path::rectangle(Point::new(fx, menu_y), Size::new(fw, bar_h)),
-                    Fill::from(hex_color(self.palette.hover)),
-                );
-                let text_size = (12.0 * scale).max(7.0);
-                let mut mx = fx + 8.0 * scale;
-                for menu in &self.form.menus {
-                    let label = if menu.label.trim().is_empty() {
-                        "(no label)".to_string()
-                    } else {
-                        menu.label.clone()
-                    };
-                    let advance = label.chars().count() as f32 * text_size * 0.62 + 18.0 * scale;
-                    if mx + advance > fx + fw {
-                        break;
-                    }
-                    frame.fill_text(Text {
-                        content: label,
-                        position: Point::new(mx, menu_y + bar_h / 2.0),
-                        color: hex_color(self.palette.canvas_title_text),
-                        size: text_size.into(),
-                        align_x: alignment::Horizontal::Left.into(),
-                        align_y: alignment::Vertical::Center,
-                        ..Default::default()
-                    });
-                    mx += advance;
-                }
-            }
-        }
-        // Form border.
-        frame.stroke(
-            &Path::rectangle(Point::new(fx, fy), Size::new(fw, fh)),
-            Stroke::default()
-                .with_color(hex_color(self.palette.canvas_border))
-                .with_width(1.0),
-        );
-        for c in &self.form.controls {
-            // Hidden controls, children of hidden
-            // containers and other-tab-page children do
-            // not paint; an embedded child paints clipped
-            // to its container (visible_rect = own rect
-            // ∩ ancestors ∩ form). iced's Canvas does not
-            // clip geometry itself, so with_clip is what
-            // keeps a sticking-out control off the
-            // neighbouring panels.
-            let Some(clip) = self.form.visible_rect(&c.id) else {
-                continue;
-            };
-            let (x, y, w, h) = control_rect(t, c.x as f32, c.y as f32, c.w as f32, c.h as f32);
-            let (cx, cy, cw, ch) = control_rect(
-                t,
-                clip.0 as f32,
-                clip.1 as f32,
-                clip.2 as f32,
-                clip.3 as f32,
-            );
-            frame.with_clip(
-                Rectangle::new(Point::new(cx, cy), Size::new(cw, ch)),
-                |frame| {
-                    paint_form_control(
-                        frame,
-                        c,
-                        &self.form.effective_font(c),
-                        x,
-                        y,
-                        w,
-                        h,
-                        scale,
-                        self.palette,
-                        self.selected.as_deref(),
-                        &self.selected_set,
-                    );
-                },
-            );
-        }
-        // Alignment guides (Tier 1): accent lines across
-        // the form at the snapped edge/centre.
-        for guide in &self.guides {
-            let colour = hex_color(self.palette.highlight);
-            if guide.vertical {
-                let gx = t.ox + guide.position * scale;
-                canvas_line(&mut frame, gx, fy, gx, fy + fh, colour, 1.5);
-            } else {
-                let gy = t.oy + guide.position * scale;
-                canvas_line(&mut frame, fx, gy, fx + fw, gy, colour, 1.5);
-            }
-        }
-        // Lock indicators (Tier 1): padlock at the top-right
-        // of every locked visible control.
-        for c in &self.form.controls {
-            if !c.locked {
-                continue;
-            }
-            if let Some(clip) = self.form.visible_rect(&c.id) {
-                let (x, y, w, _h) = control_rect(
-                    t,
-                    clip.0 as f32,
-                    clip.1 as f32,
-                    clip.2 as f32,
-                    clip.3 as f32,
-                );
-                canvas_text(
-                    &mut frame,
-                    "🔒".to_string(),
-                    x + w - 10.0,
-                    y + 10.0,
-                    12.0,
-                    hex_color(self.palette.highlight),
-                    alignment::Horizontal::Center,
-                );
-            }
-        }
-        // Group bounding-box outline (Tier 2): when more
-        // than one control is selected, the box the resize
-        // handles sit on is outlined in the selection
-        // colour so the group-resize target is visible.
-        if self.pending.is_none() && self.selected_set.len() > 1 {
-            if let Some(rect) = self.selected_rect() {
-                if let Some((x, y, w, h)) = clamp_rect_to(
-                    control_rect(
-                        t,
-                        rect.0 as f32,
-                        rect.1 as f32,
-                        rect.2 as f32,
-                        rect.3 as f32,
-                    ),
-                    (fx, fy, fw, fh),
-                ) {
-                    canvas_stroke_rect(
-                        &mut frame,
-                        x,
-                        y,
-                        w,
-                        h,
-                        hex_color_alpha(self.palette.selection, 0.7),
-                        1.5,
-                    );
-                }
-            }
-        }
-        // Lasso rubber band (Tier 2): accent border with a
-        // translucent accent fill, clipped to the form.
-        if let Some(DragInfo::Lasso { start, current, .. }) = &state.drag {
-            let band = lasso_rect(*start, *current);
-            if let Some((x, y, w, h)) = clamp_rect_to(
-                control_rect(t, band.0, band.1, band.2, band.3),
-                (fx, fy, fw, fh),
-            ) {
-                canvas_fill_rect(
-                    &mut frame,
-                    x,
-                    y,
-                    w,
-                    h,
-                    hex_color_alpha(self.palette.accent, 0.18),
-                );
-                canvas_stroke_rect(&mut frame, x, y, w, h, hex_color(self.palette.accent), 1.5);
-            }
-        }
-        // Drop feedback (Tier 2 containers): while a move
-        // drag is live, highlight the container the drop
-        // would embed into and label the outcome at the
-        // cursor — embed / stay / un-embed / refused with
-        // the reason — so releasing never surprises.
-        if let Some(DragInfo::Move { id, current, .. }) = &state.drag {
-            if let Some(dragged) = self.form.control(id) {
-                let outcome = self.form.drop_outcome_at(id, current.0, current.1);
-                let parent_name = dragged
-                    .parent
-                    .as_deref()
-                    .and_then(|parent| self.form.control(parent))
-                    .map(|parent| parent.name.clone());
-                let (label, target_id, refused) = match &outcome {
-                    DropOutcome::Embed { parent, page } => {
-                        let target = self.form.control(parent);
-                        let page_note = target
-                            .filter(|p| p.kind == ControlKind::Tabs)
-                            .and_then(|p| p.items.get(*page))
-                            .map(|title| format!(" page '{title}'"))
-                            .unwrap_or_default();
-                        (
-                            format!(
-                                "Release: embed {} in {}{}",
-                                dragged.name,
-                                target.map(|p| p.name.as_str()).unwrap_or(parent),
-                                page_note
-                            ),
-                            Some(parent.clone()),
-                            false,
-                        )
-                    }
-                    DropOutcome::Unembed => (
-                        format!(
-                            "Release: un-embed {} from {} onto the form",
-                            dragged.name,
-                            parent_name.as_deref().unwrap_or("its container")
-                        ),
-                        None,
-                        false,
-                    ),
-                    DropOutcome::Keep => match &parent_name {
-                        Some(parent) => (
-                            format!("In {parent} — release to keep it there"),
-                            dragged.parent.clone(),
-                            false,
-                        ),
-                        None => (String::new(), None, false),
-                    },
-                    DropOutcome::Refused(reason) => {
-                        (format!("Release: cannot embed — {reason}"), None, true)
-                    }
-                };
-                if let Some(target_id) = &target_id {
-                    if let Some(clip) = self.form.visible_rect(target_id) {
-                        let (x, y, w, h) = control_rect(
-                            t,
-                            clip.0 as f32,
-                            clip.1 as f32,
-                            clip.2 as f32,
-                            clip.3 as f32,
-                        );
-                        canvas_fill_rect(
-                            &mut frame,
-                            x,
-                            y,
-                            w,
-                            h,
-                            hex_color_alpha(self.palette.accent, 0.15),
-                        );
-                        canvas_stroke_rect(
-                            &mut frame,
-                            x,
-                            y,
-                            w,
-                            h,
-                            hex_color(self.palette.accent),
-                            3.0,
-                        );
-                    }
-                }
-                if !label.is_empty() {
-                    let cursor_x = t.ox + current.0 * scale;
-                    let cursor_y = t.oy + current.1 * scale;
-                    let label_w = (label.chars().count() as f32 * 7.0 + 16.0).min(fw);
-                    let label_x = (cursor_x + 14.0).min(fx + fw - label_w).max(fx);
-                    let label_y = (cursor_y + 18.0).min(fy + fh - 24.0).max(fy);
-                    frame.with_clip(
-                        Rectangle::new(Point::new(fx, fy), Size::new(fw, fh)),
-                        |frame| {
-                            canvas_fill_rect(
-                                frame,
-                                label_x,
-                                label_y,
-                                label_w,
-                                22.0,
-                                hex_color(self.palette.hover),
-                            );
-                            canvas_stroke_rect(
-                                frame,
-                                label_x,
-                                label_y,
-                                label_w,
-                                22.0,
-                                hex_color(if refused {
-                                    self.palette.highlight
-                                } else {
-                                    self.palette.accent
-                                }),
-                                1.5,
-                            );
-                            canvas_text(
-                                frame,
-                                label.clone(),
-                                label_x + 8.0,
-                                label_y + 11.0,
-                                12.0,
-                                hex_color(self.palette.text),
-                                alignment::Horizontal::Left,
-                            );
-                        },
-                    );
-                }
-            }
-        }
-        // Resize handles on the selection (Mockup Maker
-        // pattern): eight white squares with a
-        // selection-colour border, centred on the corners
-        // and edge midpoints of the single control or the
-        // group bounding box, constant screen size at any
-        // canvas scale. Drawn last, over every control;
-        // clipped to the canvas bounds like everything else.
-        if self.pending.is_none() {
-            if let Some(rect) = self.selected_rect() {
-                for handle in ResizeHandle::ALL {
-                    let (hx, hy) = handle.centre(rect);
-                    let cx = t.ox + hx * scale;
-                    let cy = t.oy + hy * scale;
-                    let half = HANDLE_PX / 2.0;
-                    if let Some((x, y, w, h)) = clip_rect_to_bounds(
-                        (cx - half, cy - half, HANDLE_PX, HANDLE_PX),
-                        bounds.width,
-                        bounds.height,
-                    ) {
-                        let square = Path::rectangle(Point::new(x, y), Size::new(w, h));
-                        frame.fill(&square, Fill::from(Color::WHITE));
-                        frame.stroke(
-                            &square,
-                            Stroke::default()
-                                .with_color(hex_color(self.palette.selection))
-                                .with_width(2.0),
-                        );
-                    }
-                }
-            }
-        }
-        if self.form.controls.is_empty() {
-            frame.fill_text(Text {
-                content: "Empty form — pick a control in the Toolbox, then click here to place it."
-                    .to_string(),
-                position: Point::new(bounds.width / 2.0, bounds.height / 2.0),
-                color: hex_color(self.palette.highlight),
-                size: 14.0.into(),
-                align_x: alignment::Horizontal::Center.into(),
-                align_y: alignment::Vertical::Center,
-                ..Default::default()
-            });
-        }
+        draw_canvas_rulers(self, &mut frame, bounds, t);
+        draw_canvas_context_menu(self, &mut frame, bounds);
         vec![frame.into_geometry()]
     }
 
     fn mouse_interaction(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
+        // Pan affordances (Tier 2 Stage 6): grabbing while
+        // panning, grab over the rulers / with Space held.
+        if matches!(state.drag, Some(DragInfo::Pan { .. })) {
+            return mouse::Interaction::Grabbing;
+        }
+        if state.space_down {
+            return mouse::Interaction::Grab;
+        }
+        if self.zoom.is_some() {
+            if let Some(pos) = cursor.position_in(bounds) {
+                if pos.x < RULER_PX || pos.y < RULER_PX {
+                    return mouse::Interaction::Grab;
+                }
+            }
+        }
         // Directional resize cursors over the selected
         // control's handles (libcosmic/iced supports them:
         // ew/ns/nesw/nwse), crosshair elsewhere as before.
@@ -3514,6 +3429,603 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
             }
         }
         mouse::Interaction::Crosshair
+    }
+}
+
+/// Paint the form + controls + selection chrome, clipped
+/// to the canvas bounds by the caller. `t` is the zoom/pan
+/// transform; the form rect is unclipped so the title
+/// strip, grid and guides stay glued to the form when it
+/// extends past the canvas at zoom > Fit.
+fn draw_form_canvas(
+    data: &FormCanvasData,
+    frame: &mut Frame,
+    state: &CanvasState,
+    bounds: Rectangle,
+    t: rustide_core::layout::CanvasTransform,
+) {
+    let (fx, fy, fw, fh) = form_rect(t, data.form.width as f32, data.form.height as f32);
+    let scale = t.scale;
+    // Drop shadow behind the form, so it reads as a real window.
+    // Clipped to the bounds like everything else: the +4 offset
+    // must never push it over a neighbouring panel.
+    if let Some((sx, sy, sw, sh)) =
+        clip_rect_to_bounds((fx + 4.0, fy + 4.0, fw, fh), bounds.width, bounds.height)
+    {
+        frame.fill(
+            &Path::rectangle(Point::new(sx, sy), Size::new(sw, sh)),
+            Fill::from(Color::from_rgba(0.0, 0.0, 0.0, data.palette.shadow_alpha)),
+        );
+    }
+    // Form background from the theme palette (Pluto Dark:
+    // Joel's #2E2E2E base; Pluto Light: near-white with
+    // dark grid/name tags, never white-on-off-white).
+    frame.fill(
+        &Path::rectangle(Point::new(fx, fy), Size::new(fw, fh)),
+        Fill::from(hex_color(if data.form.bg.trim().is_empty() {
+            data.palette.canvas_background
+        } else {
+            data.form.bg.as_str()
+        })),
+    );
+    // Dotted grid (UI restyle round): the mockup's designer
+    // canvas has a dotted grid. Dots every 20 form units,
+    // only at a scale where they read as dots (below that
+    // they would merge into noise), drawn inside the form
+    // rect by construction — no layout math is touched.
+    if scale >= 0.35 {
+        let step = GRID_SPACING * scale;
+        let mut gy = fy + step;
+        while gy < fy + fh {
+            let mut gx = fx + step;
+            while gx < fx + fw {
+                frame.fill(
+                    &Path::circle(Point::new(gx, gy), (1.2 * scale).max(0.8)),
+                    Fill::from(hex_color_alpha(
+                        data.palette.canvas_grid,
+                        data.palette.canvas_grid_alpha,
+                    )),
+                );
+                gx += step;
+            }
+            gy += step;
+        }
+    }
+    // Title bar strip with the form name (drawn first, so a
+    // control placed at the top of the form still paints over it).
+    if scale >= 0.4 {
+        let bar_h = (22.0 * scale).max(10.0);
+        frame.fill(
+            &Path::rectangle(Point::new(fx, fy), Size::new(fw, bar_h)),
+            Fill::from(hex_color(data.palette.canvas_title_background)),
+        );
+        frame.fill_text(Text {
+            content: data.form.display_title().to_string(),
+            position: Point::new(fx + 8.0 * scale, fy + bar_h / 2.0),
+            color: hex_color(data.palette.canvas_title_text),
+            size: (12.0 * scale).max(7.0).into(),
+            align_x: alignment::Horizontal::Left.into(),
+            align_y: alignment::Vertical::Center,
+            ..Default::default()
+        });
+        // Menu titles row (Tier 2 menu editor): the
+        // form's menus preview directly under the title
+        // strip, mirroring the generated program's
+        // header menu bar. Drawn before controls, like
+        // the title strip, so a control placed over it
+        // still paints on top; titles that would run
+        // past the form edge are clipped by stopping.
+        if !data.form.menus.is_empty() {
+            let menu_y = fy + bar_h;
+            frame.fill(
+                &Path::rectangle(Point::new(fx, menu_y), Size::new(fw, bar_h)),
+                Fill::from(hex_color(data.palette.hover)),
+            );
+            let text_size = (12.0 * scale).max(7.0);
+            let mut mx = fx + 8.0 * scale;
+            for menu in &data.form.menus {
+                let label = if menu.label.trim().is_empty() {
+                    "(no label)".to_string()
+                } else {
+                    menu.label.clone()
+                };
+                let advance = label.chars().count() as f32 * text_size * 0.62 + 18.0 * scale;
+                if mx + advance > fx + fw {
+                    break;
+                }
+                frame.fill_text(Text {
+                    content: label,
+                    position: Point::new(mx, menu_y + bar_h / 2.0),
+                    color: hex_color(data.palette.canvas_title_text),
+                    size: text_size.into(),
+                    align_x: alignment::Horizontal::Left.into(),
+                    align_y: alignment::Vertical::Center,
+                    ..Default::default()
+                });
+                mx += advance;
+            }
+        }
+    }
+    // Form border.
+    frame.stroke(
+        &Path::rectangle(Point::new(fx, fy), Size::new(fw, fh)),
+        Stroke::default()
+            .with_color(hex_color(data.palette.canvas_border))
+            .with_width(1.0),
+    );
+    for c in &data.form.controls {
+        // Hidden controls, children of hidden
+        // containers and other-tab-page children do
+        // not paint; an embedded child paints clipped
+        // to its container (visible_rect = own rect
+        // ∩ ancestors ∩ form). iced's Canvas does not
+        // clip geometry itself, so with_clip is what
+        // keeps a sticking-out control off the
+        // neighbouring panels.
+        let Some(clip) = data.form.visible_rect(&c.id) else {
+            continue;
+        };
+        let (x, y, w, h) = control_rect(t, c.x as f32, c.y as f32, c.w as f32, c.h as f32);
+        let (cx, cy, cw, ch) = control_rect(
+            t,
+            clip.0 as f32,
+            clip.1 as f32,
+            clip.2 as f32,
+            clip.3 as f32,
+        );
+        frame.with_clip(
+            Rectangle::new(Point::new(cx, cy), Size::new(cw, ch)),
+            |frame| {
+                paint_form_control(
+                    frame,
+                    c,
+                    &data.form.effective_font(c),
+                    x,
+                    y,
+                    w,
+                    h,
+                    scale,
+                    data.palette,
+                    data.selected.as_deref(),
+                    &data.selected_set,
+                );
+            },
+        );
+    }
+    // Alignment guides (Tier 1): accent lines across
+    // the form at the snapped edge/centre.
+    for guide in &data.guides {
+        let colour = hex_color(data.palette.highlight);
+        if guide.vertical {
+            let gx = t.ox + guide.position * scale;
+            canvas_line(frame, gx, fy, gx, fy + fh, colour, 1.5);
+        } else {
+            let gy = t.oy + guide.position * scale;
+            canvas_line(frame, fx, gy, fx + fw, gy, colour, 1.5);
+        }
+    }
+    // Lock indicators (Tier 1): padlock at the top-right
+    // of every locked visible control.
+    for c in &data.form.controls {
+        if !c.locked {
+            continue;
+        }
+        if let Some(clip) = data.form.visible_rect(&c.id) {
+            let (x, y, w, _h) = control_rect(
+                t,
+                clip.0 as f32,
+                clip.1 as f32,
+                clip.2 as f32,
+                clip.3 as f32,
+            );
+            canvas_text(
+                frame,
+                "🔒".to_string(),
+                x + w - 10.0,
+                y + 10.0,
+                12.0,
+                hex_color(data.palette.highlight),
+                alignment::Horizontal::Center,
+            );
+        }
+    }
+    // Group bounding-box outline (Tier 2): when more
+    // than one control is selected, the box the resize
+    // handles sit on is outlined in the selection
+    // colour so the group-resize target is visible.
+    if data.pending.is_none() && data.selected_set.len() > 1 {
+        if let Some(rect) = data.selected_rect() {
+            if let Some((x, y, w, h)) = clamp_rect_to(
+                control_rect(
+                    t,
+                    rect.0 as f32,
+                    rect.1 as f32,
+                    rect.2 as f32,
+                    rect.3 as f32,
+                ),
+                (fx, fy, fw, fh),
+            ) {
+                canvas_stroke_rect(
+                    frame,
+                    x,
+                    y,
+                    w,
+                    h,
+                    hex_color_alpha(data.palette.selection, 0.7),
+                    1.5,
+                );
+            }
+        }
+    }
+    // Lasso rubber band (Tier 2): accent border with a
+    // translucent accent fill, clipped to the form.
+    if let Some(DragInfo::Lasso { start, current, .. }) = &state.drag {
+        let band = lasso_rect(*start, *current);
+        if let Some((x, y, w, h)) = clamp_rect_to(
+            control_rect(t, band.0, band.1, band.2, band.3),
+            (fx, fy, fw, fh),
+        ) {
+            canvas_fill_rect(
+                frame,
+                x,
+                y,
+                w,
+                h,
+                hex_color_alpha(data.palette.accent, 0.18),
+            );
+            canvas_stroke_rect(frame, x, y, w, h, hex_color(data.palette.accent), 1.5);
+        }
+    }
+    // Drop feedback (Tier 2 containers): while a move
+    // drag is live, highlight the container the drop
+    // would embed into and label the outcome at the
+    // cursor — embed / stay / un-embed / refused with
+    // the reason — so releasing never surprises.
+    if let Some(DragInfo::Move { id, current, .. }) = &state.drag {
+        if let Some(dragged) = data.form.control(id) {
+            let outcome = data.form.drop_outcome_at(id, current.0, current.1);
+            let parent_name = dragged
+                .parent
+                .as_deref()
+                .and_then(|parent| data.form.control(parent))
+                .map(|parent| parent.name.clone());
+            let (label, target_id, refused) = match &outcome {
+                DropOutcome::Embed { parent, page } => {
+                    let target = data.form.control(parent);
+                    let page_note = target
+                        .filter(|p| p.kind == ControlKind::Tabs)
+                        .and_then(|p| p.items.get(*page))
+                        .map(|title| format!(" page '{title}'"))
+                        .unwrap_or_default();
+                    (
+                        format!(
+                            "Release: embed {} in {}{}",
+                            dragged.name,
+                            target.map(|p| p.name.as_str()).unwrap_or(parent),
+                            page_note
+                        ),
+                        Some(parent.clone()),
+                        false,
+                    )
+                }
+                DropOutcome::Unembed => (
+                    format!(
+                        "Release: un-embed {} from {} onto the form",
+                        dragged.name,
+                        parent_name.as_deref().unwrap_or("its container")
+                    ),
+                    None,
+                    false,
+                ),
+                DropOutcome::Keep => match &parent_name {
+                    Some(parent) => (
+                        format!("In {parent} — release to keep it there"),
+                        dragged.parent.clone(),
+                        false,
+                    ),
+                    None => (String::new(), None, false),
+                },
+                DropOutcome::Refused(reason) => {
+                    (format!("Release: cannot embed — {reason}"), None, true)
+                }
+            };
+            if let Some(target_id) = &target_id {
+                if let Some(clip) = data.form.visible_rect(target_id) {
+                    let (x, y, w, h) = control_rect(
+                        t,
+                        clip.0 as f32,
+                        clip.1 as f32,
+                        clip.2 as f32,
+                        clip.3 as f32,
+                    );
+                    canvas_fill_rect(
+                        frame,
+                        x,
+                        y,
+                        w,
+                        h,
+                        hex_color_alpha(data.palette.accent, 0.15),
+                    );
+                    canvas_stroke_rect(frame, x, y, w, h, hex_color(data.palette.accent), 3.0);
+                }
+            }
+            if !label.is_empty() {
+                let cursor_x = t.ox + current.0 * scale;
+                let cursor_y = t.oy + current.1 * scale;
+                let label_w = (label.chars().count() as f32 * 7.0 + 16.0).min(fw);
+                let label_x = (cursor_x + 14.0)
+                    .min(bounds.width - label_w - 4.0)
+                    .max(RULER_PX + 2.0);
+                let label_y = (cursor_y + 18.0)
+                    .min(bounds.height - 28.0)
+                    .max(RULER_PX + 2.0);
+                frame.with_clip(
+                    Rectangle::new(Point::new(0.0, 0.0), bounds.size()),
+                    |frame| {
+                        canvas_fill_rect(
+                            frame,
+                            label_x,
+                            label_y,
+                            label_w,
+                            22.0,
+                            hex_color(data.palette.hover),
+                        );
+                        canvas_stroke_rect(
+                            frame,
+                            label_x,
+                            label_y,
+                            label_w,
+                            22.0,
+                            hex_color(if refused {
+                                data.palette.highlight
+                            } else {
+                                data.palette.accent
+                            }),
+                            1.5,
+                        );
+                        canvas_text(
+                            frame,
+                            label.clone(),
+                            label_x + 8.0,
+                            label_y + 11.0,
+                            12.0,
+                            hex_color(data.palette.text),
+                            alignment::Horizontal::Left,
+                        );
+                    },
+                );
+            }
+        }
+    }
+    // Resize handles on the selection (Mockup Maker
+    // pattern): eight white squares with a
+    // selection-colour border, centred on the corners
+    // and edge midpoints of the single control or the
+    // group bounding box, constant screen size at any
+    // canvas scale. Drawn last, over every control;
+    // clipped to the canvas bounds like everything else.
+    if data.pending.is_none() {
+        if let Some(rect) = data.selected_rect() {
+            for handle in ResizeHandle::ALL {
+                let (hx, hy) = handle.centre(rect);
+                let cx = t.ox + hx * scale;
+                let cy = t.oy + hy * scale;
+                let half = HANDLE_PX / 2.0;
+                if let Some((x, y, w, h)) = clip_rect_to_bounds(
+                    (cx - half, cy - half, HANDLE_PX, HANDLE_PX),
+                    bounds.width,
+                    bounds.height,
+                ) {
+                    let square = Path::rectangle(Point::new(x, y), Size::new(w, h));
+                    frame.fill(&square, Fill::from(Color::WHITE));
+                    frame.stroke(
+                        &square,
+                        Stroke::default()
+                            .with_color(hex_color(data.palette.selection))
+                            .with_width(2.0),
+                    );
+                }
+            }
+        }
+    }
+    if data.form.controls.is_empty() {
+        frame.fill_text(Text {
+            content: "Empty form — pick a control in the Toolbox, then click here to place it."
+                .to_string(),
+            position: Point::new(bounds.width / 2.0, bounds.height / 2.0),
+            color: hex_color(data.palette.highlight),
+            size: 14.0.into(),
+            align_x: alignment::Horizontal::Center.into(),
+            align_y: alignment::Vertical::Center,
+            ..Default::default()
+        });
+    }
+    // Drag-rectangle creation preview (Tier 2 Stage 6):
+    // accent rect + size label while an armed kind is
+    // dragged; a click-sized band shows nothing extra
+    // (release is the plain default-size place).
+    if let Some(DragInfo::Place { start, current, .. }) = &state.drag {
+        let band = lasso_rect(*start, *current);
+        if band.2 >= 4.0 || band.3 >= 4.0 {
+            if let Some((x, y, w, h)) = clamp_rect_to(
+                control_rect(t, band.0, band.1, band.2, band.3),
+                (fx, fy, fw, fh),
+            ) {
+                canvas_fill_rect(
+                    frame,
+                    x,
+                    y,
+                    w,
+                    h,
+                    hex_color_alpha(data.palette.accent, 0.15),
+                );
+                canvas_stroke_rect(frame, x, y, w, h, hex_color(data.palette.accent), 1.5);
+                canvas_text(
+                    frame,
+                    format!("{} \u{d7} {}", band.2.round() as i32, band.3.round() as i32),
+                    x + 6.0,
+                    y + 12.0,
+                    12.0,
+                    hex_color(data.palette.text),
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+    }
+    // Tab-order number badges (Tier 2 Stage 6): accent
+    // disc + white number at each focusable visible
+    // control's top-left, constant screen size.
+    if data.tab_badges {
+        for (index, id) in data.form.tab_order().iter().enumerate() {
+            if let Some(clip) = data.form.visible_rect(id) {
+                let (x, y, _, _) = control_rect(
+                    t,
+                    clip.0 as f32,
+                    clip.1 as f32,
+                    clip.2 as f32,
+                    clip.3 as f32,
+                );
+                frame.fill(
+                    &Path::circle(Point::new(x + 9.0, y + 9.0), 9.0),
+                    Fill::from(hex_color(data.palette.accent)),
+                );
+                canvas_text(
+                    frame,
+                    format!("{}", index + 1),
+                    x + 9.0,
+                    y + 9.0,
+                    11.0,
+                    hex_color(data.palette.on_accent),
+                    alignment::Horizontal::Center,
+                );
+            }
+        }
+    }
+}
+
+/// Rulers inside the canvas top/left edges (Tier 2
+/// Stage 6): form-unit ticks, origin at the form corner,
+/// spacing adapting to zoom (`ruler_step`). Dragging a
+/// ruler pans. Drawn over the form edge — canvas-internal
+/// chrome, no panel moves.
+fn draw_canvas_rulers(
+    data: &FormCanvasData,
+    frame: &mut Frame,
+    bounds: Rectangle,
+    t: rustide_core::layout::CanvasTransform,
+) {
+    let palette = data.palette;
+    let bg = hex_color(palette.surface);
+    let tick = hex_color(palette.muted_text);
+    let label_colour = hex_color(palette.muted_text);
+    // Strips + corner.
+    canvas_fill_rect(frame, 0.0, 0.0, bounds.width, RULER_PX, bg);
+    canvas_fill_rect(frame, 0.0, 0.0, RULER_PX, bounds.height, bg);
+    canvas_line(
+        frame,
+        0.0,
+        RULER_PX,
+        bounds.width,
+        RULER_PX,
+        hex_color(palette.border),
+        1.0,
+    );
+    canvas_line(
+        frame,
+        RULER_PX,
+        0.0,
+        RULER_PX,
+        bounds.height,
+        hex_color(palette.border),
+        1.0,
+    );
+    let step = ruler_step(t.scale);
+    let minor = step / 5.0;
+    // Top ruler: form x ticks. Start one step before the
+    // visible range so labels at the edge still draw.
+    let x_from = ((RULER_PX - t.ox) / t.scale / step).floor() * step;
+    let mut gx = x_from;
+    while t.ox + gx * t.scale < bounds.width {
+        let px = t.ox + gx * t.scale;
+        if px >= RULER_PX {
+            canvas_line(frame, px, RULER_PX - 7.0, px, RULER_PX, tick, 1.0);
+            canvas_text(
+                frame,
+                format!("{}", gx.round() as i32),
+                px + 3.0,
+                RULER_PX / 2.0,
+                9.0,
+                label_colour,
+                alignment::Horizontal::Left,
+            );
+        }
+        // Minor ticks between majors.
+        for m in 1..5 {
+            let mx = t.ox + (gx + minor * m as f32) * t.scale;
+            if mx >= RULER_PX && mx < bounds.width {
+                canvas_line(frame, mx, RULER_PX - 4.0, mx, RULER_PX, tick, 1.0);
+            }
+        }
+        gx += step;
+    }
+    // Left ruler: form y ticks, labels horizontal (small).
+    let y_from = ((RULER_PX - t.oy) / t.scale / step).floor() * step;
+    let mut gy = y_from;
+    while t.oy + gy * t.scale < bounds.height {
+        let py = t.oy + gy * t.scale;
+        if py >= RULER_PX {
+            canvas_line(frame, RULER_PX - 7.0, py, RULER_PX, py, tick, 1.0);
+            canvas_text(
+                frame,
+                format!("{}", gy.round() as i32),
+                RULER_PX / 2.0,
+                py - 6.0,
+                8.0,
+                label_colour,
+                alignment::Horizontal::Center,
+            );
+        }
+        for m in 1..5 {
+            let my = t.oy + (gy + minor * m as f32) * t.scale;
+            if my >= RULER_PX && my < bounds.height {
+                canvas_line(frame, RULER_PX - 4.0, my, RULER_PX, my, tick, 1.0);
+            }
+        }
+        gy += step;
+    }
+}
+
+/// The canvas context menu overlay (Tier 2 Stage 6):
+/// Pluto surface box at the right-click point, clamped
+/// inside the canvas; disabled rows muted (their label
+/// carries the reason, clicking logs it).
+fn draw_canvas_context_menu(data: &FormCanvasData, frame: &mut Frame, bounds: Rectangle) {
+    let Some(menu) = &data.context_menu else {
+        return;
+    };
+    let palette = data.palette;
+    let (x, y, w, h) =
+        context_menu_rect(menu.x, menu.y, bounds.width, bounds.height, menu.rows.len());
+    canvas_fill_rect(frame, x, y, w, h, hex_color(palette.surface));
+    canvas_stroke_rect(frame, x, y, w, h, hex_color(palette.border), 1.0);
+    for (index, row) in menu.rows.iter().enumerate() {
+        let row_y = y + index as f32 * CONTEXT_MENU_ROW_H;
+        if row_y + CONTEXT_MENU_ROW_H > y + h {
+            break;
+        }
+        canvas_text(
+            frame,
+            row.label.clone(),
+            x + 10.0,
+            row_y + CONTEXT_MENU_ROW_H / 2.0,
+            13.0,
+            hex_color(if row.enabled {
+                palette.text
+            } else {
+                palette.muted_text
+            }),
+            alignment::Horizontal::Left,
+        );
     }
 }
 
@@ -3811,6 +4323,25 @@ pub struct App {
     /// Alignment guides shown during drag/resize (Tier 1).
     designer_guides: Vec<Guide>,
     toolbox_pending: Option<ControlKind>,
+    /// Canvas zoom (Tier 2 Stage 6): `None` = Fit (the
+    /// pre-Stage-6 transform exactly), `Some(scale)` =
+    /// absolute scale, 1.0 = 100%. View state only — never
+    /// saved into the form.
+    designer_zoom: Option<f32>,
+    /// Canvas pan offset in canvas pixels, added to the
+    /// centred form origin (middle-drag / Space-drag /
+    /// ruler drag / wheel). Fit resets it.
+    designer_pan: (f32, f32),
+    /// Tab-order number badges on the canvas (Properties >
+    /// Tab order toggle).
+    show_tab_badges: bool,
+    /// Open canvas context menu, if any.
+    context_menu: Option<ContextMenuState>,
+    /// Last toolbox click (kind + when) for double-click
+    /// insert-at-centre detection: buttons have no
+    /// double-click event, so the second press within
+    /// 400 ms of the same kind is the insert.
+    toolbox_last_click: Option<(ControlKind, Instant)>,
     /// Flat-form undo/redo: whole-form snapshots (Mockup
     /// Maker pattern, cap 80), tagged with the form path so
     /// switching forms can never restore another form's
@@ -7485,6 +8016,9 @@ impl App {
             // Escape: an open "+" add menu first (mockup:
             // Escape closes the menu), then completion panel,
             // then Find bar.
+            keyboard::Key::Named(keyboard::key::Named::Escape) if self.context_menu.is_some() => {
+                self.context_menu = None;
+            }
             keyboard::Key::Named(keyboard::key::Named::Escape)
                 if self.designer_add_menu_open || self.file_add_menu_open =>
             {
@@ -7552,6 +8086,26 @@ impl App {
                         }
                     }
                     return Task::none();
+                }
+                // Canvas zoom (Tier 2 Stage 6): Ctrl+=/+
+                // step in, Ctrl+\u{2212} out, Ctrl+0 Fit.
+                // Designer only — the code pane keeps
+                // ViewZoom on the same keys.
+                if self.designer_active != DesignerActive::Flex && !modifiers.alt() {
+                    match (c.as_str(), modifiers.shift()) {
+                        ("=", false) | ("+", true) => {
+                            self.designer_zoom_step(1);
+                            return Task::none();
+                        }
+                        ("-", false) => {
+                            self.designer_zoom_step(-1);
+                            return Task::none();
+                        }
+                        ("0", false) => {
+                            return self.update(Message::DesignerZoomFit);
+                        }
+                        _ => {}
+                    }
                 }
                 // Undo/redo in the designer: flex history on
                 // the Flex tab, flat-form snapshots otherwise.
@@ -8759,6 +9313,96 @@ impl App {
             op(form);
             self.form_dirty = true;
         }
+    }
+
+    /// Place a new control (Tier 2 Stage 6 shared path):
+    /// plain click-place (default size at `x, y`),
+    /// drag-rectangle creation (sized to `rect`), and
+    /// toolbox double-click insert (centred by the caller)
+    /// all land here, so embed-on-drop, selection, one
+    /// undo entry and the visible log cannot drift.
+    /// `probe` is the form point that decides embedding
+    /// (click point / rect centre / insert centre).
+    fn designer_place(
+        &mut self,
+        kind: ControlKind,
+        x: i32,
+        y: i32,
+        rect: Option<(i32, i32, u32, u32)>,
+        probe: (f32, f32),
+        how: &str,
+    ) {
+        let Some(before) = self.form.clone() else {
+            self.log("No form open — open a .form.json from the Project Browser first.");
+            return;
+        };
+        // Placing onto a container embeds the new control
+        // in it (Tabs: selected page); a locked container
+        // refuses and the control lands on the form, with
+        // the reason logged.
+        let target = before
+            .container_at_point(probe.0, probe.1, None)
+            .map(|c| (c.id.clone(), c.name.clone()));
+        let form = self.form.as_mut().unwrap();
+        let control = form.add_control(kind, x, y);
+        let id = control.id.clone();
+        let name = control.name.clone();
+        if let Some((rx, ry, rw, rh)) = rect {
+            form.resize_control(&id, rx, ry, rw, rh);
+        }
+        let size_note = match rect {
+            Some((_, _, rw, rh)) => format!(" sized {rw}\u{d7}{rh}"),
+            None => String::new(),
+        };
+        let mut placed = format!(
+            "Placed {name} ({}){size_note} on the form{how}.",
+            kind.label()
+        );
+        if let Some((parent_id, parent_name)) = target {
+            let page = form
+                .control(&parent_id)
+                .filter(|p| p.kind == ControlKind::Tabs)
+                .map(|p| p.selected_index().unwrap_or(0))
+                .unwrap_or(0);
+            match form.embed(&id, &parent_id, page) {
+                Ok(_) => {
+                    placed = format!(
+                        "Placed {name} ({}){size_note} in {parent_name} — embedded, it moves with {parent_name}{how}.",
+                        kind.label()
+                    );
+                }
+                Err(reason) => {
+                    placed = format!(
+                        "Placed {name} ({}){size_note} on the form (not embedded: {reason}){how}.",
+                        kind.label()
+                    );
+                }
+            }
+        }
+        self.set_selection(Some(id));
+        self.push_form_undo(before);
+        self.toolbox_pending = None;
+        self.log(placed);
+    }
+
+    /// Zoom step from the status bar / Ctrl+= / Ctrl+\u{2212}
+    /// (Tier 2 Stage 6). At the ladder ends the log says
+    /// so instead of a silent nothing.
+    fn designer_zoom_step(&mut self, direction: i32) {
+        let next = zoom_step(self.designer_zoom, direction);
+        if self.designer_zoom == Some(next) {
+            self.log(format!(
+                "Canvas zoom already at {} {}%.",
+                if direction >= 0 { "maximum" } else { "minimum" },
+                (next * 100.0).round() as i32
+            ));
+            return;
+        }
+        self.designer_zoom = Some(next);
+        self.log(format!(
+            "Canvas zoom {}% — Ctrl+wheel zooms at the cursor, wheel/middle-drag/Space-drag pans, Fit resets.",
+            (next * 100.0).round() as i32
+        ));
     }
 
     /// Delete the selection (Delete key / button). Locked
@@ -10190,6 +10834,11 @@ impl Application for App {
             prop_hex_draft: None,
             designer_guides: Vec::new(),
             toolbox_pending: None,
+            designer_zoom: None,
+            designer_pan: (0.0, 0.0),
+            show_tab_badges: false,
+            context_menu: None,
+            toolbox_last_click: None,
             form_undo_stack: Vec::new(),
             form_redo_stack: Vec::new(),
             gesture_before: None,
@@ -10661,6 +11310,17 @@ impl Application for App {
             | Message::PropParentSelected(_)
             | Message::PropTabPageSelected(_)
             | Message::HierarchySelect(_)
+            | Message::DesignerZoomStep(_)
+            | Message::DesignerZoomFit
+            | Message::DesignerZoomSet(..)
+            | Message::DesignerPanTo(..)
+            | Message::CanvasPlaceRect(..)
+            | Message::CanvasPlaceCancelled
+            | Message::CanvasContextMenu(..)
+            | Message::ContextMenuAction(_)
+            | Message::ContextMenuClose
+            | Message::TabOrderMove(..)
+            | Message::TabOrderBadgesToggled(_)
             | Message::FlexSchemaSelected(_)
             | Message::FlexSelect(_)
             | Message::FlexLabelChanged(_)
@@ -10686,6 +11346,22 @@ impl Application for App {
             | Message::RailAi
             | Message::CompletionAccept(_) => self.designer_focused = false,
             _ => {}
+        }
+        // An open canvas context menu closes on any
+        // unrelated interaction (tab switch, toolbox,
+        // Properties edit…); its own messages and live
+        // pan/zoom from the canvas keep it.
+        if self.context_menu.is_some()
+            && !matches!(
+                message,
+                Message::CanvasContextMenu(..)
+                    | Message::ContextMenuAction(_)
+                    | Message::ContextMenuClose
+                    | Message::DesignerPanTo(..)
+                    | Message::DesignerZoomSet(..)
+            )
+        {
+            self.context_menu = None;
         }
         match message {
             Message::Poll => {
@@ -12950,64 +13626,249 @@ impl Application for App {
                 Task::none()
             }
             Message::ToolboxSelected(kind) => {
-                self.toolbox_pending = Some(kind);
-                self.log(format!(
-                    "Placing {} — click the form canvas to place it.",
-                    kind.label()
-                ));
+                // Double-click a toolbox entry (second press
+                // of the same kind within 400 ms — buttons
+                // have no double-click event) inserts at the
+                // form centre with a cascade offset, selected,
+                // one undo entry. A single click arms
+                // click/drag-rect placement as before.
+                let double = self.toolbox_last_click.is_some_and(|(last_kind, when)| {
+                    last_kind == kind && when.elapsed() < Duration::from_millis(400)
+                });
+                self.toolbox_last_click = Some((kind, Instant::now()));
+                if double {
+                    self.toolbox_last_click = None;
+                    if let Some(form) = &self.form {
+                        let (dw, dh) = kind.default_size();
+                        let cascade = (form.controls.len() % 5) as i32 * 20 - 40;
+                        let x = (form.width as i32 - dw as i32) / 2 + cascade;
+                        let y = (form.height as i32 - dh as i32) / 2 + cascade;
+                        let probe = (x as f32 + dw as f32 / 2.0, y as f32 + dh as f32 / 2.0);
+                        self.designer_place(
+                            kind,
+                            x,
+                            y,
+                            None,
+                            probe,
+                            " (double-click insert at form centre)",
+                        );
+                    } else {
+                        self.log(
+                            "No form open — open a .form.json from the Project Browser first.",
+                        );
+                    }
+                } else {
+                    self.toolbox_pending = Some(kind);
+                    self.log(format!(
+                        "Placing {} — click the form canvas to place it, or drag a rectangle to size it. Double-click the toolbox entry to insert at the centre.",
+                        kind.label()
+                    ));
+                }
                 Task::none()
             }
             Message::CanvasPlace(kind, fx, fy) => {
                 // Grid snap (Settings): applied to the
                 // form-space point after the existing
-                // canvas->form conversion; layout.rs drag
-                // math untouched. Edge clamping in
+                // canvas->form conversion. Edge clamping in
                 // add_control still wins at the form edge.
                 let snap = self.settings.designer_grid_snap;
                 let fx = snap_to_grid(fx, snap);
                 let fy = snap_to_grid(fy, snap);
-                if let Some(before) = self.form.clone() {
-                    // Placing onto a container embeds the
-                    // new control in it (Tabs: selected
-                    // page); a locked container refuses and
-                    // the control lands on the form, with
-                    // the reason logged.
-                    let target = before
-                        .container_at_point(fx, fy, None)
-                        .map(|c| (c.id.clone(), c.name.clone()));
-                    let form = self.form.as_mut().unwrap();
-                    let control = form.add_control(kind, fx as i32, fy as i32);
-                    let id = control.id.clone();
-                    let name = control.name.clone();
-                    let mut placed = format!("Placed {name} ({}) on the form.", kind.label());
-                    if let Some((parent_id, parent_name)) = target {
-                        let page = form
-                            .control(&parent_id)
-                            .filter(|p| p.kind == ControlKind::Tabs)
-                            .map(|p| p.selected_index().unwrap_or(0))
-                            .unwrap_or(0);
-                        match form.embed(&id, &parent_id, page) {
-                            Ok(_) => {
-                                placed = format!(
-                                    "Placed {name} ({}) in {parent_name} — embedded, it moves with {parent_name}.",
-                                    kind.label()
-                                );
-                            }
-                            Err(reason) => {
-                                placed = format!(
-                                    "Placed {name} ({}) on the form (not embedded: {reason}).",
-                                    kind.label()
-                                );
-                            }
-                        }
-                    }
-                    self.set_selection(Some(id));
-                    self.push_form_undo(before);
-                    self.toolbox_pending = None;
-                    self.log(placed);
+                self.designer_place(kind, fx as i32, fy as i32, None, (fx, fy), "");
+                Task::none()
+            }
+            Message::CanvasPlaceRect(kind, band) => {
+                // Drag-rectangle creation: snap both edges
+                // (when grid snap is on), minimum size, whole
+                // rect clamped inside the form — pure math in
+                // core `creation_rect`. Embed probe is the
+                // rect centre.
+                if let Some(form) = &self.form {
+                    let rect = creation_rect(
+                        (band.0, band.1),
+                        (band.0 + band.2, band.1 + band.3),
+                        self.settings.designer_grid_snap,
+                        GRID_SPACING,
+                        form.width,
+                        form.height,
+                    );
+                    let probe = (
+                        rect.0 as f32 + rect.2 as f32 / 2.0,
+                        rect.1 as f32 + rect.3 as f32 / 2.0,
+                    );
+                    self.designer_place(kind, rect.0, rect.1, Some(rect), probe, "");
                 } else {
                     self.log("No form open — open a .form.json from the Project Browser first.");
                 }
+                Task::none()
+            }
+            Message::CanvasPlaceCancelled => {
+                if let Some(kind) = self.toolbox_pending {
+                    self.log(format!(
+                        "Placement drag cancelled — still placing {}; click or drag again, Esc disarms.",
+                        kind.label()
+                    ));
+                }
+                Task::none()
+            }
+            Message::DesignerZoomStep(direction) => {
+                self.designer_zoom_step(direction);
+                Task::none()
+            }
+            Message::DesignerZoomFit => {
+                if self.designer_zoom.is_none() && self.designer_pan == (0.0, 0.0) {
+                    self.log("Canvas already fits the form.");
+                } else {
+                    self.designer_zoom = None;
+                    self.designer_pan = (0.0, 0.0);
+                    self.log("Canvas zoom Fit — whole form in view, pan reset.");
+                }
+                Task::none()
+            }
+            Message::DesignerZoomSet(scale, pan) => {
+                self.designer_zoom = Some(rustide_core::layout::clamp_zoom(scale));
+                self.designer_pan = pan;
+                Task::none()
+            }
+            Message::DesignerPanTo(x, y) => {
+                self.designer_pan = (x, y);
+                Task::none()
+            }
+            Message::CanvasContextMenu(target, x, y) => {
+                // Right-clicking a control outside the set
+                // selects it first (standard); right-clicking
+                // a member keeps the multi-selection.
+                if let Some(id) = &target {
+                    if !self.selected_controls.contains(id) {
+                        self.set_selection(Some(id.clone()));
+                    } else {
+                        self.selected_control = Some(id.clone());
+                    }
+                }
+                self.context_menu = Some(ContextMenuState {
+                    x,
+                    y,
+                    target,
+                    events_open: false,
+                    embed_open: false,
+                });
+                Task::none()
+            }
+            Message::ContextMenuClose => {
+                self.context_menu = None;
+                Task::none()
+            }
+            Message::ContextMenuAction(action) => {
+                // Inline expansions keep the menu open;
+                // everything else closes it first, then runs
+                // the same op the buttons/keys run.
+                match action {
+                    CtxAction::ToggleEvents => {
+                        if let Some(menu) = &mut self.context_menu {
+                            menu.events_open = !menu.events_open;
+                        }
+                    }
+                    CtxAction::ToggleEmbed => {
+                        if let Some(menu) = &mut self.context_menu {
+                            menu.embed_open = !menu.embed_open;
+                        }
+                    }
+                    action => {
+                        self.context_menu = None;
+                        match action {
+                            CtxAction::Duplicate => self.designer_duplicate_selected(),
+                            CtxAction::Copy => self.designer_copy_selected(false),
+                            CtxAction::Cut => self.designer_copy_selected(true),
+                            CtxAction::Paste => self.designer_paste_controls(),
+                            CtxAction::Delete => self.designer_delete_selected(),
+                            CtxAction::ZOrder(op) => self.designer_z_order(op),
+                            CtxAction::ToggleLock => self.designer_toggle_lock(),
+                            CtxAction::Event(event) => {
+                                if let Some(id) = self.selected_control.clone() {
+                                    self.open_event_stub_for(&id, &event);
+                                } else {
+                                    self.log("No control selected — right-click one first.");
+                                }
+                            }
+                            CtxAction::EmbedIn(parent) => self.designer_set_parent(Some(parent)),
+                            CtxAction::Unembed => self.designer_set_parent(None),
+                            CtxAction::Properties => {
+                                self.settings.show_properties = true;
+                                match self.selected_control() {
+                                    Some(c) => self.log(format!(
+                                        "Properties: {} ({}) — panel on the right.",
+                                        c.name,
+                                        c.kind.label()
+                                    )),
+                                    None => self.log(
+                                        "Properties panel shown — click a control to edit it.",
+                                    ),
+                                }
+                            }
+                            CtxAction::SelectAll => {
+                                if let Some(form) = &self.form {
+                                    self.selected_controls =
+                                        form.controls.iter().map(|c| c.id.clone()).collect();
+                                    self.selected_control = self.selected_controls.last().cloned();
+                                    self.prop_coalesce = None;
+                                    self.log(format!(
+                                        "Selected all {} controls.",
+                                        self.selected_controls.len()
+                                    ));
+                                }
+                            }
+                            CtxAction::ZoomFit => {
+                                return self.update(Message::DesignerZoomFit);
+                            }
+                            CtxAction::Zoom100 => {
+                                self.designer_zoom = Some(1.0);
+                                self.log("Canvas zoom 100%.");
+                            }
+                            CtxAction::Notice(reason) => self.log(reason),
+                            CtxAction::ToggleEvents | CtxAction::ToggleEmbed => {
+                                unreachable!("handled above")
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::TabOrderMove(id, delta) => {
+                let Some(before) = self.form.clone() else {
+                    return Task::none();
+                };
+                let name = before
+                    .control(&id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                let moved = match &mut self.form {
+                    Some(form) => form.move_tab_order(&id, delta),
+                    None => false,
+                };
+                if moved {
+                    let position = self
+                        .form
+                        .as_ref()
+                        .and_then(|form| form.tab_position(&id))
+                        .unwrap_or(0);
+                    let total = before.tab_order().len();
+                    self.push_form_undo(before);
+                    self.log(format!("Tab order: {name} is now {position} of {total}."));
+                } else {
+                    self.log(format!(
+                        "Tab order: {name} is already {} — nothing moved.",
+                        if delta < 0 { "first" } else { "last" }
+                    ));
+                }
+                Task::none()
+            }
+            Message::TabOrderBadgesToggled(show) => {
+                self.show_tab_badges = show;
+                self.log(if show {
+                    "Tab-order badges on — numbers on the canvas match Properties > Tab order."
+                } else {
+                    "Tab-order badges off."
+                });
                 Task::none()
             }
             Message::CanvasSelect(id) => {
@@ -19072,6 +19933,10 @@ impl App {
                 guides: self.designer_guides.clone(),
                 pending: self.toolbox_pending,
                 palette: self.palette(),
+                zoom: self.designer_zoom,
+                pan: self.designer_pan,
+                tab_badges: self.show_tab_badges,
+                context_menu: self.canvas_context_menu(),
             })
             .width(Length::Fill)
             .height(Length::Fill)
@@ -19138,9 +20003,22 @@ impl App {
                 .spacing(8)
                 .into(),
             );
+            if let Some(scale) = self.designer_zoom {
+                items.push(
+                    widget::text(format!(
+                        "Canvas zoom {}% — wheel pans, Ctrl+wheel zooms at the cursor, Space-drag / middle-drag / ruler-drag pans, Fit in the status bar resets. Right-click a control for its menu.",
+                        (scale * 100.0).round() as i32
+                    ))
+                    .into(),
+                );
+            }
             if let Some(kind) = self.toolbox_pending {
                 items.push(
-                    widget::text(format!("Placing {} — click the canvas.", kind.label())).into(),
+                    widget::text(format!(
+                        "Placing {} — click the canvas, or drag a rectangle to size it.",
+                        kind.label()
+                    ))
+                    .into(),
                 );
             }
         }
@@ -19394,6 +20272,37 @@ impl App {
                 .on_press_maybe(can_redo.then_some(redo_msg))
                 .into(),
         );
+        // Canvas zoom (Tier 2 Stage 6) in the existing
+        // designer status bar: − / % / + / Fit. Ctrl+wheel
+        // zooms at the cursor, wheel/middle-drag/Space-drag
+        // pans, Ctrl+=/−/0 step/reset. Flex untouched.
+        if !flex_active {
+            status_items.push(
+                widget::button::standard("\u{2212}")
+                    .padding([2, 8])
+                    .on_press(Message::DesignerZoomStep(-1))
+                    .into(),
+            );
+            status_items.push(
+                widget::text(match self.designer_zoom {
+                    Some(scale) => format!("{}%", (scale * 100.0).round() as i32),
+                    None => "Fit".to_string(),
+                })
+                .into(),
+            );
+            status_items.push(
+                widget::button::standard("+")
+                    .padding([2, 8])
+                    .on_press(Message::DesignerZoomStep(1))
+                    .into(),
+            );
+            status_items.push(
+                widget::button::standard("Fit")
+                    .padding([2, 8])
+                    .on_press(Message::DesignerZoomFit)
+                    .into(),
+            );
+        }
         status_items.push(widget::text("").width(Length::Fill).into());
         status_items.push(
             widget::text(sync_label)
@@ -20240,6 +21149,294 @@ impl App {
         items
     }
 
+    /// Tab-order editor (Tier 2 Stage 6), in the existing
+    /// Properties scroll below the hierarchy: focusable
+    /// controls in tab order, ↑/↓ to move, click to select,
+    /// optional number badges on the canvas. Default order
+    /// is creation order; the first move materialises
+    /// explicit indices in the form file.
+    fn tab_order_items(&self) -> Vec<Element<'_, Message>> {
+        let mut items: Vec<Element<'_, Message>> = vec![self.caps_head("Tab order")];
+        let Some(form) = &self.form else {
+            items.push(widget::text("Open a form to edit its tab order.").into());
+            return items;
+        };
+        let order = form.tab_order();
+        if order.is_empty() {
+            items.push(
+                widget::text(
+                    "No focusable controls yet — Button, TextBox, CheckBox and friends tab; Label/Panel/Timer do not.",
+                )
+                .into(),
+            );
+            return items;
+        }
+        let selected = self.selection_ids();
+        for (index, id) in order.iter().enumerate() {
+            let Some(c) = form.control(id) else {
+                continue;
+            };
+            let label = format!(
+                "{}. {} \u{b7} {}{}{}",
+                index + 1,
+                c.name,
+                c.kind.label(),
+                if c.locked { " \u{1f512}" } else { "" },
+                if !c.visible {
+                    " \u{25cc} hidden"
+                } else if !c.enabled {
+                    " (disabled)"
+                } else {
+                    ""
+                }
+            );
+            let select: Element<'_, Message> = if selected.contains(id) {
+                widget::button::standard(label)
+                    .on_press(Message::HierarchySelect(id.clone()))
+                    .width(Length::Fill)
+                    .into()
+            } else {
+                widget::button::text(label)
+                    .on_press(Message::HierarchySelect(id.clone()))
+                    .width(Length::Fill)
+                    .into()
+            };
+            items.push(
+                widget::row(vec![
+                    select,
+                    menu_small_button("\u{2191}", Message::TabOrderMove(id.clone(), -1)),
+                    menu_small_button("\u{2193}", Message::TabOrderMove(id.clone(), 1)),
+                ])
+                .spacing(4)
+                .into(),
+            );
+        }
+        items.push(
+            widget::row(vec![
+                widget::checkbox(self.show_tab_badges)
+                    .on_toggle(Message::TabOrderBadgesToggled)
+                    .into(),
+                widget::text("Number badges on canvas").into(),
+            ])
+            .spacing(6)
+            .into(),
+        );
+        items.push(
+            widget::text(
+                "Generated code records this as TAB_ORDER with a NOTE: libcosmic has no tab-index API, so runtime Tab walks the layer stack (z-order) \u{2014} keep z-order matching this order for identical traversal.",
+            )
+            .into(),
+        );
+        items
+    }
+
+    /// Build the canvas context-menu rows from live state
+    /// (Tier 2 Stage 6). `None` when no menu is open.
+    /// Disabled rows carry their reason in the label and
+    /// log it when clicked — never a silent nothing.
+    fn canvas_context_menu(&self) -> Option<CanvasContextMenu> {
+        let menu = self.context_menu.as_ref()?;
+        let row = |label: String, action: CtxAction| CtxRow {
+            label,
+            action,
+            enabled: true,
+        };
+        let disabled = |label: String, reason: String| CtxRow {
+            label,
+            action: CtxAction::Notice(reason),
+            enabled: false,
+        };
+        let mut rows: Vec<CtxRow> = Vec::new();
+        let paste_row = if self.control_clipboard.is_empty() {
+            disabled(
+                "Paste (clipboard empty)".to_string(),
+                "Nothing to paste — copy a control first (Ctrl+C).".to_string(),
+            )
+        } else {
+            row("Paste".to_string(), CtxAction::Paste)
+        };
+        match (&menu.target, &self.form) {
+            (Some(target), Some(form)) => {
+                let primary = form.control(target)?;
+                let set = self.selection_ids();
+                let multi = set.len() > 1;
+                let any_locked = set
+                    .iter()
+                    .any(|id| form.control(id).is_some_and(|c| c.locked));
+                let all_locked = !set.is_empty()
+                    && set
+                        .iter()
+                        .all(|id| form.control(id).is_some_and(|c| c.locked));
+                let hidden_note = if !primary.visible {
+                    " \u{25cc} hidden"
+                } else if !form.is_effectively_visible(target) {
+                    " \u{25cc} not shown"
+                } else {
+                    ""
+                };
+                rows.push(disabled(
+                    format!(
+                        "{}{} \u{b7} {}{}",
+                        primary.name,
+                        if multi {
+                            format!(" (+{} more)", set.len() - 1)
+                        } else {
+                            String::new()
+                        },
+                        primary.kind.label(),
+                        hidden_note
+                    ),
+                    format!(
+                        "{} is the primary of {} selected — Properties edits it.",
+                        primary.name,
+                        set.len()
+                    ),
+                ));
+                rows.push(row("Duplicate".to_string(), CtxAction::Duplicate));
+                rows.push(row("Copy".to_string(), CtxAction::Copy));
+                rows.push(if all_locked {
+                    disabled(
+                        "Cut (locked)".to_string(),
+                        "Locked controls cannot be cut — unlock first (Ctrl+L).".to_string(),
+                    )
+                } else {
+                    row("Cut".to_string(), CtxAction::Cut)
+                });
+                rows.push(paste_row);
+                rows.push(if all_locked {
+                    disabled(
+                        "Delete (locked)".to_string(),
+                        "Locked controls cannot be deleted — unlock first (Ctrl+L).".to_string(),
+                    )
+                } else if any_locked {
+                    row("Delete (locked stay)".to_string(), CtxAction::Delete)
+                } else {
+                    row("Delete".to_string(), CtxAction::Delete)
+                });
+                let z_suffix = if multi { " (primary)" } else { "" };
+                for (label, op) in [
+                    ("Bring to Front", ZOrder::Front),
+                    ("Bring Forward", ZOrder::Forward),
+                    ("Send Backward", ZOrder::Backward),
+                    ("Send to Back", ZOrder::Back),
+                ] {
+                    rows.push(row(format!("{label}{z_suffix}"), CtxAction::ZOrder(op)));
+                }
+                rows.push(row(
+                    if all_locked {
+                        "Unlock".to_string()
+                    } else {
+                        "Lock".to_string()
+                    },
+                    CtxAction::ToggleLock,
+                ));
+                // Events: inline expansion (canvas overlay
+                // has no nested popups; rows indent instead).
+                rows.push(row(
+                    format!(
+                        "Events {}",
+                        if menu.events_open {
+                            "\u{25be}"
+                        } else {
+                            "\u{25b8}"
+                        }
+                    ),
+                    CtxAction::ToggleEvents,
+                ));
+                if menu.events_open {
+                    for event in primary.kind.events() {
+                        let fn_name = codegen::stub_fn_name_for(primary, event);
+                        let exists = self.handler_exists(&fn_name);
+                        rows.push(row(
+                            format!(
+                                "    {} {} — {}",
+                                if exists { "\u{2713}" } else { "+" },
+                                event,
+                                if exists { "handler" } else { "add handler" }
+                            ),
+                            CtxAction::Event(event.to_string()),
+                        ));
+                    }
+                }
+                // Embed / un-embed for the primary.
+                if primary.parent.is_some() {
+                    rows.push(row("Un-embed onto form".to_string(), CtxAction::Unembed));
+                } else if primary.kind.is_non_visual() {
+                    rows.push(disabled(
+                        "Embed (Timer is non-visual)".to_string(),
+                        "A Timer is non-visual and cannot be embedded.".to_string(),
+                    ));
+                } else {
+                    let containers: Vec<&Control> = form
+                        .controls
+                        .iter()
+                        .filter(|c| c.kind.is_container() && c.id != *target)
+                        .collect();
+                    if containers.is_empty() {
+                        rows.push(disabled(
+                            "Embed (no Panel/Frame/Tabs)".to_string(),
+                            "No container to embed into — place a Panel, Frame or Tabs first."
+                                .to_string(),
+                        ));
+                    } else {
+                        rows.push(row(
+                            format!(
+                                "Embed in {}",
+                                if menu.embed_open {
+                                    "\u{25be}"
+                                } else {
+                                    "\u{25b8}"
+                                }
+                            ),
+                            CtxAction::ToggleEmbed,
+                        ));
+                        if menu.embed_open {
+                            for candidate in containers {
+                                let own_child = form.is_descendant_of(&candidate.id, target);
+                                if own_child {
+                                    rows.push(disabled(
+                                        format!(
+                                            "    {} ({}) — own child",
+                                            candidate.name,
+                                            candidate.kind.label()
+                                        ),
+                                        format!(
+                                            "{} is inside {} — a container cannot be embedded into its own child.",
+                                            candidate.name, primary.name
+                                        ),
+                                    ));
+                                } else {
+                                    rows.push(row(
+                                        format!(
+                                            "    {} ({}){}",
+                                            candidate.name,
+                                            candidate.kind.label(),
+                                            if candidate.locked { " \u{1f512}" } else { "" }
+                                        ),
+                                        CtxAction::EmbedIn(candidate.id.clone()),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                rows.push(row("Properties".to_string(), CtxAction::Properties));
+            }
+            _ => {
+                // Empty canvas.
+                rows.push(paste_row);
+                rows.push(row("Select All".to_string(), CtxAction::SelectAll));
+                rows.push(row("Zoom Fit".to_string(), CtxAction::ZoomFit));
+                rows.push(row("Zoom 100%".to_string(), CtxAction::Zoom100));
+            }
+        }
+        Some(CanvasContextMenu {
+            x: menu.x,
+            y: menu.y,
+            rows,
+        })
+    }
+
     /// Menus section (Tier 2 menu editor, 2026-12-15): the
     /// form's menu bar, edited in place at the end of the
     /// Properties scroll — the least invasive home: no
@@ -21019,6 +22216,7 @@ impl App {
             }
         }
         items.extend(self.hierarchy_items());
+        items.extend(self.tab_order_items());
         items.extend(self.menus_section());
         // Right panel: fixed 260px (see `middle_row_widths`),
         // scrolling vertically only. The scrollable and its column
@@ -22041,6 +23239,10 @@ mod tests {
             guides: Vec::new(),
             pending: None,
             palette: ThemeId::PlutoDark.palette(),
+            zoom: None,
+            pan: (0.0, 0.0),
+            tab_badges: false,
+            context_menu: None,
         }
     }
 
@@ -22202,6 +23404,11 @@ mod tests {
             prop_hex_draft: None,
             designer_guides: Vec::new(),
             toolbox_pending: None,
+            designer_zoom: None,
+            designer_pan: (0.0, 0.0),
+            show_tab_badges: false,
+            context_menu: None,
+            toolbox_last_click: None,
             form_undo_stack: Vec::new(),
             form_redo_stack: Vec::new(),
             gesture_before: None,
@@ -24458,9 +25665,15 @@ mod tests {
         let _ = press(&data, &mut state, 10.0, 10.0);
         let (msg, _, _) = release(&data, &mut state).unwrap();
         assert!(matches!(msg, Some(Message::CanvasSelect(None))));
-        // Place mode wins over lasso.
+        // Place mode wins over lasso. Stage 6: press starts
+        // the drag-rect (redraw only), release without
+        // dragging is the click-place at default size;
+        // dragging would release CanvasPlaceRect instead.
         data.pending = Some(ControlKind::Label);
         let (msg, _, _) = press(&data, &mut state, 10.0, 10.0).unwrap();
+        assert!(msg.is_none(), "place press only redraws: {msg:?}");
+        assert!(matches!(state.drag, Some(DragInfo::Place { .. })));
+        let (msg, _, _) = release(&data, &mut state).unwrap();
         assert!(matches!(
             msg,
             Some(Message::CanvasPlace(ControlKind::Label, _, _))
@@ -25455,6 +26668,10 @@ mod tests {
             guides: Vec::new(),
             pending: None,
             palette: ThemeId::PlutoDark.palette(),
+            zoom: None,
+            pan: (0.0, 0.0),
+            tab_badges: false,
+            context_menu: None,
         };
         // Button spans 260..380, Panel clips at 300.
         assert_eq!(data.hit_test(280.0, 150.0).unwrap().name, "Button1");
@@ -25636,5 +26853,278 @@ mod tests {
         build_frame(&mut tree, app.properties_view(260.0));
         build_frame(&mut tree, app.properties_view(260.0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Tier 2 Stage 6: zoom/pan, drag-rect, toolbox
+    // double-click, tab order, context menu ---
+
+    #[test]
+    fn stage6_zoom_step_pan_fit_and_keys() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        assert_eq!(app.designer_zoom, None, "starts at Fit");
+        // + from Fit lands on 100%, then walks the ladder.
+        let _ = app.update(Message::DesignerZoomStep(1));
+        assert_eq!(app.designer_zoom, Some(1.0));
+        let _ = app.update(Message::DesignerZoomStep(1));
+        assert_eq!(app.designer_zoom, Some(1.5));
+        let _ = app.update(Message::DesignerZoomStep(-1));
+        assert_eq!(app.designer_zoom, Some(1.0));
+        // Ctrl+wheel / pan messages land verbatim (clamped).
+        let _ = app.update(Message::DesignerZoomSet(2.0, (-120.0, -60.0)));
+        assert_eq!(app.designer_zoom, Some(2.0));
+        assert_eq!(app.designer_pan, (-120.0, -60.0));
+        let _ = app.update(Message::DesignerPanTo(10.0, 20.0));
+        assert_eq!(app.designer_pan, (10.0, 20.0));
+        // Fit resets zoom and pan; second Fit logs already.
+        let _ = app.update(Message::DesignerZoomFit);
+        assert_eq!(app.designer_zoom, None);
+        assert_eq!(app.designer_pan, (0.0, 0.0));
+        let _ = app.update(Message::DesignerZoomFit);
+        assert!(logged(&app, "already fits"));
+        // Ladder end is a visible log, not a silent nothing.
+        let _ = app.update(Message::DesignerZoomSet(4.0, (0.0, 0.0)));
+        let _ = app.update(Message::DesignerZoomStep(1));
+        assert_eq!(app.designer_zoom, Some(4.0));
+        assert!(logged(&app, "already at maximum 400%"));
+        // Ctrl+= / Ctrl+- / Ctrl+0 in the focused designer.
+        app.designer_focused = true;
+        let ctrl = keyboard::Modifiers::CTRL;
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Character("-".into()),
+            ctrl,
+        );
+        assert_eq!(app.designer_zoom, Some(3.0));
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Character("0".into()),
+            ctrl,
+        );
+        assert_eq!(app.designer_zoom, None);
+        // Designer view (status zoom controls + rulers/menu
+        // canvas data) builds twice without tree trouble.
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.designer_view(DesignerPlacement::Docked));
+        build_frame(&mut tree, app.designer_view(DesignerPlacement::Docked));
+    }
+
+    #[test]
+    fn stage6_drag_rect_creation_and_click_place() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        app.settings.designer_grid_snap = true;
+        // Drag-rect: edges snap to the 20 grid, sized to it.
+        let _ = app.update(Message::ToolboxSelected(ControlKind::Button));
+        let _ = app.update(Message::CanvasPlaceRect(
+            ControlKind::Button,
+            (23.0, 47.0, 100.0, 40.0),
+        ));
+        let c = app.selected_control().unwrap().clone();
+        assert_eq!((c.x, c.y, c.w, c.h), (20, 40, 100, 40));
+        assert!(app.toolbox_pending.is_none(), "disarmed after place");
+        assert!(logged(&app, "sized 100\u{d7}40"));
+        // One undo removes exactly the drag-created control.
+        let _ = app.update(Message::FormUndo);
+        assert!(app.form.as_ref().unwrap().controls.is_empty());
+        let _ = app.update(Message::FormRedo);
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 1);
+        // Drag-rect into a Panel embeds (probe = rect centre).
+        let _ = app.update(Message::CanvasPlace(ControlKind::Panel, 300.0, 200.0));
+        let panel = app.selected_control.clone().unwrap();
+        let _ = app.update(Message::CanvasPlaceRect(
+            ControlKind::Label,
+            (320.0, 220.0, 80.0, 24.0),
+        ));
+        let label = app.selected_control().unwrap().clone();
+        assert_eq!(label.parent.as_deref(), Some(panel.as_str()));
+        assert_eq!((label.w, label.h), (80, 20), "snap rounds height");
+        // Plain click-place keeps the default size.
+        let _ = app.update(Message::CanvasPlace(ControlKind::CheckBox, 40.0, 300.0));
+        let check = app.selected_control().unwrap().clone();
+        assert_eq!((check.w, check.h), ControlKind::CheckBox.default_size());
+    }
+
+    #[test]
+    fn stage6_toolbox_double_click_inserts_at_centre() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        // Single click arms, places nothing.
+        let _ = app.update(Message::ToolboxSelected(ControlKind::Button));
+        assert_eq!(app.toolbox_pending, Some(ControlKind::Button));
+        assert!(app.form.as_ref().unwrap().controls.is_empty());
+        // Second click of the same kind inserts at centre
+        // (cascade -40 for the first control), selected.
+        let _ = app.update(Message::ToolboxSelected(ControlKind::Button));
+        let c = app.selected_control().unwrap().clone();
+        assert_eq!(c.name, "Button1");
+        assert_eq!((c.x, c.y), ((640 - 120) / 2 - 40, (480 - 36) / 2 - 40));
+        assert!(app.toolbox_pending.is_none());
+        assert!(logged(&app, "double-click insert at form centre"));
+        // A third click starts a fresh arm (no triple insert).
+        let _ = app.update(Message::ToolboxSelected(ControlKind::Button));
+        assert_eq!(app.toolbox_pending, Some(ControlKind::Button));
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 1);
+        // Different kind within the window just re-arms.
+        let _ = app.update(Message::ToolboxSelected(ControlKind::Label));
+        assert_eq!(app.toolbox_pending, Some(ControlKind::Label));
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 1);
+        // Undo removes the insert in one entry.
+        let _ = app.update(Message::FormUndo);
+        assert!(app.form.as_ref().unwrap().controls.is_empty());
+    }
+
+    #[test]
+    fn stage6_tab_order_editor_moves_and_badges() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        app.settings.designer_grid_snap = false;
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 10.0, 10.0));
+        let button = app.selected_control.clone().unwrap();
+        let _ = app.update(Message::CanvasPlace(ControlKind::Label, 10.0, 60.0));
+        let _ = app.update(Message::CanvasPlace(ControlKind::TextBox, 10.0, 100.0));
+        let text = app.selected_control.clone().unwrap();
+        // Default creation order, Label excluded.
+        assert_eq!(
+            app.form.as_ref().unwrap().tab_order(),
+            vec![button.clone(), text.clone()]
+        );
+        // Move TextBox first; log + undo entry.
+        let _ = app.update(Message::TabOrderMove(text.clone(), -1));
+        assert_eq!(
+            app.form.as_ref().unwrap().tab_order(),
+            vec![text.clone(), button.clone()]
+        );
+        assert!(logged(&app, "Tab order: TextBox1 is now 1 of 2"));
+        // Already first: visible refusal, no undo entry.
+        let undo_len = app.form_undo_stack.len();
+        let _ = app.update(Message::TabOrderMove(text.clone(), -1));
+        assert!(logged(&app, "already first"));
+        assert_eq!(app.form_undo_stack.len(), undo_len);
+        // Badges toggle + Properties/designer views build.
+        let _ = app.update(Message::TabOrderBadgesToggled(true));
+        assert!(app.show_tab_badges);
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.properties_view(260.0));
+        build_frame(&mut tree, app.properties_view(260.0));
+        build_frame(&mut tree, app.designer_view(DesignerPlacement::Docked));
+        build_frame(&mut tree, app.designer_view(DesignerPlacement::Docked));
+    }
+
+    #[test]
+    fn stage6_context_menu_control_and_empty_canvas() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        app.settings.designer_grid_snap = false;
+        let _ = app.update(Message::CanvasPlace(ControlKind::Panel, 300.0, 200.0));
+        let panel = app.selected_control.clone().unwrap();
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 40.0, 40.0));
+        let button = app.selected_control.clone().unwrap();
+        // Right-click the button: menu opens, rows cover the
+        // spec, Paste disabled with its reason.
+        let _ = app.update(Message::CanvasContextMenu(Some(button.clone()), 50.0, 50.0));
+        assert!(app.context_menu.is_some());
+        let menu = app.canvas_context_menu().unwrap();
+        let labels: Vec<&str> = menu.rows.iter().map(|r| r.label.as_str()).collect();
+        for want in [
+            "Duplicate",
+            "Copy",
+            "Cut",
+            "Paste (clipboard empty)",
+            "Delete",
+            "Bring to Front",
+            "Bring Forward",
+            "Send Backward",
+            "Send to Back",
+            "Lock",
+            "Events \u{25b8}",
+            "Embed in \u{25b8}",
+            "Properties",
+        ] {
+            assert!(labels.contains(&want), "missing {want}: {labels:?}");
+        }
+        // Disabled Paste logs its reason and closes.
+        let _ = app.update(Message::ContextMenuAction(CtxAction::Notice(
+            "Nothing to paste — copy a control first (Ctrl+C).".into(),
+        )));
+        assert!(app.context_menu.is_none());
+        assert!(logged(&app, "Nothing to paste"));
+        // Events expands inline and stays open.
+        let _ = app.update(Message::CanvasContextMenu(Some(button.clone()), 50.0, 50.0));
+        let _ = app.update(Message::ContextMenuAction(CtxAction::ToggleEvents));
+        assert!(app.context_menu.is_some());
+        let menu = app.canvas_context_menu().unwrap();
+        assert!(
+            menu.rows.iter().any(|r| r.label.contains("Click")),
+            "event rows: {:?}",
+            menu.rows.iter().map(|r| &r.label).collect::<Vec<_>>()
+        );
+        // Embed expands, then EmbedIn embeds + closes.
+        let _ = app.update(Message::ContextMenuAction(CtxAction::ToggleEmbed));
+        let _ = app.update(Message::ContextMenuAction(CtxAction::EmbedIn(
+            panel.clone(),
+        )));
+        assert!(app.context_menu.is_none());
+        assert_eq!(
+            app.form
+                .as_ref()
+                .unwrap()
+                .control(&button)
+                .unwrap()
+                .parent
+                .as_deref(),
+            Some(panel.as_str())
+        );
+        // Duplicate via menu, then Lock via menu: Delete row
+        // becomes the locked refusal.
+        let _ = app.update(Message::CanvasContextMenu(Some(button.clone()), 50.0, 50.0));
+        let _ = app.update(Message::ContextMenuAction(CtxAction::Duplicate));
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 3);
+        let copy = app.selected_control.clone().unwrap();
+        let _ = app.update(Message::CanvasContextMenu(Some(copy.clone()), 50.0, 50.0));
+        let _ = app.update(Message::ContextMenuAction(CtxAction::ToggleLock));
+        assert!(app.form.as_ref().unwrap().control(&copy).unwrap().locked);
+        let _ = app.update(Message::CanvasContextMenu(Some(copy.clone()), 50.0, 50.0));
+        let menu = app.canvas_context_menu().unwrap();
+        assert!(menu.rows.iter().any(|r| r.label == "Delete (locked)"));
+        assert!(menu.rows.iter().any(|r| r.label == "Unlock"));
+        // Esc closes (app-level, canvas capture is the other
+        // path); selection survives.
+        app.designer_focused = true;
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Named(keyboard::key::Named::Escape),
+            keyboard::Modifiers::empty(),
+        );
+        assert!(app.context_menu.is_none());
+        assert_eq!(app.selected_control.as_deref(), Some(copy.as_str()));
+        // Empty canvas: Paste/Select All/Zoom rows; Select
+        // All and Zoom 100% run.
+        let _ = app.update(Message::CanvasContextMenu(None, 10.0, 10.0));
+        let menu = app.canvas_context_menu().unwrap();
+        let labels: Vec<&str> = menu.rows.iter().map(|r| r.label.as_str()).collect();
+        assert!(labels.contains(&"Select All"), "{labels:?}");
+        assert!(labels.contains(&"Zoom Fit"), "{labels:?}");
+        assert!(labels.contains(&"Zoom 100%"), "{labels:?}");
+        let _ = app.update(Message::ContextMenuAction(CtxAction::SelectAll));
+        assert_eq!(app.selected_controls.len(), 3);
+        let _ = app.update(Message::CanvasContextMenu(None, 10.0, 10.0));
+        let _ = app.update(Message::ContextMenuAction(CtxAction::Zoom100));
+        assert_eq!(app.designer_zoom, Some(1.0));
+        // Unrelated interaction closes an open menu.
+        let _ = app.update(Message::CanvasContextMenu(None, 10.0, 10.0));
+        assert!(app.context_menu.is_some());
+        let _ = app.update(Message::ToolboxSelected(ControlKind::Label));
+        assert!(app.context_menu.is_none());
+        // Designer view with the menu open builds twice.
+        let _ = app.update(Message::CanvasContextMenu(Some(button), 50.0, 50.0));
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.designer_view(DesignerPlacement::Docked));
+        build_frame(&mut tree, app.designer_view(DesignerPlacement::Docked));
     }
 }
