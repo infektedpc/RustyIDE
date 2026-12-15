@@ -23185,86 +23185,120 @@ impl App {
             // Button rows centred in the blank space
             // underneath the canvas (Erin, 2026-12-15),
             // not left-aligned.
+            let locked = self.selected_control().is_some_and(|c| c.locked);
+            let lock_label = if locked { "Unlock" } else { "Lock" };
             items.push(centred_row(
-                widget::row(vec![
-                    self.designer_menu_item(
-                        "Delete".to_string(),
-                        false,
-                        Some(Message::DeleteSelected),
-                    ),
-                    self.designer_menu_item(
-                        "Duplicate".to_string(),
-                        false,
-                        Some(Message::DuplicateSelected),
-                    ),
-                    self.designer_menu_item("Copy".to_string(), false, Some(Message::CopySelected)),
-                    self.designer_menu_item("Cut".to_string(), false, Some(Message::CutSelected)),
-                    self.designer_menu_item(
-                        "Paste".to_string(),
-                        false,
-                        Some(Message::PasteControls),
-                    ),
-                    self.designer_menu_item(
-                        if self.selected_control().is_some_and(|c| c.locked) {
-                            "Unlock".to_string()
-                        } else {
-                            "Lock".to_string()
-                        },
-                        self.selected_control().is_some_and(|c| c.locked),
-                        Some(Message::ToggleLockSelected),
-                    ),
-                    self.designer_menu_item(
-                        "Generate program → src/bin".to_string(),
-                        false,
-                        Some(Message::GenerateFormProgram),
-                    ),
-                ])
-                .spacing(2),
+                est_menu_row_width(
+                    &[
+                        "Delete",
+                        "Duplicate",
+                        "Copy",
+                        "Cut",
+                        "Paste",
+                        lock_label,
+                        "Generate program → src/bin",
+                    ],
+                    2.0,
+                ),
+                move || {
+                    widget::row(vec![
+                        self.designer_menu_item(
+                            "Delete".to_string(),
+                            false,
+                            Some(Message::DeleteSelected),
+                        ),
+                        self.designer_menu_item(
+                            "Duplicate".to_string(),
+                            false,
+                            Some(Message::DuplicateSelected),
+                        ),
+                        self.designer_menu_item(
+                            "Copy".to_string(),
+                            false,
+                            Some(Message::CopySelected),
+                        ),
+                        self.designer_menu_item(
+                            "Cut".to_string(),
+                            false,
+                            Some(Message::CutSelected),
+                        ),
+                        self.designer_menu_item(
+                            "Paste".to_string(),
+                            false,
+                            Some(Message::PasteControls),
+                        ),
+                        self.designer_menu_item(
+                            lock_label.to_string(),
+                            locked,
+                            Some(Message::ToggleLockSelected),
+                        ),
+                        self.designer_menu_item(
+                            "Generate program → src/bin".to_string(),
+                            false,
+                            Some(Message::GenerateFormProgram),
+                        ),
+                    ])
+                    .spacing(2)
+                },
             ));
             // Z-order row (Tier 1): PageUp/PageDown and
             // Ctrl+PageUp/PageDown do the same from keys.
             items.push(centred_row(
-                widget::row(vec![
-                    nowrap_text("Z-order:").into(),
-                    self.designer_menu_item(
-                        "Front".to_string(),
-                        false,
-                        Some(Message::ZOrderSelected(ZOrder::Front)),
-                    ),
-                    self.designer_menu_item(
-                        "Forward".to_string(),
-                        false,
-                        Some(Message::ZOrderSelected(ZOrder::Forward)),
-                    ),
-                    self.designer_menu_item(
-                        "Backward".to_string(),
-                        false,
-                        Some(Message::ZOrderSelected(ZOrder::Backward)),
-                    ),
-                    self.designer_menu_item(
-                        "Back".to_string(),
-                        false,
-                        Some(Message::ZOrderSelected(ZOrder::Back)),
-                    ),
-                ])
-                .spacing(2),
+                est_menu_row_width(&["Z-order:", "Front", "Forward", "Backward", "Back"], 2.0),
+                move || {
+                    widget::row(vec![
+                        nowrap_text("Z-order:").into(),
+                        self.designer_menu_item(
+                            "Front".to_string(),
+                            false,
+                            Some(Message::ZOrderSelected(ZOrder::Front)),
+                        ),
+                        self.designer_menu_item(
+                            "Forward".to_string(),
+                            false,
+                            Some(Message::ZOrderSelected(ZOrder::Forward)),
+                        ),
+                        self.designer_menu_item(
+                            "Backward".to_string(),
+                            false,
+                            Some(Message::ZOrderSelected(ZOrder::Backward)),
+                        ),
+                        self.designer_menu_item(
+                            "Back".to_string(),
+                            false,
+                            Some(Message::ZOrderSelected(ZOrder::Back)),
+                        ),
+                    ])
+                    .spacing(2)
+                },
             ));
             if let Some(scale) = self.designer_zoom {
-                items.push(centred_row(widget::row(vec![widget::text(format!(
-                        "Canvas zoom {}% — wheel pans, Ctrl+wheel zooms at the cursor, Space-drag / middle-drag / ruler-drag pans, Fit in the status bar resets. Right-click a control for its menu.",
-                        (scale * 100.0).round() as i32
-                    ))
-                    .into()])));
+                let hint = format!(
+                    "Canvas zoom {}% — wheel pans, Ctrl+wheel zooms at the cursor, Space-drag / middle-drag / ruler-drag pans, Fit in the status bar resets. Right-click a control for its menu.",
+                    (scale * 100.0).round() as i32
+                );
+                items.push(centred_row(est_menu_row_width(&[&hint], 2.0), move || {
+                    widget::row(vec![widget::text(hint.clone()).into()])
+                }));
             }
             if let Some(kind) = self.toolbox_pending {
-                items.push(centred_row(widget::row(vec![widget::text(format!(
+                let hint = format!(
                     "Placing {} — click the canvas, or drag a rectangle to size it.",
                     kind.label()
-                ))
-                .into()])));
+                );
+                items.push(centred_row(est_menu_row_width(&[&hint], 2.0), move || {
+                    widget::row(vec![widget::text(hint.clone()).into()])
+                }));
             }
         }
-        widget::column(items).spacing(8).height(Length::Fill).into()
+        // Width Fill so the column spans the whole canvas
+        // column between Toolbox and Properties — the
+        // centred rows centre within that space.
+        widget::column(items)
+            .spacing(8)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     /// The designer tab bar: one pill tab per opened
@@ -23463,37 +23497,13 @@ impl App {
             )
         };
         let palette = self.palette();
-        // Count left, sync right, and the Grid snap / Undo /
-        // Redo / zoom group centred in the blank space
-        // underneath the canvas (Erin, 2026-12-15): spacers
-        // either side of the group.
-        let mut status_items: Vec<Element<'_, Message>> = vec![
-            nowrap_text(count_label).into(),
-            widget::Space::new().width(Length::Fill).into(),
-            // Grid snap toggle where the state already showed
-            // (Mockup Maker has it as a toggle button; the
-            // same setting the View menu and Settings flip).
-            self.designer_menu_item(
-                if self.settings.designer_grid_snap {
-                    "Grid snap on".to_string()
-                } else {
-                    "Grid snap off".to_string()
-                },
-                self.settings.designer_grid_snap,
-                Some(Message::SettingsGridSnapToggled(
-                    !self.settings.designer_grid_snap,
-                )),
-            ),
-        ];
-        // Flex undo/redo (Milestone 3) lives in the status
-        // bar now (Erin, 2026-12-13) so the "+" stays last in
-        // the tab bar. Disabled when the history has nothing
-        // to undo/redo, via on_press_maybe — never a button
-        // that looks real but does nothing. Ctrl+Z/Y still
-        // works when the status bar is hidden in Settings.
         // Undo/redo for whichever designer is showing: flex
         // CommandHistory, or flat-form snapshots (one entry
-        // per move/resize gesture).
+        // per move/resize gesture). Disabled when the
+        // history has nothing to undo/redo, via
+        // on_press_maybe — never a button that looks real
+        // but does nothing. Ctrl+Z/Y still works when the
+        // status bar is hidden in Settings.
         let (can_undo, can_redo, undo_msg, redo_msg) = if flex_active {
             (
                 self.flex_history.can_undo(),
@@ -23509,62 +23519,113 @@ impl App {
                 Message::FormRedo,
             )
         };
-        status_items.push(self.designer_menu_item(
-            "Undo".to_string(),
-            false,
-            can_undo.then_some(undo_msg),
-        ));
-        status_items.push(self.designer_menu_item(
-            "Redo".to_string(),
-            false,
-            can_redo.then_some(redo_msg),
-        ));
-        // Canvas zoom (Tier 2 Stage 6) in the existing
-        // designer status bar: − / % / + / Fit. Ctrl+wheel
-        // zooms at the cursor, wheel/middle-drag/Space-drag
-        // pans, Ctrl+=/−/0 step/reset. Flex untouched.
+        let grid_snap = self.settings.designer_grid_snap;
+        let grid_label = if grid_snap {
+            "Grid snap on"
+        } else {
+            "Grid snap off"
+        };
+        let zoom_label = match self.designer_zoom {
+            Some(scale) => format!("{}%", (scale * 100.0).round() as i32),
+            None => "Fit".to_string(),
+        };
+        let zoom_is_fit = self.designer_zoom.is_none();
+        let mut group_labels: Vec<&str> = vec![grid_label, "Undo", "Redo"];
         if !flex_active {
-            status_items.push(self.designer_menu_item(
-                "\u{2212}".to_string(),
-                false,
-                Some(Message::DesignerZoomStep(-1)),
-            ));
-            status_items.push(
-                nowrap_text(match self.designer_zoom {
-                    Some(scale) => format!("{}%", (scale * 100.0).round() as i32),
-                    None => "Fit".to_string(),
-                })
-                .into(),
-            );
-            status_items.push(self.designer_menu_item(
-                "+".to_string(),
-                false,
-                Some(Message::DesignerZoomStep(1)),
-            ));
-            status_items.push(self.designer_menu_item(
-                "Fit".to_string(),
-                self.designer_zoom.is_none(),
-                Some(Message::DesignerZoomFit),
-            ));
+            group_labels.extend(["\u{2212}", zoom_label.as_str(), "+", "Fit"]);
         }
-        status_items.push(widget::text("").width(Length::Fill).into());
-        status_items.push(
-            nowrap_text(sync_label)
-                .class(cosmic::theme::Text::Color(
-                    if self.flex_codegen_dirty || self.form_dirty {
-                        hex_color(self.palette().highlight)
-                    } else {
-                        hex_color(self.palette().diff_add)
-                    },
-                ))
-                .into(),
-        );
+        // Third under-canvas row (Grid snap / Undo / Redo /
+        // zoom / Fit), centred within the canvas column
+        // like the two rows above it (Erin, 2026-12-15) —
+        // not centred in the whole window, which the old
+        // Fill spacers either side did (count and sync
+        // labels of different widths also threw it off).
+        let group = centred_row(est_menu_row_width(&group_labels, 16.0), move || {
+            let mut items: Vec<Element<'_, Message>> = vec![
+                // Grid snap toggle where the state already
+                // showed (Mockup Maker has it as a toggle
+                // button; the same setting the View menu
+                // and Settings flip).
+                self.designer_menu_item(
+                    grid_label.to_string(),
+                    grid_snap,
+                    Some(Message::SettingsGridSnapToggled(!grid_snap)),
+                ),
+                self.designer_menu_item(
+                    "Undo".to_string(),
+                    false,
+                    can_undo.then(|| undo_msg.clone()),
+                ),
+                self.designer_menu_item(
+                    "Redo".to_string(),
+                    false,
+                    can_redo.then(|| redo_msg.clone()),
+                ),
+            ];
+            // Canvas zoom (Tier 2 Stage 6): \u{2212} / % / + /
+            // Fit. Ctrl+wheel zooms at the cursor,
+            // wheel/middle-drag/Space-drag pans,
+            // Ctrl+=/\u{2212}/0 step/reset. Flex untouched.
+            if !flex_active {
+                items.push(self.designer_menu_item(
+                    "\u{2212}".to_string(),
+                    false,
+                    Some(Message::DesignerZoomStep(-1)),
+                ));
+                items.push(nowrap_text(zoom_label.clone()).into());
+                items.push(self.designer_menu_item(
+                    "+".to_string(),
+                    false,
+                    Some(Message::DesignerZoomStep(1)),
+                ));
+                items.push(self.designer_menu_item(
+                    "Fit".to_string(),
+                    zoom_is_fit,
+                    Some(Message::DesignerZoomFit),
+                ));
+            }
+            widget::row(items).spacing(16)
+        });
+        // Status bar in three sections matching the body
+        // columns above it — count under the Toolbox,
+        // group centred under the canvas, sync under
+        // Properties — so the group's centre is the
+        // canvas column's centre at any window size.
+        // Hidden panels collapse their section to zero,
+        // exactly as the body row above does.
+        let left_section = if self.settings.show_toolbox {
+            left_width
+        } else {
+            0.0
+        };
+        let right_section = if self.settings.show_properties {
+            right_width
+        } else {
+            0.0
+        };
+        let sync_colour = if self.flex_codegen_dirty || self.form_dirty {
+            hex_color(self.palette().highlight)
+        } else {
+            hex_color(self.palette().diff_add)
+        };
         let status = widget::container(
-            widget::row(status_items)
-                .spacing(16)
-                .align_y(cosmic::iced::Alignment::Center),
+            widget::row(vec![
+                widget::container(nowrap_text(count_label))
+                    .padding([0, 0, 0, 6])
+                    .width(Length::Fixed(left_section))
+                    .into(),
+                widget::container(group).width(Length::Fill).into(),
+                widget::container(
+                    nowrap_text(sync_label).class(cosmic::theme::Text::Color(sync_colour)),
+                )
+                .padding([0, 6, 0, 0])
+                .width(Length::Fixed(right_section))
+                .align_x(cosmic::iced::alignment::Horizontal::Right)
+                .into(),
+            ])
+            .align_y(cosmic::iced::Alignment::Center),
         )
-        .padding(6)
+        .padding([6, 0])
         .width(Length::Fill)
         .class(cosmic::theme::Container::custom(move |_theme| {
             designer_status_bar_style(palette)
@@ -23767,9 +23828,14 @@ impl App {
         .into()
     }
 
-    /// The editor gutter: line numbers only (Erin,
-    /// 2026-12-15 — the breakpoint circles column beside
-    /// the line counter is removed). Breakpoint/bookmark
+    /// The editor gutter: line numbers only, INSIDE the
+    /// coding window (Erin, 2026-12-15: "The line number
+    /// column can't be inside the coding window or can
+    /// it?" — it can: one shared editor border/background
+    /// in `code_view`, gutter at its left edge behind a
+    /// subtle divider, no separate outer box; the
+    /// breakpoint circles column beside the line counter
+    /// is removed). Breakpoint/bookmark
     /// state stays visible in the number cell itself: a
     /// breakpoint line's number is red, a bookmarked
     /// line's number is purple with a ⚑, the cursor line
@@ -23826,6 +23892,9 @@ impl App {
             };
             rows.push(number);
         }
+        // No border/background of its own: the shared
+        // coding-window container in `code_view` paints
+        // both, so the gutter reads as inside the editor.
         widget::container(
             widget::scrollable(widget::column(rows).spacing(1))
                 .height(Length::Fill)
@@ -23834,9 +23903,6 @@ impl App {
         .width(Length::Fixed(58.0))
         .height(Length::Fill)
         .padding([8, 4])
-        .class(cosmic::theme::Container::custom(move |_theme| {
-            surface_style(palette, palette.surface, 7.0, true)
-        }))
         .into()
     }
 
@@ -23948,6 +24014,7 @@ impl App {
                     .into(),
             );
         }
+        let palette = self.palette();
         let editor_element: Element<'_, Message> = widget::TextEditor::new(&self.editor)
             .id(WidgetId::new(CODE_EDITOR_ID))
             // Context menu OFF, deliberately: pinned
@@ -23991,12 +24058,43 @@ impl App {
             })
             .padding(8)
             .height(Length::Fill)
+            // Transparent, borderless: the shared
+            // coding-window container below paints the
+            // one border/background for gutter + editor
+            // together (Erin, 2026-12-15), instead of the
+            // editor and gutter each drawing their own box.
+            .style(move |_theme, _status| cosmic::widget::text_editor::Style {
+                background: cosmic::iced::Background::Color(Color::TRANSPARENT),
+                border: cosmic::iced::Border::default(),
+                placeholder: hex_color(palette.muted_text),
+                value: hex_color(palette.text),
+                selection: hex_color_alpha(palette.accent, 0.35),
+            })
             .into();
-        column_items.push(
-            widget::row(vec![self.editor_gutter(), editor_element])
-                .spacing(6)
+        // One coding window: gutter inside the left edge,
+        // subtle divider, then the code — single shared
+        // border/background, no separate gutter box and
+        // no gap between the columns.
+        let gutter_divider: Element<'_, Message> =
+            widget::container(widget::Space::new().width(Length::Fixed(1.0)))
+                .width(Length::Fixed(1.0))
                 .height(Length::Fill)
-                .into(),
+                .class(cosmic::theme::Container::custom(move |_theme| {
+                    surface_style(palette, palette.border, 0.0, false)
+                }))
+                .into();
+        column_items.push(
+            widget::container(
+                widget::row(vec![self.editor_gutter(), gutter_divider, editor_element])
+                    .spacing(0)
+                    .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::theme::Container::custom(move |_theme| {
+                surface_style(palette, palette.surface, 7.0, true)
+            }))
+            .into(),
         );
         // Hover panel (Tier 2 Stage 8): rust-analyzer hover
         // text under the editor, like the completion panel —
@@ -26764,20 +26862,59 @@ fn gutter_number(
 
 /// Pair toolbox items two-across within a group (Erin,
 /// 2026-12-15): consecutive pairs, odd last item alone.
+/// Estimated width of one designer bottom menu item:
+/// [6, 6] padding + outline + ~8px per character at the
+/// default text size. Deliberately a touch generous so
+/// the centred layout is only chosen when the row truly
+/// fits (same estimation approach as the tab overflow).
+fn est_menu_item_width(label: &str) -> f32 {
+    15.0 + label.chars().count() as f32 * 8.0
+}
+
+/// Estimated width of a designer bottom row: its menu
+/// items (plus any plain labels, counted the same way)
+/// and the 2px spacing between them.
+fn est_menu_row_width(labels: &[&str], spacing: f32) -> f32 {
+    labels.iter().map(|l| est_menu_item_width(l)).sum::<f32>()
+        + labels.len().saturating_sub(1) as f32 * spacing
+}
+
+/// Does a centred row fit its column? Pure, unit-tested.
+fn centred_row_fits(est_width: f32, available: f32) -> bool {
+    est_width <= available
+}
+
 /// A row centred horizontally in the space under the
-/// canvas (Erin, 2026-12-15): full-width container,
-/// row hugging its content in the middle.
-fn centred_row<'a>(row: widget::Row<'a, Message, cosmic::Theme>) -> Element<'a, Message> {
-    // Centred when it fits; when the centre column is
-    // narrower than the row, scroll horizontally (thin
-    // bar, only on overflow) instead of squeezing labels
-    // into wrapping/clipping (Erin photo, 2026-12-15).
-    widget::scrollable(
-        widget::container(row.width(Length::Shrink))
-            .width(Length::Fill)
-            .align_x(cosmic::iced::alignment::Horizontal::Center),
-    )
-    .direction(thin_h_scrollbar())
+/// canvas (Erin, 2026-12-15): "Should still be centered
+/// to fit under or on the canvas at the bottom."
+///
+/// The previous version wrapped a full-width centred
+/// container in a horizontal scrollable — but a
+/// horizontal scrollable lays its content out with
+/// unbounded width, so the container collapsed to the
+/// row's own width, centring had no space to work in,
+/// and the rows sat left-aligned (Erin photo,
+/// 2026-12-15). Now the available column width decides:
+/// fits → centred container spanning the column;
+/// genuine overflow → horizontal scroll (thin bar)
+/// instead of squeezing labels into wrapping/clipping.
+fn centred_row<'a>(
+    est_width: f32,
+    build: impl Fn() -> widget::Row<'a, Message, cosmic::Theme> + 'a,
+) -> Element<'a, Message> {
+    widget::responsive(move |size| {
+        if centred_row_fits(est_width, size.width) {
+            widget::container(build().width(Length::Shrink))
+                .width(Length::Fill)
+                .align_x(cosmic::iced::alignment::Horizontal::Center)
+                .into()
+        } else {
+            widget::scrollable(build())
+                .direction(thin_h_scrollbar())
+                .width(Length::Fill)
+                .into()
+        }
+    })
     .width(Length::Fill)
     .into()
 }
@@ -27143,8 +27280,54 @@ mod tests {
             .collect();
         assert_eq!(paired, ControlKind::ALL.to_vec());
         // Centred under-canvas row spans its space.
-        let row = centred_row(widget::row(vec![widget::text("Delete").into()]));
+        let row = centred_row(est_menu_row_width(&["Delete"], 2.0), || {
+            widget::row(vec![widget::text("Delete").into()])
+        });
         assert_eq!(row.as_widget().size().width, Length::Fill);
+    }
+
+    #[test]
+    fn centred_rows_centre_when_they_fit_scroll_on_overflow() {
+        // Erin, 2026-12-15: rows centred under the canvas;
+        // the scroll wrapper must only take over on
+        // genuine overflow (it broke centring when it
+        // wrapped the centred container unconditionally).
+        let delete_row = est_menu_row_width(
+            &[
+                "Delete",
+                "Duplicate",
+                "Copy",
+                "Cut",
+                "Paste",
+                "Lock",
+                "Generate program → src/bin",
+            ],
+            2.0,
+        );
+        let zorder_row =
+            est_menu_row_width(&["Z-order:", "Front", "Forward", "Backward", "Back"], 2.0);
+        let status_row = est_menu_row_width(
+            &["Grid snap off", "Undo", "Redo", "−", "Fit", "+", "Fit"],
+            16.0,
+        );
+        // A typical canvas column (window minus Toolbox
+        // and Properties) fits all three rows centred.
+        for est in [delete_row, zorder_row, status_row] {
+            assert!(centred_row_fits(est, 660.0), "est {est} should fit 660");
+        }
+        // Exact fit centres; a pixel narrower scrolls.
+        assert!(centred_row_fits(delete_row, delete_row));
+        assert!(!centred_row_fits(delete_row, delete_row - 1.0));
+        // Narrow column: the wide row scrolls, the short
+        // Z-order row still centres.
+        assert!(!centred_row_fits(delete_row, 360.0));
+        assert!(centred_row_fits(zorder_row, 360.0));
+        // Estimates grow with label length and spacing.
+        assert!(est_menu_item_width("Duplicate") > est_menu_item_width("Cut"));
+        assert!(
+            est_menu_row_width(&["Undo", "Redo"], 16.0)
+                > est_menu_row_width(&["Undo", "Redo"], 2.0)
+        );
     }
 
     fn sample_form() -> Form {
