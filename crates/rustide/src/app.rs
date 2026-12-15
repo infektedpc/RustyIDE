@@ -214,6 +214,18 @@ fn nowrap_text<'a>(
         .width(Length::Shrink)
 }
 
+/// Right inset for a dialog's scrollable column (Settings,
+/// Project Properties). libcosmic's vertical scrollbar floats
+/// over the content's right edge (8px default, no layout
+/// space), so a plain 4px column padding left the Settings
+/// toggle switches' right edge clipped under it (Erin photo,
+/// 2026-12-15). 16px clears the scrollbar with an 8px gap;
+/// the same inset keeps sliders, text inputs and Fill
+/// buttons off the edge too. Dialog action buttons (Close /
+/// Save) sit outside the scrollable and were never clipped.
+const DIALOG_SCROLL_RIGHT_INSET: u16 = 16;
+const _: () = assert!(DIALOG_SCROLL_RIGHT_INSET >= 16);
+
 /// Thin horizontal scrollbar for the tab / status rows: it
 /// only appears when the row actually overflows, floats over
 /// the row's bottom edge (no layout space, so placement and
@@ -18729,7 +18741,10 @@ impl App {
                 widget::scrollable(
                     widget::column(items)
                         .spacing(6)
-                        .padding(4)
+                        // Right inset clears the overlay
+                        // scrollbar so toggles/slider/inputs
+                        // are never clipped (see const).
+                        .padding([4, DIALOG_SCROLL_RIGHT_INSET, 4, 4])
                         .width(Length::Fill),
                 )
                 .height(Length::Fixed(560.0))
@@ -19365,7 +19380,7 @@ impl App {
                 widget::scrollable(
                     widget::column(items)
                         .spacing(6)
-                        .padding(4)
+                        .padding([4, DIALOG_SCROLL_RIGHT_INSET, 4, 4])
                         .width(Length::Fill),
                 )
                 .height(Length::Fixed(560.0))
