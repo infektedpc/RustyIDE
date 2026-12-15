@@ -214,34 +214,6 @@ fn nowrap_text<'a>(
         .width(Length::Shrink)
 }
 
-/// Standard button whose label never wraps (Erin photo,
-/// 2026-12-15): `button::standard`'s wrapping label broke
-/// "Generate program → src/bin" onto two clipped lines
-/// when its centred row was squeezed. Same Standard class
-/// and roughly the builder's metrics ([6, 16] padding
-/// keeps the 32px height), label at natural width; rows
-/// hosting these scroll instead of squeezing.
-fn nowrap_standard_button<'a>(
-    label: impl Into<std::borrow::Cow<'a, str>> + 'a,
-) -> widget::button::Button<'a, Message> {
-    widget::button::custom(nowrap_text(label))
-        .class(cosmic::theme::Button::Standard)
-        .padding([6, 16])
-        .width(Length::Shrink)
-}
-
-/// Text button whose label never wraps — same fix as
-/// `nowrap_standard_button`, Text class, for the editor
-/// status row (Definition/Hover/Rename/…).
-fn nowrap_text_button<'a>(
-    label: impl Into<std::borrow::Cow<'a, str>> + 'a,
-) -> widget::button::Button<'a, Message> {
-    widget::button::custom(nowrap_text(label))
-        .class(cosmic::theme::Button::Text)
-        .padding([6, 16])
-        .width(Length::Shrink)
-}
-
 /// Thin horizontal scrollbar for the tab / status rows: it
 /// only appears when the row actually overflows, floats over
 /// the row's bottom edge (no layout space, so placement and
@@ -1175,7 +1147,7 @@ impl Default for AiPanelState {
     }
 }
 
-/// One File/Edit/View menu entry's action (menu round). The
+/// One File/Edit/Code/View menu entry's action (menu round). The
 /// native libcosmic menu widget (`widget::menu`, present in
 /// the pinned rev) needs a `MenuAction` type separate from
 /// `Message`; each variant maps to the message that does the
@@ -1539,7 +1511,7 @@ pub enum Message {
     BookmarkRemove(usize),
     /// Gutter click (1-based line): jump the cursor to
     /// the line. Breakpoint/bookmark toggles are F9 /
-    /// Ctrl+F2 and the buttons under the editor — the
+    /// Ctrl+F2 and Code > Toggle Bookmark — the
     /// circles column is gone (Erin, 2026-12-15).
     GutterJump(usize),
     LspDefinition,
@@ -3614,7 +3586,9 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
         }
         // Directional resize cursors over the selected
         // control's handles (libcosmic/iced supports them:
-        // ew/ns/nesw/nwse), crosshair elsewhere as before.
+        // ew/ns/nesw/nwse); Move over a control (drag moves
+        // it — never not-allowed, Erin 2026-12-15);
+        // crosshair on empty canvas / while placing.
         if self.pending.is_none() {
             if let Some(pos) = cursor.position_in(bounds) {
                 let (fx, fy) = self.to_form(bounds, pos);
@@ -3632,17 +3606,25 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                         }
                     };
                 }
+                if self.hit_test(fx, fy).is_some() {
+                    return mouse::Interaction::Move;
+                }
             }
         }
         mouse::Interaction::Crosshair
     }
 }
 
-/// Paint the form + controls + selection chrome, clipped
-/// to the canvas bounds by the caller. `t` is the zoom/pan
-/// transform; the form rect is unclipped so the title
-/// strip, grid and guides stay glued to the form when it
-/// extends past the canvas at zoom > Fit.
+/// Paint the form + controls + selection chrome. Every
+/// rect/dot/text is clipped to the canvas bounds HERE, in
+/// plain arithmetic — not only by the caller's `with_clip`:
+/// the pinned wgpu geometry `paste` extends meshes and text
+/// unclipped, so after un-maximising the dot grid and title
+/// strip painted over Properties and the bottom rows
+/// (Erin photo, 2026-12-15). `t` is the zoom/pan transform;
+/// title strip, grid and guides stay glued to the form when
+/// it extends past the canvas at zoom > Fit, but never
+/// paint outside the bounds.
 fn draw_form_canvas(
     data: &FormCanvasData,
     frame: &mut Frame,
@@ -3652,6 +3634,11 @@ fn draw_form_canvas(
 ) {
     let (fx, fy, fw, fh) = form_rect(t, data.form.width as f32, data.form.height as f32);
     let scale = t.scale;
+    // The part of the form actually inside the canvas.
+    let Some((vx, vy, vw, vh)) = clip_rect_to_bounds((fx, fy, fw, fh), bounds.width, bounds.height)
+    else {
+        return;
+    };
     // Drop shadow behind the form, so it reads as a real window.
     // Clipped to the bounds like everything else: the +4 offset
     // must never push it over a neighbouring panel.
@@ -3667,7 +3654,7 @@ fn draw_form_canvas(
     // Joel's #2E2E2E base; Pluto Light: near-white with
     // dark grid/name tags, never white-on-off-white).
     frame.fill(
-        &Path::rectangle(Point::new(fx, fy), Size::new(fw, fh)),
+        &Path::rectangle(Point::new(vx, vy), Size::new(vw, vh)),
         Fill::from(hex_color(if data.form.bg.trim().is_empty() {
             data.palette.canvas_background
         } else {
@@ -3683,8 +3670,16 @@ fn draw_form_canvas(
         let step = GRID_SPACING * scale;
         let mut gy = fy + step;
         while gy < fy + fh {
+            if gy < vy || gy > vy + vh {
+                gy += step;
+                continue;
+            }
             let mut gx = fx + step;
             while gx < fx + fw {
+                if gx < vx || gx > vx + vw {
+                    gx += step;
+                    continue;
+                }
                 frame.fill(
                     &Path::circle(Point::new(gx, gy), (1.2 * scale).max(0.8)),
                     Fill::from(hex_color_alpha(
@@ -3701,10 +3696,14 @@ fn draw_form_canvas(
     // control placed at the top of the form still paints over it).
     if scale >= 0.4 {
         let bar_h = (22.0 * scale).max(10.0);
-        frame.fill(
-            &Path::rectangle(Point::new(fx, fy), Size::new(fw, bar_h)),
-            Fill::from(hex_color(data.palette.canvas_title_background)),
-        );
+        if let Some((tx, ty, tw, th)) =
+            clip_rect_to_bounds((fx, fy, fw, bar_h), bounds.width, bounds.height)
+        {
+            frame.fill(
+                &Path::rectangle(Point::new(tx, ty), Size::new(tw, th)),
+                Fill::from(hex_color(data.palette.canvas_title_background)),
+            );
+        }
         frame.fill_text(Text {
             content: data.form.display_title().to_string(),
             position: Point::new(fx + 8.0 * scale, fy + bar_h / 2.0),
@@ -3723,10 +3722,14 @@ fn draw_form_canvas(
         // past the form edge are clipped by stopping.
         if !data.form.menus.is_empty() {
             let menu_y = fy + bar_h;
-            frame.fill(
-                &Path::rectangle(Point::new(fx, menu_y), Size::new(fw, bar_h)),
-                Fill::from(hex_color(data.palette.hover)),
-            );
+            if let Some((tx, ty, tw, th)) =
+                clip_rect_to_bounds((fx, menu_y, fw, bar_h), bounds.width, bounds.height)
+            {
+                frame.fill(
+                    &Path::rectangle(Point::new(tx, ty), Size::new(tw, th)),
+                    Fill::from(hex_color(data.palette.hover)),
+                );
+            }
             let text_size = (12.0 * scale).max(7.0);
             let mut mx = fx + 8.0 * scale;
             for menu in &data.form.menus {
@@ -3736,7 +3739,7 @@ fn draw_form_canvas(
                     menu.label.clone()
                 };
                 let advance = label.chars().count() as f32 * text_size * 0.62 + 18.0 * scale;
-                if mx + advance > fx + fw {
+                if mx + advance > fx + fw || mx + advance > vx + vw {
                     break;
                 }
                 frame.fill_text(Text {
@@ -3754,7 +3757,7 @@ fn draw_form_canvas(
     }
     // Form border.
     frame.stroke(
-        &Path::rectangle(Point::new(fx, fy), Size::new(fw, fh)),
+        &Path::rectangle(Point::new(vx, vy), Size::new(vw, vh)),
         Stroke::default()
             .with_color(hex_color(data.palette.canvas_border))
             .with_width(1.0),
@@ -3779,6 +3782,11 @@ fn draw_form_canvas(
             clip.2 as f32,
             clip.3 as f32,
         );
+        let Some((cx, cy, cw, ch)) =
+            clip_rect_to_bounds((cx, cy, cw, ch), bounds.width, bounds.height)
+        else {
+            continue;
+        };
         frame.with_clip(
             Rectangle::new(Point::new(cx, cy), Size::new(cw, ch)),
             |frame| {
@@ -3804,10 +3812,14 @@ fn draw_form_canvas(
         let colour = hex_color(data.palette.highlight);
         if guide.vertical {
             let gx = t.ox + guide.position * scale;
-            canvas_line(frame, gx, fy, gx, fy + fh, colour, 1.5);
+            if gx >= vx && gx <= vx + vw {
+                canvas_line(frame, gx, vy, gx, vy + vh, colour, 1.5);
+            }
         } else {
             let gy = t.oy + guide.position * scale;
-            canvas_line(frame, fx, gy, fx + fw, gy, colour, 1.5);
+            if gy >= vy && gy <= vy + vh {
+                canvas_line(frame, vx, gy, vx + vw, gy, colour, 1.5);
+            }
         }
     }
     // Lock indicators (Tier 1): padlock at the top-right
@@ -3849,7 +3861,7 @@ fn draw_form_canvas(
                     rect.2 as f32,
                     rect.3 as f32,
                 ),
-                (fx, fy, fw, fh),
+                (vx, vy, vw, vh),
             ) {
                 canvas_stroke_rect(
                     frame,
@@ -3869,7 +3881,7 @@ fn draw_form_canvas(
         let band = lasso_rect(*start, *current);
         if let Some((x, y, w, h)) = clamp_rect_to(
             control_rect(t, band.0, band.1, band.2, band.3),
-            (fx, fy, fw, fh),
+            (vx, vy, vw, vh),
         ) {
             canvas_fill_rect(
                 frame,
@@ -4055,7 +4067,7 @@ fn draw_form_canvas(
         if band.2 >= 4.0 || band.3 >= 4.0 {
             if let Some((x, y, w, h)) = clamp_rect_to(
                 control_rect(t, band.0, band.1, band.2, band.3),
-                (fx, fy, fw, fh),
+                (vx, vy, vw, vh),
             ) {
                 canvas_fill_rect(
                     frame,
@@ -4091,6 +4103,13 @@ fn draw_form_canvas(
                     clip.2 as f32,
                     clip.3 as f32,
                 );
+                if x + 9.0 < 0.0
+                    || y + 9.0 < 0.0
+                    || x + 9.0 > bounds.width
+                    || y + 9.0 > bounds.height
+                {
+                    continue;
+                }
                 frame.fill(
                     &Path::circle(Point::new(x + 9.0, y + 9.0), 9.0),
                     Fill::from(hex_color(data.palette.accent)),
@@ -10044,7 +10063,7 @@ impl App {
         }
     }
 
-    /// F12 in the code pane / Edit > Go to Definition.
+    /// F12 in the code pane / Code > Go to Definition.
     fn lsp_definition(&mut self) {
         if let Some(blocker) = self.lsp_action_blocker("Go to definition") {
             self.editor_notice_log(blocker);
@@ -10054,7 +10073,7 @@ impl App {
         self.lsp_editor_request(LspPending::Definition);
     }
 
-    /// Hover button / Ctrl+Alt+H / Edit > Hover.
+    /// Ctrl+Alt+H / Code > Hover.
     fn lsp_hover(&mut self) {
         if let Some(blocker) = self.lsp_action_blocker("Hover") {
             self.hover_text = Some(blocker.clone());
@@ -10064,7 +10083,7 @@ impl App {
         self.lsp_editor_request(LspPending::Hover);
     }
 
-    /// Edit > Rename Symbol / Ctrl+Alt+R: open the dialog
+    /// Code > Rename… / Ctrl+Alt+R: open the dialog
     /// prefilled with the word at the cursor. Unavailable
     /// server = visible reason, no dead dialog.
     fn rename_open(&mut self) -> Task<Message> {
@@ -12088,7 +12107,7 @@ impl App {
         self.code_pane_visible()
     }
 
-    /// File/Edit/View dropdowns. Every item is real; disabled
+    /// File/Edit/Code/View dropdowns. Every item is real; disabled
     /// items are dimmed by the menu widget (no dead entries),
     /// toggles carry checkmarks from live state, and View
     /// toggles send the same messages as Settings (one source
@@ -12162,22 +12181,30 @@ impl App {
                 self.project.is_some(),
             ),
             menu::Item::Divider,
+            entry("Next Bookmark (F2)", MenuAction::NextBookmark, editor),
+        ];
+
+        // Code menu (Erin, 2026-12-15): the editor actions
+        // that used to sit as buttons on the editor status
+        // row live in the top menus instead. Same
+        // MenuActions/handlers and shortcut labels; enabled
+        // exactly when the editor is visible with a file.
+        let code_items = vec![
             entry("Go to Definition (F12)", MenuAction::GoToDefinition, editor),
             entry("Hover", MenuAction::Hover, editor),
-            entry("Rename Symbol…", MenuAction::RenameSymbol, editor),
-            entry("Format Document", MenuAction::FormatDocument, editor),
+            entry("Rename…", MenuAction::RenameSymbol, editor),
+            entry("Format", MenuAction::FormatDocument, editor),
             menu::Item::Divider,
-            entry(
-                "Toggle Breakpoint (F9)",
-                MenuAction::ToggleBreakpoint,
-                editor,
-            ),
             entry(
                 "Toggle Bookmark (Ctrl+F2)",
                 MenuAction::ToggleBookmark,
                 editor,
             ),
-            entry("Next Bookmark (F2)", MenuAction::NextBookmark, editor),
+            entry(
+                "Toggle Breakpoint (F9)",
+                MenuAction::ToggleBreakpoint,
+                editor,
+            ),
         ];
 
         let settings = &self.settings;
@@ -12289,7 +12316,8 @@ impl App {
         menu::bar(vec![
             root(roots[0], file_items),
             root(roots[1], edit_items),
-            root(roots[2], view_items),
+            root(roots[2], code_items),
+            root(roots[3], view_items),
         ])
         .item_height(ItemHeight::Dynamic(36))
         .item_width(ItemWidth::Uniform(260))
@@ -13250,7 +13278,7 @@ impl Application for App {
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
         // Interface mockup titlebar (menu round): the mockup's
-        // plain File/Edit/View labels are real dropdowns now —
+        // plain File/Edit/Code/View labels are real dropdowns now —
         // native libcosmic menu widget, mockup add-menu card
         // proportions (260px, 36px rows). The old New/Open/
         // Save header buttons are gone: those actions live in
@@ -13293,7 +13321,7 @@ impl Application for App {
     /// 2026-12-15, annotated photo): tabs from opening code
     /// live in a strip across the top of the coding window
     /// (`code_tabs_strip`), where the breadcrumb row was.
-    /// The title bar keeps RustyIDE + File/Edit/View left
+    /// The title bar keeps RustyIDE + File/Edit/Code/View left
     /// and Build/Debug/Package/Designer/Run right. Designer
     /// form tabs stay in the designer title bar.
     fn header_center(&self) -> Vec<Element<'_, Self::Message>> {
@@ -23221,6 +23249,14 @@ impl App {
             .into(),
             None => widget::text("No form open — open a .form.json from the Project Browser, or create a Graphical project.").into(),
         };
+        // Clip the canvas to its column: geometry must never
+        // paint over Toolbox/Properties/bottom rows at any
+        // window size (Erin un-maximise photo, 2026-12-15).
+        let canvas: Element<'_, Message> = widget::container(canvas)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
+            .into();
         let mut items: Vec<Element<'_, Message>> = vec![canvas];
         if self.form.is_some() {
             // Buttons on one row, the "Placing …" hint on its own
@@ -23885,8 +23921,9 @@ impl App {
     /// breakpoint line's number is red, a bookmarked
     /// line's number is purple with a ⚑, the cursor line
     /// is accent (breakpoint/bookmark colour wins over
-    /// cursor). F9 / Ctrl+F2 and the buttons under the
-    /// editor still toggle them; clicking a number jumps
+    /// cursor). F9 / Ctrl+F2 and Code > Toggle
+    /// Breakpoint/Bookmark still toggle them; clicking
+    /// a number jumps
     /// the cursor there. The pinned TextEditor exposes no
     /// line numbers and no scroll offset, so the gutter
     /// cannot pixel-align with the editor's own scrolling:
@@ -24265,42 +24302,15 @@ impl App {
                     .into(),
             );
         }
-        // No-wrap status + buttons (Erin photo,
-        // 2026-12-15): the status used to be Fill width
-        // squeezed by the buttons into a word-per-line
-        // stack. Now natural widths, spacer keeps buttons
-        // right, row scrolls instead of squeezing.
+        // Status only, single line at the left (Erin,
+        // 2026-12-15): Definition/Hover/Rename/Format/
+        // Bookmark/Breakpoint buttons removed from this
+        // row — they live in the top Code menu now.
         column_items.push(
-            widget::scrollable(
-                widget::row(vec![
-                    nowrap_text(status).into(),
-                    widget::Space::new().width(Length::Fill).into(),
-                    nowrap_text_button("Definition (F12)")
-                        .on_press(Message::LspDefinition)
-                        .into(),
-                    nowrap_text_button("Hover")
-                        .on_press(Message::LspHover)
-                        .into(),
-                    nowrap_text_button("Rename…")
-                        .on_press(Message::RenameOpen)
-                        .into(),
-                    nowrap_text_button("Format")
-                        .on_press(Message::FormatDocument)
-                        .into(),
-                    nowrap_text_button("Bookmark (Ctrl+F2)")
-                        .on_press(Message::BookmarkToggle)
-                        .into(),
-                    nowrap_standard_button("Breakpoint (F9)")
-                        .on_press(Message::AddBreakpoint)
-                        .into(),
-                ])
-                .spacing(8)
+            widget::row(vec![nowrap_text(status).into()])
                 .align_y(cosmic::iced::Alignment::Center)
-                .width(Length::Fill),
-            )
-            .direction(thin_h_scrollbar())
-            .width(Length::Fill)
-            .into(),
+                .width(Length::Fill)
+                .into(),
         );
         if let Some(notice) = &self.editor_notice {
             column_items.push(widget::text(notice.clone()).into());
@@ -24319,8 +24329,8 @@ impl App {
 
     /// Menu roots in header_start, in mockup order. New/Open/
     /// Save header buttons retired into the File menu.
-    fn header_menu_roots() -> [&'static str; 3] {
-        ["File", "Edit", "View"]
+    fn header_menu_roots() -> [&'static str; 4] {
+        ["File", "Edit", "Code", "View"]
     }
 
     /// Header-end buttons before the Run/Stop toggle. There
@@ -27192,13 +27202,13 @@ mod tests {
 
     #[test]
     fn header_shows_rustyide_exactly_once_on_the_left() {
-        // Menu round: File/Edit/View dropdowns replace the
+        // Menu round: File/Edit/Code/View dropdowns replace the
         // New/Open/Save buttons; header end is Build/Debug/
         // Package/Designer + the one Run/Stop toggle. No
         // separate Stop control exists in either list, and
         // the centre title stays empty (single "RustyIDE").
         assert!(App::HEADER_TITLE.is_empty());
-        assert_eq!(App::header_menu_roots(), ["File", "Edit", "View"]);
+        assert_eq!(App::header_menu_roots(), ["File", "Edit", "Code", "View"]);
         let end: Vec<&str> = App::header_end_items()
             .iter()
             .map(|(label, _)| *label)
@@ -29889,7 +29899,7 @@ mod tests {
         assert!(bad.is_empty(), "stateless-state nodes after diff: {bad:?}");
     }
 
-    // --- Menu round: File/Edit/View, wizard, Find, Run/Stop ---
+    // --- Menu round: File/Edit/Code/View, wizard, Find, Run/Stop ---
 
     #[test]
     fn menu_actions_map_to_real_messages() {
@@ -29908,6 +29918,29 @@ mod tests {
         ));
         assert!(matches!(MenuAction::Quit.message(), Message::Quit));
         assert!(matches!(MenuAction::Find.message(), Message::FindOpen));
+        // Code menu (Erin, 2026-12-15): the six former
+        // editor-status-row buttons, same handlers.
+        assert!(matches!(
+            MenuAction::GoToDefinition.message(),
+            Message::LspDefinition
+        ));
+        assert!(matches!(MenuAction::Hover.message(), Message::LspHover));
+        assert!(matches!(
+            MenuAction::RenameSymbol.message(),
+            Message::RenameOpen
+        ));
+        assert!(matches!(
+            MenuAction::FormatDocument.message(),
+            Message::FormatDocument
+        ));
+        assert!(matches!(
+            MenuAction::ToggleBookmark.message(),
+            Message::BookmarkToggle
+        ));
+        assert!(matches!(
+            MenuAction::ToggleBreakpoint.message(),
+            Message::AddBreakpoint
+        ));
         // View toggles carry the negated current value into
         // the same Settings messages the dialog sends.
         assert!(matches!(

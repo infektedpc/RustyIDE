@@ -162,11 +162,15 @@ pub fn zoom_step(current: Option<f32>, direction: i32) -> f32 {
 }
 
 /// The canvas transform for a zoom/pan view state. Fit (`None`)
-/// with zero pan is exactly [`canvas_transform`]; a pan offset
-/// shifts the form within the bounds (the form may extend past
-/// the bounds at zoom > fit — the draw path clips everything to
-/// the canvas bounds, and hit-testing is form-space, so a control
-/// half off-canvas is still hit exactly where it is painted).
+/// with zero pan is exactly [`canvas_transform`]; at Fit a pan
+/// offset is clamped to the slack around the fitted form, so
+/// the form rect can never leave the bounds — a pan left over
+/// from a maximised window must not push the form over the
+/// Properties panel after un-maximising (Erin photo,
+/// 2026-12-15). At zoom > fit the form may extend past the
+/// bounds; the draw path clips painting to the canvas bounds,
+/// and hit-testing is form-space, so a control half off-canvas
+/// is still hit exactly where it is painted.
 pub fn canvas_transform_zoomed(
     form_w: f32,
     form_h: f32,
@@ -180,10 +184,15 @@ pub fn canvas_transform_zoomed(
         if fit.scale <= 0.0 {
             return fit;
         }
+        // Clamp the panned origin into [0, slack] per axis
+        // (min/max, not clamp(): a NaN pan must degrade, not
+        // panic — NaN comparisons yield the max(0.0) floor).
+        let slack_x = (bounds_w - form_w * fit.scale).max(0.0);
+        let slack_y = (bounds_h - form_h * fit.scale).max(0.0);
         return CanvasTransform {
             scale: fit.scale,
-            ox: fit.ox + pan.0,
-            oy: fit.oy + pan.1,
+            ox: (fit.ox + pan.0).min(slack_x).max(0.0),
+            oy: (fit.oy + pan.1).min(slack_y).max(0.0),
         };
     };
     if form_w <= 0.0 || form_h <= 0.0 || bounds_w <= 0.0 || bounds_h <= 0.0 {
@@ -1848,9 +1857,18 @@ mod tests {
             canvas_transform_zoomed(640.0, 480.0, 800.0, 600.0, None, (0.0, 0.0)),
             fit
         );
+        // At exact fit there is no slack: a stale pan (left
+        // over from a maximised window, Erin 2026-12-15) is
+        // clamped away, form rect stays inside the bounds.
         let panned = canvas_transform_zoomed(640.0, 480.0, 800.0, 600.0, None, (30.0, -12.0));
         assert_eq!(panned.scale, fit.scale);
-        assert_eq!((panned.ox, panned.oy), (fit.ox + 30.0, fit.oy - 12.0));
+        assert_eq!((panned.ox, panned.oy), (0.0, 0.0));
+        let stale = canvas_transform_zoomed(640.0, 480.0, 720.0, 560.0, None, (400.0, 300.0));
+        assert!(stale.ox >= 0.0 && stale.ox + 640.0 * stale.scale <= 720.01);
+        assert!(stale.oy >= 0.0 && stale.oy + 480.0 * stale.scale <= 560.01);
+        // With slack, a pan inside the slack is preserved.
+        let slack = canvas_transform_zoomed(640.0, 480.0, 1000.0, 600.0, None, (50.0, 0.0));
+        assert_eq!(slack.ox, 150.0);
         // 200%: scale exactly 2, form centred then panned; the
         // origin goes negative (form larger than bounds) and
         // canvas_to_form still inverts control_rect exactly.

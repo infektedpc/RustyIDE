@@ -123,6 +123,16 @@ fn palette_color(hex: &str, alpha: f32) -> Color {
     Color::from_rgba8(part(0), part(2), part(4), alpha.clamp(0.0, 1.0))
 }
 
+/// Cursor over a Flex Design node: Pointer (click selects),
+/// never the inner disabled widget's NotAllowed.
+fn design_cursor(over: bool) -> mouse::Interaction {
+    if over {
+        mouse::Interaction::Pointer
+    } else {
+        mouse::Interaction::Idle
+    }
+}
+
 impl<'a, Message> DesignNode<'a, Message> {
     pub fn new(
         id: String,
@@ -219,19 +229,22 @@ where
 
     fn mouse_interaction(
         &self,
-        tree: &Tree,
+        _tree: &Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &Renderer,
+        _viewport: &Rectangle,
+        _renderer: &Renderer,
     ) -> mouse::Interaction {
-        self.content.as_widget().mouse_interaction(
-            &tree.children[0],
-            layout,
-            cursor,
-            viewport,
-            renderer,
-        )
+        // Never delegate to the inner widget in Design: its
+        // callbacks are deliberately unwired (click selects,
+        // never fires), so a text input/button/toggler reads
+        // as disabled and iced reports NotAllowed — the red
+        // no-entry cursor over the Username field (Erin
+        // photo, 2026-12-15). Design affordance is
+        // click-to-select: Pointer over the node, Idle off
+        // it. Preview renders bare live widgets, so text /
+        // pointer cursors there stay the widgets' own.
+        design_cursor(cursor.is_over(layout.bounds()))
     }
 
     fn draw(
@@ -1332,6 +1345,15 @@ mod tests {
 
     fn sample_schema() -> FormSchema {
         login_demo_schema()
+    }
+
+    #[test]
+    fn design_cursor_is_pointer_never_not_allowed() {
+        // Erin photo 2026-12-15: red no-entry cursor over
+        // the Username field in Flex Design, because the
+        // unwired inner text input reads as disabled.
+        assert_eq!(design_cursor(true), mouse::Interaction::Pointer);
+        assert_eq!(design_cursor(false), mouse::Interaction::Idle);
     }
 
     #[test]
