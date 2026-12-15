@@ -231,6 +231,16 @@ fn hex_color_alpha(hex: &str, alpha: f32) -> Color {
 // from the active theme palette; authored bg/fg stay user
 // data. Geometry is already clipped to the form rect by the
 // caller — helpers never draw outside (x, y, w, h) by design.
+/// Small ↑/↓/✕ button for menu-editor rows (Tier 2).
+/// Always pressable: at the edge the handler logs why the
+/// order did not change instead of a disabled silent grey.
+fn menu_small_button(label: &'static str, message: Message) -> Element<'static, Message> {
+    widget::button::text(label)
+        .padding([2, 6])
+        .on_press(message)
+        .into()
+}
+
 fn canvas_fill_rect(frame: &mut Frame, x: f32, y: f32, w: f32, h: f32, color: Color) {
     if w > 0.0 && h > 0.0 {
         frame.fill(
@@ -1640,6 +1650,29 @@ pub enum Message {
     FormBgChanged(String),
     FormSwatchBg(String),
     PropEventClicked(String),
+    // Tier 2 menu editor (2026-12-15): the Menus section
+    // at the end of the Properties scroll (below Controls
+    // — no panel/window/tab moved). Indices are
+    // (menu, item, child); child is `Some` for submenu
+    // items. Text edits coalesce into one undo entry like
+    // other Properties fields; discrete ops get one each.
+    MenuAddMenu,
+    MenuRemoveMenu(usize),
+    MenuMoveMenu(usize, i32),
+    MenuLabelChanged(usize, String),
+    MenuAddItem(usize),
+    MenuAddSubItem(usize, usize),
+    MenuRemoveItem(usize, usize, Option<usize>),
+    MenuMoveItem(usize, usize, Option<usize>, i32),
+    MenuItemLabelChanged(usize, usize, Option<usize>, String),
+    MenuItemShortcutChanged(usize, usize, Option<usize>, String),
+    MenuItemSeparatorToggled(usize, usize, Option<usize>),
+    MenuItemEnabledToggled(usize, usize, Option<usize>, bool),
+    MenuItemCheckableToggled(usize, usize, Option<usize>, bool),
+    MenuItemCheckedToggled(usize, usize, Option<usize>, bool),
+    /// Click a menu item's handler row: insert/jump to its
+    /// stub in src/main.rs, like the Events list.
+    MenuItemHandlerClicked(usize, usize, Option<usize>),
     // Flex canvas (v5 Milestone 2): click-to-select and live
     // inspector edits on the in-memory FormSchema. Milestone 3
     // routes those edits through CommandHistory and debounced
@@ -2136,6 +2169,43 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 align_y: alignment::Vertical::Center,
                 ..Default::default()
             });
+            // Menu titles row (Tier 2 menu editor): the
+            // form's menus preview directly under the title
+            // strip, mirroring the generated program's
+            // header menu bar. Drawn before controls, like
+            // the title strip, so a control placed over it
+            // still paints on top; titles that would run
+            // past the form edge are clipped by stopping.
+            if !self.form.menus.is_empty() {
+                let menu_y = fy + bar_h;
+                frame.fill(
+                    &Path::rectangle(Point::new(fx, menu_y), Size::new(fw, bar_h)),
+                    Fill::from(hex_color(self.palette.hover)),
+                );
+                let text_size = (12.0 * scale).max(7.0);
+                let mut mx = fx + 8.0 * scale;
+                for menu in &self.form.menus {
+                    let label = if menu.label.trim().is_empty() {
+                        "(no label)".to_string()
+                    } else {
+                        menu.label.clone()
+                    };
+                    let advance = label.chars().count() as f32 * text_size * 0.62 + 18.0 * scale;
+                    if mx + advance > fx + fw {
+                        break;
+                    }
+                    frame.fill_text(Text {
+                        content: label,
+                        position: Point::new(mx, menu_y + bar_h / 2.0),
+                        color: hex_color(self.palette.canvas_title_text),
+                        size: text_size.into(),
+                        align_x: alignment::Horizontal::Left.into(),
+                        align_y: alignment::Vertical::Center,
+                        ..Default::default()
+                    });
+                    mx += advance;
+                }
+            }
         }
         // Form border.
         frame.stroke(
@@ -7263,7 +7333,7 @@ impl App {
                 text = updated;
                 changed = true;
                 self.log(format!(
-                    "Added event stub {fn_name}() to src/main.rs (new control in the form)."
+                    "Added event stub {fn_name}() to src/main.rs (new control or menu item in the form)."
                 ));
             }
         }
@@ -7661,6 +7731,13 @@ impl App {
                 .unwrap_or_default(),
             self.selected_control.as_deref().unwrap_or("-")
         );
+        self.coalesced_edit_begin(key);
+    }
+
+    /// The coalescing snapshot itself, keyed by the caller
+    /// (Properties fields include the control id; menu
+    /// fields include their menu/item indices).
+    fn coalesced_edit_begin(&mut self, key: String) {
         if let Some((last_key, when)) = &self.prop_coalesce {
             if *last_key == key && when.elapsed() < Duration::from_millis(1200) {
                 return;
@@ -7678,6 +7755,59 @@ impl App {
         self.prop_coalesce = None;
         if let Some(form) = self.form.clone() {
             self.push_form_undo(form);
+        }
+    }
+
+    /// One discrete menu-editor operation (Tier 2): apply
+    /// to the form, one undo entry when it changed
+    /// something, and a visible log line either way — a
+    /// move at the edge or a refused op says why instead
+    /// of doing a silent nothing.
+    fn menu_op(
+        &mut self,
+        op: impl FnOnce(&mut Form) -> bool,
+        done: impl Into<String>,
+        refused: impl Into<String>,
+    ) {
+        let Some(before) = self.form.clone() else {
+            self.log("No form open — menus live on a form; open one in the designer first.");
+            return;
+        };
+        let changed = self.form.as_mut().map(op).unwrap_or(false);
+        if changed {
+            self.push_form_undo(before);
+            self.prop_coalesce = None;
+            self.log(done);
+        } else {
+            self.log(refused);
+        }
+    }
+
+    /// Menu label/shortcut typing: coalesced undo, keyed
+    /// by field + indices so typing in one row is one
+    /// undo step and switching rows starts a new one.
+    fn menu_text_edit(
+        &mut self,
+        field: &str,
+        mi: usize,
+        ii: usize,
+        ci: Option<usize>,
+        op: impl FnOnce(&mut Form),
+    ) {
+        if self.form.is_none() {
+            return;
+        }
+        let key = format!(
+            "menu-{field}:{mi}:{ii}:{ci:?}:{}",
+            self.form_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        );
+        self.coalesced_edit_begin(key);
+        if let Some(form) = &mut self.form {
+            op(form);
+            self.form_dirty = true;
         }
     }
 
@@ -7976,7 +8106,56 @@ impl App {
         let Some(control) = form.control(control_id).cloned() else {
             return;
         };
-        let Some(project) = &self.project else { return };
+        let stub = codegen::event_stub_for(&control, event);
+        let fn_name = codegen::stub_fn_name_for(&control, event);
+        self.open_stub(stub, fn_name);
+    }
+
+    /// Menu item handler row (Tier 2): insert/jump to the
+    /// item's stub in src/main.rs, with the exact deduped
+    /// name generated code calls. Separators and submenu
+    /// parents have no handler — say so, never silent.
+    fn open_menu_item_stub(&mut self, mi: usize, ii: usize, ci: Option<usize>) {
+        let Some(form) = self.form.clone() else {
+            self.log("No form open — open a form in the designer first.");
+            return;
+        };
+        let Some(item) = form.menu_item(mi, ii, ci).cloned() else {
+            self.log("That menu item is gone.");
+            return;
+        };
+        if item.separator {
+            self.log("Separators have no handler — make it an item first.");
+            return;
+        }
+        if item.is_submenu() {
+            self.log(format!(
+                "'{}' is a submenu — its items carry the handlers.",
+                item.label
+            ));
+            return;
+        }
+        let Some(fn_name) = codegen::menu_handler_name_for(&form, mi, ii, ci) else {
+            self.log("That menu item has no handler to open.");
+            return;
+        };
+        let menu_label = form
+            .menus
+            .get(mi)
+            .map(|menu| menu.label.clone())
+            .unwrap_or_default();
+        let stub = codegen::menu_item_stub_named(&form.name, &menu_label, &item, &fn_name);
+        self.open_stub(stub, fn_name);
+    }
+
+    /// Shared stub insertion: open src/main.rs, insert the
+    /// stub if missing, jump to it. No project / no
+    /// main.rs is a visible log line, not a silent return.
+    fn open_stub(&mut self, stub: String, fn_name: String) {
+        let Some(project) = &self.project else {
+            self.log("No project open — handler stubs live in the project's src/main.rs.");
+            return;
+        };
         let main_path = project.main_rs_path();
         if self.editor_path.as_deref() != Some(main_path.as_path()) {
             if main_path.exists() {
@@ -7986,8 +8165,6 @@ impl App {
                 return;
             }
         }
-        let stub = codegen::event_stub_for(&control, event);
-        let fn_name = codegen::stub_fn_name_for(&control, event);
         let (text, inserted) =
             codegen::insert_stub_if_missing(&self.editor.text(), &stub, &fn_name);
         if inserted {
@@ -9427,6 +9604,21 @@ impl Application for App {
             | Message::FormBgChanged(_)
             | Message::FormSwatchBg(_)
             | Message::PropEventClicked(_)
+            | Message::MenuAddMenu
+            | Message::MenuRemoveMenu(_)
+            | Message::MenuMoveMenu(..)
+            | Message::MenuLabelChanged(..)
+            | Message::MenuAddItem(_)
+            | Message::MenuAddSubItem(..)
+            | Message::MenuRemoveItem(..)
+            | Message::MenuMoveItem(..)
+            | Message::MenuItemLabelChanged(..)
+            | Message::MenuItemShortcutChanged(..)
+            | Message::MenuItemSeparatorToggled(..)
+            | Message::MenuItemEnabledToggled(..)
+            | Message::MenuItemCheckableToggled(..)
+            | Message::MenuItemCheckedToggled(..)
+            | Message::MenuItemHandlerClicked(..)
             | Message::DuplicateSelected
             | Message::CopySelected
             | Message::CutSelected
@@ -12484,6 +12676,224 @@ impl Application for App {
                 if let Some(id) = self.selected_control.clone() {
                     self.open_event_stub_for(&id, &event);
                 }
+                Task::none()
+            }
+            // Menu editor (Tier 2). Every op logs its result
+            // or its refusal; validation warnings render in
+            // the Menus section itself.
+            Message::MenuAddMenu => {
+                self.menu_op(
+                    |form| {
+                        form.add_menu();
+                        true
+                    },
+                    "Added a menu — rename it in the Menus section, then + Item.",
+                    "Could not add a menu.",
+                );
+                Task::none()
+            }
+            Message::MenuRemoveMenu(mi) => {
+                let label = self
+                    .form
+                    .as_ref()
+                    .and_then(|f| f.menus.get(mi))
+                    .map(|m| m.label.clone())
+                    .unwrap_or_default();
+                self.menu_op(
+                    |form| form.remove_menu(mi),
+                    format!("Removed menu '{label}' (Ctrl+Z brings it back)."),
+                    "That menu is already gone.",
+                );
+                Task::none()
+            }
+            Message::MenuMoveMenu(mi, delta) => {
+                self.menu_op(
+                    |form| form.move_menu(mi, delta),
+                    "Moved menu.",
+                    if delta < 0 {
+                        "Already the first menu — order unchanged."
+                    } else {
+                        "Already the last menu — order unchanged."
+                    },
+                );
+                Task::none()
+            }
+            Message::MenuLabelChanged(mi, value) => {
+                self.menu_text_edit("menu-label", mi, 0, None, |form| {
+                    if let Some(menu) = form.menus.get_mut(mi) {
+                        menu.label = value;
+                    }
+                });
+                Task::none()
+            }
+            Message::MenuAddItem(mi) => {
+                let label = self
+                    .form
+                    .as_ref()
+                    .and_then(|f| f.menus.get(mi))
+                    .map(|m| m.label.clone())
+                    .unwrap_or_default();
+                self.menu_op(
+                    |form| form.add_menu_item(mi).is_some(),
+                    format!(
+                        "Added an item to '{label}' — rename it, set a shortcut, click + handler."
+                    ),
+                    "That menu is gone — item not added.",
+                );
+                Task::none()
+            }
+            Message::MenuAddSubItem(mi, ii) => {
+                let is_separator = self
+                    .form
+                    .as_ref()
+                    .and_then(|f| f.menu_item(mi, ii, None))
+                    .map(|item| item.separator)
+                    .unwrap_or(false);
+                self.menu_op(
+                    |form| form.add_submenu_item(mi, ii).is_some(),
+                    "Added a submenu item.",
+                    if is_separator {
+                        "A separator cannot hold submenu items — make it an item first."
+                    } else {
+                        "That item is gone — submenu item not added."
+                    },
+                );
+                Task::none()
+            }
+            Message::MenuRemoveItem(mi, ii, ci) => {
+                let label = self
+                    .form
+                    .as_ref()
+                    .and_then(|f| f.menu_item(mi, ii, ci))
+                    .map(|item| {
+                        if item.separator {
+                            "separator".to_string()
+                        } else {
+                            item.label.clone()
+                        }
+                    })
+                    .unwrap_or_default();
+                self.menu_op(
+                    |form| form.remove_menu_item(mi, ii, ci),
+                    format!("Removed menu item '{label}' (Ctrl+Z brings it back)."),
+                    "That menu item is already gone.",
+                );
+                Task::none()
+            }
+            Message::MenuMoveItem(mi, ii, ci, delta) => {
+                self.menu_op(
+                    |form| form.move_menu_item(mi, ii, ci, delta),
+                    "Moved menu item.",
+                    if delta < 0 {
+                        "Already first in its menu — order unchanged."
+                    } else {
+                        "Already last in its menu — order unchanged."
+                    },
+                );
+                Task::none()
+            }
+            Message::MenuItemLabelChanged(mi, ii, ci, value) => {
+                self.menu_text_edit("item-label", mi, ii, ci, |form| {
+                    if let Some(item) = form.menu_item_mut(mi, ii, ci) {
+                        item.label = value;
+                    }
+                });
+                Task::none()
+            }
+            Message::MenuItemShortcutChanged(mi, ii, ci, value) => {
+                self.menu_text_edit("item-shortcut", mi, ii, ci, |form| {
+                    if let Some(item) = form.menu_item_mut(mi, ii, ci) {
+                        item.shortcut = value;
+                    }
+                });
+                Task::none()
+            }
+            Message::MenuItemSeparatorToggled(mi, ii, ci) => {
+                let (label, has_children, was_separator) = self
+                    .form
+                    .as_ref()
+                    .and_then(|f| f.menu_item(mi, ii, ci))
+                    .map(|item| (item.label.clone(), item.is_submenu(), item.separator))
+                    .unwrap_or_default();
+                self.menu_op(
+                    |form| match form.menu_item_mut(mi, ii, ci) {
+                        Some(item) if !item.is_submenu() => {
+                            item.separator = !item.separator;
+                            true
+                        }
+                        _ => false,
+                    },
+                    if was_separator {
+                        format!("'{label}' is a menu item again.")
+                    } else {
+                        format!("'{label}' is now a separator (its label/shortcut are kept).")
+                    },
+                    if has_children {
+                        format!(
+                            "'{label}' has submenu items — remove them before making it a separator."
+                        )
+                    } else {
+                        "That menu item is gone.".to_string()
+                    },
+                );
+                Task::none()
+            }
+            Message::MenuItemEnabledToggled(mi, ii, ci, value) => {
+                self.menu_op(
+                    |form| match form.menu_item_mut(mi, ii, ci) {
+                        Some(item) if item.enabled != value => {
+                            item.enabled = value;
+                            true
+                        }
+                        _ => false,
+                    },
+                    if value {
+                        "Menu item enabled."
+                    } else {
+                        "Menu item disabled — it shows dimmed and its shortcut will not fire."
+                    },
+                    "Menu item unchanged.",
+                );
+                Task::none()
+            }
+            Message::MenuItemCheckableToggled(mi, ii, ci, value) => {
+                self.menu_op(
+                    |form| match form.menu_item_mut(mi, ii, ci) {
+                        Some(item) if item.checkable != value => {
+                            item.checkable = value;
+                            true
+                        }
+                        _ => false,
+                    },
+                    if value {
+                        "Menu item is checkable — its handler now receives the tick state."
+                    } else {
+                        "Menu item is no longer checkable."
+                    },
+                    "Menu item unchanged.",
+                );
+                Task::none()
+            }
+            Message::MenuItemCheckedToggled(mi, ii, ci, value) => {
+                self.menu_op(
+                    |form| match form.menu_item_mut(mi, ii, ci) {
+                        Some(item) if item.checked != value => {
+                            item.checked = value;
+                            true
+                        }
+                        _ => false,
+                    },
+                    if value {
+                        "Menu item starts ticked."
+                    } else {
+                        "Menu item starts unticked."
+                    },
+                    "Menu item unchanged.",
+                );
+                Task::none()
+            }
+            Message::MenuItemHandlerClicked(mi, ii, ci) => {
+                self.open_menu_item_stub(mi, ii, ci);
                 Task::none()
             }
             Message::EditorAction(action) => {
@@ -18045,6 +18455,178 @@ impl App {
         items
     }
 
+    /// Menus section (Tier 2 menu editor, 2026-12-15): the
+    /// form's menu bar, edited in place at the end of the
+    /// Properties scroll — the least invasive home: no
+    /// panel, window, tab or toolbox moved, and it is
+    /// reachable whether or not a control is selected.
+    /// Every row is live: label/shortcut typing (coalesced
+    /// undo), ↑/↓ reorder, ✕ remove, separator/enabled/
+    /// checkable toggles, + handler (✓ when the stub
+    /// exists in src/main.rs, same check as Events).
+    /// Validation warnings render under the section.
+    fn menus_section(&self) -> Vec<Element<'_, Message>> {
+        let mut items: Vec<Element<'_, Message>> = vec![self.caps_head("Menus")];
+        let Some(form) = &self.form else {
+            items.push(widget::text("Open a form to edit its menus.").into());
+            return items;
+        };
+        if form.menus.is_empty() {
+            items.push(
+                widget::text(
+                    "No menus yet. Add one — it appears in the generated program's header bar and under the canvas title strip.",
+                )
+                .into(),
+            );
+        }
+        for (mi, menu) in form.menus.iter().enumerate() {
+            items.push(
+                widget::row(vec![
+                    widget::text_input("Menu label", menu.label.clone())
+                        .on_input(move |value| Message::MenuLabelChanged(mi, value))
+                        .width(Length::Fill)
+                        .into(),
+                    menu_small_button("↑", Message::MenuMoveMenu(mi, -1)),
+                    menu_small_button("↓", Message::MenuMoveMenu(mi, 1)),
+                    menu_small_button("✕", Message::MenuRemoveMenu(mi)),
+                ])
+                .spacing(4)
+                .into(),
+            );
+            for (ii, item) in menu.items.iter().enumerate() {
+                items.extend(self.menu_item_rows(form, mi, ii, None, item));
+                for (ci, child) in item.children.iter().enumerate() {
+                    items.extend(self.menu_item_rows(form, mi, ii, Some(ci), child));
+                }
+            }
+            items.push(
+                widget::button::standard(format!("+ Item in {}", menu.label))
+                    .on_press(Message::MenuAddItem(mi))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        items.push(
+            widget::button::standard("+ Add menu")
+                .on_press(Message::MenuAddMenu)
+                .width(Length::Fill)
+                .into(),
+        );
+        for warning in form.menu_warnings() {
+            items.push(widget::text(format!("⚠ {warning}")).into());
+        }
+        items.push(
+            widget::text(
+                "Shortcut like Ctrl+O, Ctrl+Shift+S or F5. + handler adds its fn to src/main.rs; Run adds any missing. Submenus nest one level.",
+            )
+            .into(),
+        );
+        items
+    }
+
+    /// One menu item's editor rows (indented; submenu
+    /// children indent further). Separators and submenu
+    /// parents show what applies to them and nothing that
+    /// would silently do nothing.
+    fn menu_item_rows(
+        &self,
+        form: &Form,
+        mi: usize,
+        ii: usize,
+        ci: Option<usize>,
+        item: &rustide_core::MenuItem,
+    ) -> Vec<Element<'_, Message>> {
+        let indent = if ci.is_some() { 28 } else { 14 };
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        let label_cell: Element<'_, Message> = if item.separator {
+            widget::text("— separator —").width(Length::Fill).into()
+        } else {
+            widget::text_input("Item label", item.label.clone())
+                .on_input(move |value| Message::MenuItemLabelChanged(mi, ii, ci, value))
+                .width(Length::Fill)
+                .into()
+        };
+        rows.push(
+            widget::row(vec![
+                label_cell,
+                menu_small_button("↑", Message::MenuMoveItem(mi, ii, ci, -1)),
+                menu_small_button("↓", Message::MenuMoveItem(mi, ii, ci, 1)),
+                menu_small_button("✕", Message::MenuRemoveItem(mi, ii, ci)),
+            ])
+            .spacing(4)
+            .into(),
+        );
+        if item.separator {
+            rows.push(
+                widget::button::text("Make item")
+                    .on_press(Message::MenuItemSeparatorToggled(mi, ii, ci))
+                    .into(),
+            );
+        } else if item.is_submenu() {
+            rows.push(
+                widget::row(vec![
+                    widget::text("Submenu — handlers live on its items.")
+                        .width(Length::Fill)
+                        .into(),
+                    widget::button::text("+ Sub item")
+                        .on_press(Message::MenuAddSubItem(mi, ii))
+                        .into(),
+                ])
+                .spacing(4)
+                .into(),
+            );
+        } else {
+            let handler_name = codegen::menu_handler_name_for(form, mi, ii, ci);
+            let exists = handler_name
+                .as_deref()
+                .map(|name| self.handler_exists(name))
+                .unwrap_or(false);
+            let mut row: Vec<Element<'_, Message>> = vec![
+                widget::text_input("Ctrl+O", item.shortcut.clone())
+                    .on_input(move |value| Message::MenuItemShortcutChanged(mi, ii, ci, value))
+                    .width(Length::Fixed(84.0))
+                    .into(),
+                widget::button::text(if exists { "✓ handler" } else { "+ handler" })
+                    .on_press(Message::MenuItemHandlerClicked(mi, ii, ci))
+                    .into(),
+                widget::button::text("— sep")
+                    .on_press(Message::MenuItemSeparatorToggled(mi, ii, ci))
+                    .into(),
+            ];
+            if ci.is_none() {
+                row.push(
+                    widget::button::text("+ Sub")
+                        .on_press(Message::MenuAddSubItem(mi, ii))
+                        .into(),
+                );
+            }
+            rows.push(widget::row(row).spacing(4).into());
+            let mut toggles: Vec<Element<'_, Message>> = vec![
+                widget::checkbox(item.enabled)
+                    .on_toggle(move |value| Message::MenuItemEnabledToggled(mi, ii, ci, value))
+                    .into(),
+                widget::text("Enabled").into(),
+                widget::checkbox(item.checkable)
+                    .on_toggle(move |value| Message::MenuItemCheckableToggled(mi, ii, ci, value))
+                    .into(),
+                widget::text("Checkable").into(),
+            ];
+            if item.checkable {
+                toggles.push(
+                    widget::checkbox(item.checked)
+                        .on_toggle(move |value| Message::MenuItemCheckedToggled(mi, ii, ci, value))
+                        .into(),
+                );
+                toggles.push(widget::text("Checked").into());
+            }
+            rows.push(widget::row(toggles).spacing(4).into());
+        }
+        vec![widget::container(widget::column(rows).spacing(4))
+            .padding([0, 0, 0, indent])
+            .width(Length::Fill)
+            .into()]
+    }
+
     /// Properties column for the designer (UI restyle
     /// round): the right panel in the mockup. The v4 Toolbox used
     /// to share this panel above the divider; it is the left
@@ -18403,6 +18985,7 @@ impl App {
             }
         }
         items.extend(self.hierarchy_items());
+        items.extend(self.menus_section());
         // Right panel: fixed 260px (see `middle_row_widths`),
         // scrolling vertically only. The scrollable and its column
         // are Fill width so every field is exactly panel width —
@@ -22456,5 +23039,89 @@ mod tests {
         app.show_save_as_fallback = true;
         build_frame(&mut dialog_tree, app.dialog().unwrap());
         build_frame(&mut dialog_tree, app.dialog().unwrap());
+    }
+
+    #[test]
+    fn tier2_menu_editor_ops_undo_and_visible_refusals() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        // Add menu + item, rename both, set shortcut:
+        // typing coalesces (label edits share one entry).
+        let _ = app.update(Message::MenuAddMenu);
+        let _ = app.update(Message::MenuLabelChanged(0, "F".into()));
+        let _ = app.update(Message::MenuLabelChanged(0, "File".into()));
+        let _ = app.update(Message::MenuAddItem(0));
+        let _ = app.update(Message::MenuItemLabelChanged(0, 0, None, "Open…".into()));
+        let _ = app.update(Message::MenuItemShortcutChanged(
+            0,
+            0,
+            None,
+            "Ctrl+O".into(),
+        ));
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.menus[0].label, "File");
+        assert_eq!(form.menus[0].items[0].shortcut, "Ctrl+O");
+        assert!(
+            form.menu_warnings().is_empty(),
+            "{:?}",
+            form.menu_warnings()
+        );
+        // Undo entries: add-menu, label typing (coalesced),
+        // add-item, item-label, shortcut = 5.
+        assert_eq!(app.form_undo_stack.len(), 5);
+        // Separator + submenu + checkable toggles.
+        let _ = app.update(Message::MenuAddItem(0));
+        let _ = app.update(Message::MenuItemSeparatorToggled(0, 1, None));
+        assert!(app.form.as_ref().unwrap().menus[0].items[1].separator);
+        // Separator refuses submenu children, visibly.
+        let _ = app.update(Message::MenuAddSubItem(0, 1));
+        assert!(logged(&app, "separator cannot hold"));
+        let _ = app.update(Message::MenuAddSubItem(0, 0));
+        assert!(app.form.as_ref().unwrap().menus[0].items[0].is_submenu());
+        // Submenu parent refuses separator conversion.
+        let _ = app.update(Message::MenuItemSeparatorToggled(0, 0, None));
+        assert!(logged(&app, "remove them before making it a separator"));
+        // Handler click on a submenu parent explains itself;
+        // on a real item with no project, also visible.
+        let _ = app.update(Message::MenuItemHandlerClicked(0, 0, None));
+        assert!(logged(&app, "is a submenu"));
+        let _ = app.update(Message::MenuItemHandlerClicked(0, 0, Some(0)));
+        assert!(logged(&app, "No project open"));
+        // Move at the edge: refused with a reason, no undo.
+        let entries = app.form_undo_stack.len();
+        let _ = app.update(Message::MenuMoveItem(0, 0, None, -1));
+        assert!(logged(&app, "Already first"));
+        assert_eq!(app.form_undo_stack.len(), entries);
+        // Reorder + remove + undo restores.
+        let _ = app.update(Message::MenuMoveItem(0, 1, None, -1));
+        assert!(app.form.as_ref().unwrap().menus[0].items[0].separator);
+        let _ = app.update(Message::MenuRemoveMenu(0));
+        assert!(app.form.as_ref().unwrap().menus.is_empty());
+        let _ = app.update(Message::FormUndo);
+        assert_eq!(app.form.as_ref().unwrap().menus.len(), 1);
+        // Duplicate shortcut surfaces as a warning.
+        let _ = app.update(Message::MenuAddMenu);
+        let _ = app.update(Message::MenuAddItem(1));
+        let _ = app.update(Message::MenuItemShortcutChanged(
+            1,
+            0,
+            None,
+            "ctrl+o".into(),
+        ));
+        // (Open… is a submenu parent now, so its shortcut is
+        // dead and warned instead of claiming Ctrl+O.)
+        let warnings = app.form.as_ref().unwrap().menu_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("submenu")),
+            "{warnings:?}"
+        );
+        // The Menus section builds in Properties (stateful
+        // inputs/checkboxes must diff cleanly twice).
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.properties_view(260.0));
+        build_frame(&mut tree, app.properties_view(260.0));
+        build_frame(&mut tree, app.designer_view(DesignerPlacement::Docked));
+        build_frame(&mut tree, app.designer_view(DesignerPlacement::Docked));
     }
 }

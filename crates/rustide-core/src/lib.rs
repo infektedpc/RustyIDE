@@ -35,7 +35,7 @@ pub use codegen::generate_ui_file;
 pub use console::{
     classify_stderr_line, classify_stdout_line, extract_rust_location, ConsoleLine, LogLevel,
 };
-pub use form::{Control, ControlKind, Form};
+pub use form::{parse_shortcut, Control, ControlKind, Form, FormMenu, MenuItem, Shortcut};
 pub use highlight::{highlight_rust, TokenKind};
 pub use history::{apply_command, invert_command, CommandHistory, EditCommand, PropertyValue};
 pub use layout::{canvas_transform, clamp_rect_to, plural, truncate_middle, vertical_split};

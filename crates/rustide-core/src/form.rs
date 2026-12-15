@@ -419,6 +419,260 @@ pub fn format_number(value: f64) -> String {
     }
 }
 
+/// One top-level menu on a form (Tier 2 menu editor,
+/// 2026-12-15): `File`, `Edit`, … with its items in order.
+/// The generated program puts these in the window header as a
+/// native libcosmic menu bar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormMenu {
+    pub label: String,
+    #[serde(default)]
+    pub items: Vec<MenuItem>,
+}
+
+impl FormMenu {
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            items: Vec::new(),
+        }
+    }
+}
+
+/// One menu entry. `separator` entries draw a divider and
+/// ignore the other fields. An entry with `children` is a
+/// submenu (one nesting level: children of children are not
+/// modelled — the editor offers no `+Sub` on a child, and
+/// codegen flattens nothing silently: a hand-edited deeper
+/// tree still generates, recursively, but the editor only
+/// edits the first level). `shortcut` is the authored text
+/// (`Ctrl+O`, `Ctrl+Shift+S`, `F5`); [`parse_shortcut`]
+/// validates it and codegen wires the parsed form, so a
+/// typo shows as a warning instead of vanishing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MenuItem {
+    pub label: String,
+    #[serde(default)]
+    pub shortcut: String,
+    #[serde(default)]
+    pub separator: bool,
+    #[serde(default)]
+    pub checkable: bool,
+    /// Initial tick for a checkable item; the generated
+    /// program flips it on each click.
+    #[serde(default)]
+    pub checked: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub children: Vec<MenuItem>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl MenuItem {
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            shortcut: String::new(),
+            separator: false,
+            checkable: false,
+            checked: false,
+            enabled: true,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn separator() -> Self {
+        Self {
+            separator: true,
+            ..Self::new("")
+        }
+    }
+
+    pub fn is_submenu(&self) -> bool {
+        !self.children.is_empty()
+    }
+
+    /// The parsed shortcut, `None` when blank or invalid
+    /// (invalid is reported by [`Form::menu_warnings`]).
+    pub fn parsed_shortcut(&self) -> Option<Shortcut> {
+        parse_shortcut(&self.shortcut).ok().flatten()
+    }
+}
+
+/// A parsed keyboard shortcut: modifiers plus one key.
+/// `key` is canonical — a single character upper-cased for
+/// letters (`O`, `=`, `1`) or a named key (`F5`, `Delete`,
+/// `ArrowUp`) — so `Ctrl+o` and `Ctrl+O` compare equal and
+/// duplicate detection cannot be dodged by case.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Shortcut {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub super_key: bool,
+    pub key: String,
+}
+
+impl Shortcut {
+    /// Canonical display: `Ctrl+Shift+O`, `Alt+F4`, `F5`.
+    pub fn format(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.super_key {
+            parts.push("Super");
+        }
+        parts.push(&self.key);
+        parts.join("+")
+    }
+
+    pub fn has_modifier(&self) -> bool {
+        self.ctrl || self.alt || self.shift || self.super_key
+    }
+
+    /// Whether `key` is a named (non-character) key, for
+    /// codegen's `keyboard::Key::Named(...)` emission.
+    pub fn is_named_key(&self) -> bool {
+        self.key.chars().count() > 1
+    }
+}
+
+/// Named keys a shortcut may use (canonical spelling).
+const NAMED_KEYS: &[&str] = &[
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+    "F13",
+    "F14",
+    "F15",
+    "F16",
+    "F17",
+    "F18",
+    "F19",
+    "F20",
+    "F21",
+    "F22",
+    "F23",
+    "F24",
+    "Escape",
+    "Enter",
+    "Tab",
+    "Space",
+    "Backspace",
+    "Delete",
+    "Insert",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+];
+
+/// Parse authored shortcut text. Blank is `Ok(None)` (no
+/// shortcut); anything else must be `Modifier+…+Key` with
+/// modifiers Ctrl/Alt/Shift/Super (aliases Control, Option,
+/// Cmd/Meta/Win accepted) and one key: a single character
+/// or a named key (`F5`, `Delete`, `Up` for ArrowUp, …).
+/// Errors are plain words for the editor's warning list.
+pub fn parse_shortcut(text: &str) -> Result<Option<Shortcut>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let mut shortcut = Shortcut {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        super_key: false,
+        key: String::new(),
+    };
+    let parts: Vec<&str> = text.split('+').map(str::trim).collect();
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            return Err(format!("shortcut '{text}' has an empty part"));
+        }
+        let lower = part.to_ascii_lowercase();
+        let modifier = match lower.as_str() {
+            "ctrl" | "control" => Some(&mut shortcut.ctrl),
+            "alt" | "option" => Some(&mut shortcut.alt),
+            "shift" => Some(&mut shortcut.shift),
+            "super" | "meta" | "cmd" | "command" | "win" | "logo" => Some(&mut shortcut.super_key),
+            _ => None,
+        };
+        if let Some(flag) = modifier {
+            if i + 1 == parts.len() {
+                return Err(format!("shortcut '{text}' ends with a modifier, no key"));
+            }
+            if *flag {
+                return Err(format!("shortcut '{text}' repeats '{part}'"));
+            }
+            *flag = true;
+            continue;
+        }
+        if i + 1 != parts.len() {
+            return Err(format!(
+                "shortcut '{text}': '{part}' is not a modifier (Ctrl/Alt/Shift/Super)"
+            ));
+        }
+        // The key itself.
+        let alias = match lower.as_str() {
+            "esc" => Some("Escape"),
+            "return" => Some("Enter"),
+            "del" => Some("Delete"),
+            "ins" => Some("Insert"),
+            "up" => Some("ArrowUp"),
+            "down" => Some("ArrowDown"),
+            "left" => Some("ArrowLeft"),
+            "right" => Some("ArrowRight"),
+            "pgup" => Some("PageUp"),
+            "pgdn" | "pgdown" => Some("PageDown"),
+            _ => None,
+        };
+        if let Some(named) = alias {
+            shortcut.key = named.to_string();
+        } else if let Some(named) = NAMED_KEYS
+            .iter()
+            .find(|named| named.eq_ignore_ascii_case(part))
+        {
+            shortcut.key = named.to_string();
+        } else if part.chars().count() == 1 {
+            let ch = part.chars().next().unwrap();
+            shortcut.key = ch.to_ascii_uppercase().to_string();
+        } else {
+            return Err(format!(
+                "shortcut '{text}': unknown key '{part}' (one character, or F5/Delete/Enter/…)"
+            ));
+        }
+    }
+    if shortcut.key.is_empty() {
+        return Err(format!("shortcut '{text}' has no key"));
+    }
+    Ok(Some(shortcut))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Form {
     pub name: String,
@@ -432,6 +686,11 @@ pub struct Form {
     #[serde(default)]
     pub bg: String,
     pub controls: Vec<Control>,
+    /// Top-level menus (Tier 2 menu editor). `serde(default)`
+    /// so `.form.json` files written before menus existed
+    /// load with none.
+    #[serde(default)]
+    pub menus: Vec<FormMenu>,
     /// Next control number, so names stay unique even after deletes.
     #[serde(default)]
     pub next_id: u32,
@@ -446,6 +705,7 @@ impl Form {
             title: String::new(),
             bg: String::new(),
             controls: Vec::new(),
+            menus: Vec::new(),
             next_id: 1,
         }
     }
@@ -675,6 +935,163 @@ impl Form {
         }
     }
 
+    // ---- Menus (Tier 2 menu editor) ----------------------
+    // Index-addressed (menu, item, child) like the editor
+    // rows; every op reports whether it changed anything so
+    // the UI can log a visible reason instead of a silent
+    // nothing, and only real changes earn an undo entry.
+
+    /// Append a menu labelled `Menu{n}` (first free number).
+    /// Returns its index.
+    pub fn add_menu(&mut self) -> usize {
+        let mut n = self.menus.len() + 1;
+        while self.menus.iter().any(|m| m.label == format!("Menu{n}")) {
+            n += 1;
+        }
+        self.menus.push(FormMenu::new(format!("Menu{n}")));
+        self.menus.len() - 1
+    }
+
+    /// Append an item labelled `Item{n}` to menu `mi`.
+    pub fn add_menu_item(&mut self, mi: usize) -> Option<usize> {
+        let menu = self.menus.get_mut(mi)?;
+        let label = next_item_label(&menu.items);
+        menu.items.push(MenuItem::new(label));
+        Some(menu.items.len() - 1)
+    }
+
+    /// Append a child to item `(mi, ii)`, making it a
+    /// submenu. Separators cannot hold children.
+    pub fn add_submenu_item(&mut self, mi: usize, ii: usize) -> Option<usize> {
+        let item = self.menus.get_mut(mi)?.items.get_mut(ii)?;
+        if item.separator {
+            return None;
+        }
+        let label = next_item_label(&item.children);
+        item.children.push(MenuItem::new(label));
+        Some(item.children.len() - 1)
+    }
+
+    pub fn remove_menu(&mut self, mi: usize) -> bool {
+        if mi < self.menus.len() {
+            self.menus.remove(mi);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove item `(mi, ii)`, or child `ci` of it when
+    /// `ci` is `Some`.
+    pub fn remove_menu_item(&mut self, mi: usize, ii: usize, ci: Option<usize>) -> bool {
+        let Some(menu) = self.menus.get_mut(mi) else {
+            return false;
+        };
+        match ci {
+            None => {
+                if ii < menu.items.len() {
+                    menu.items.remove(ii);
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(ci) => match menu.items.get_mut(ii) {
+                Some(item) if ci < item.children.len() => {
+                    item.children.remove(ci);
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Swap menu `mi` with its neighbour (`delta` -1/+1).
+    pub fn move_menu(&mut self, mi: usize, delta: i32) -> bool {
+        move_in_vec(&mut self.menus, mi, delta)
+    }
+
+    /// Swap an item (or child) with its neighbour in the
+    /// same list.
+    pub fn move_menu_item(&mut self, mi: usize, ii: usize, ci: Option<usize>, delta: i32) -> bool {
+        let Some(menu) = self.menus.get_mut(mi) else {
+            return false;
+        };
+        match ci {
+            None => move_in_vec(&mut menu.items, ii, delta),
+            Some(ci) => match menu.items.get_mut(ii) {
+                Some(item) => move_in_vec(&mut item.children, ci, delta),
+                None => false,
+            },
+        }
+    }
+
+    pub fn menu_item(&self, mi: usize, ii: usize, ci: Option<usize>) -> Option<&MenuItem> {
+        let item = self.menus.get(mi)?.items.get(ii)?;
+        match ci {
+            None => Some(item),
+            Some(ci) => item.children.get(ci),
+        }
+    }
+
+    pub fn menu_item_mut(
+        &mut self,
+        mi: usize,
+        ii: usize,
+        ci: Option<usize>,
+    ) -> Option<&mut MenuItem> {
+        let item = self.menus.get_mut(mi)?.items.get_mut(ii)?;
+        match ci {
+            None => Some(item),
+            Some(ci) => item.children.get_mut(ci),
+        }
+    }
+
+    /// Every actionable menu entry (not a separator, not a
+    /// submenu parent) with its menu, in display order —
+    /// the set codegen wires to handlers and shortcuts.
+    pub fn menu_actions(&self) -> Vec<(&FormMenu, &MenuItem)> {
+        let mut out = Vec::new();
+        for menu in &self.menus {
+            collect_menu_actions(menu, &menu.items, &mut out);
+        }
+        out
+    }
+
+    /// Hard menu errors: empty labels, unparseable or
+    /// duplicated shortcuts. Part of [`Form::validate`].
+    pub fn menu_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut seen: Vec<(Shortcut, String)> = Vec::new();
+        for menu in &self.menus {
+            if menu.label.trim().is_empty() {
+                errors.push("a menu has an empty label".to_string());
+            }
+            check_menu_items(&menu.label, &menu.items, &mut seen, &mut errors);
+        }
+        errors
+    }
+
+    /// Everything the menu editor should show as a warning:
+    /// the hard errors plus soft ones (empty menu, a
+    /// shortcut on a submenu parent or separator that will
+    /// not fire, a bare-letter shortcut). Visible, never
+    /// silent — codegen still emits the menu, wiring the
+    /// first of any duplicated shortcut.
+    pub fn menu_warnings(&self) -> Vec<String> {
+        let mut warnings = self.menu_errors();
+        for menu in &self.menus {
+            if menu.items.is_empty() {
+                warnings.push(format!(
+                    "menu '{}' has no items yet — Add item, or it opens empty",
+                    menu.label
+                ));
+            }
+            warn_menu_items(&menu.label, &menu.items, &mut warnings);
+        }
+        warnings
+    }
+
     /// Validate the whole form: unique names, controls in bounds.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
@@ -694,6 +1111,7 @@ impl Form {
                 errors.push(format!("control '{}' has zero size", c.name));
             }
         }
+        errors.extend(self.menu_errors());
         if errors.is_empty() {
             Ok(())
         } else {
@@ -707,6 +1125,123 @@ impl Form {
 
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json)
+    }
+}
+
+/// First free `Item{n}` label among `items`.
+fn next_item_label(items: &[MenuItem]) -> String {
+    let mut n = items.len() + 1;
+    while items.iter().any(|i| i.label == format!("Item{n}")) {
+        n += 1;
+    }
+    format!("Item{n}")
+}
+
+/// Swap `index` with its neighbour; false at the ends.
+fn move_in_vec<T>(vec: &mut [T], index: usize, delta: i32) -> bool {
+    let target = index as i32 + delta;
+    if index >= vec.len() || target < 0 || target as usize >= vec.len() {
+        return false;
+    }
+    vec.swap(index, target as usize);
+    true
+}
+
+fn collect_menu_actions<'a>(
+    menu: &'a FormMenu,
+    items: &'a [MenuItem],
+    out: &mut Vec<(&'a FormMenu, &'a MenuItem)>,
+) {
+    for item in items {
+        if item.separator {
+            continue;
+        }
+        if item.is_submenu() {
+            collect_menu_actions(menu, &item.children, out);
+        } else {
+            out.push((menu, item));
+        }
+    }
+}
+
+fn check_menu_items(
+    menu_label: &str,
+    items: &[MenuItem],
+    seen: &mut Vec<(Shortcut, String)>,
+    errors: &mut Vec<String>,
+) {
+    for item in items {
+        if item.separator {
+            continue;
+        }
+        if item.label.trim().is_empty() {
+            errors.push(format!("an item in menu '{menu_label}' has an empty label"));
+        }
+        // A submenu parent's shortcut never fires (clicking
+        // opens the submenu), so it neither errors nor
+        // claims the key; menu_warnings says so.
+        if !item.is_submenu() {
+            match parse_shortcut(&item.shortcut) {
+                Ok(Some(shortcut)) => {
+                    if let Some((_, first)) = seen.iter().find(|(s, _)| *s == shortcut) {
+                        errors.push(format!(
+                            "shortcut {} is used by both '{first}' and '{}' — only the first fires",
+                            shortcut.format(),
+                            item.label
+                        ));
+                    } else {
+                        seen.push((shortcut, item.label.clone()));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => errors.push(format!("item '{}': {e}", item.label)),
+            }
+        }
+        check_menu_items(menu_label, &item.children, seen, errors);
+    }
+}
+
+fn warn_menu_items(menu_label: &str, items: &[MenuItem], warnings: &mut Vec<String>) {
+    for item in items {
+        if item.separator {
+            if !item.shortcut.trim().is_empty() {
+                warnings.push(format!(
+                    "separator in menu '{menu_label}' has shortcut '{}' — separators never fire",
+                    item.shortcut.trim()
+                ));
+            }
+            continue;
+        }
+        if item.is_submenu() {
+            if !item.shortcut.trim().is_empty() {
+                warnings.push(format!(
+                    "'{}' is a submenu — its shortcut '{}' will not fire; put shortcuts on its items",
+                    item.label,
+                    item.shortcut.trim()
+                ));
+            }
+            if !item.enabled || item.checkable {
+                warnings.push(format!(
+                    "'{}' is a submenu — Enabled/Checkable do not apply to submenu parents and are ignored",
+                    item.label
+                ));
+            }
+        } else if let Some(shortcut) = item.parsed_shortcut() {
+            if !item.enabled {
+                warnings.push(format!(
+                    "'{}' is disabled — its shortcut {} will not fire until it is enabled",
+                    item.label,
+                    shortcut.format()
+                ));
+            } else if !shortcut.has_modifier() && !shortcut.is_named_key() {
+                warnings.push(format!(
+                    "'{}' shortcut {} has no modifier — it only fires when no text field is capturing keys",
+                    item.label,
+                    shortcut.format()
+                ));
+            }
+        }
+        warn_menu_items(menu_label, &item.children, warnings);
     }
 }
 
@@ -1001,5 +1536,161 @@ mod tests {
         spin.min = 10.0;
         spin.max = 5.0;
         assert_eq!(spin.clamped_value(), 10.0);
+    }
+
+    fn menu_form() -> Form {
+        let mut f = Form::new("FMain", 640, 480);
+        let mut file = FormMenu::new("File");
+        let mut open = MenuItem::new("Open…");
+        open.shortcut = "Ctrl+O".into();
+        file.items.push(open);
+        file.items.push(MenuItem::separator());
+        let mut quit = MenuItem::new("Quit");
+        quit.shortcut = "Ctrl+Q".into();
+        file.items.push(quit);
+        let mut view = FormMenu::new("View");
+        let mut wrap = MenuItem::new("Word Wrap");
+        wrap.checkable = true;
+        wrap.checked = true;
+        view.items.push(wrap);
+        let mut recent = MenuItem::new("Recent");
+        recent.children.push(MenuItem::new("a.txt"));
+        view.items.push(recent);
+        f.menus = vec![file, view];
+        f
+    }
+
+    #[test]
+    fn menus_round_trip_and_old_json_loads_without_them() {
+        let f = menu_form();
+        let back = Form::from_json(&f.to_json().unwrap()).unwrap();
+        assert_eq!(f, back);
+        assert!(back.menus[0].items[1].separator);
+        assert!(back.menus[1].items[1].is_submenu());
+        // Pre-menu .form.json: no menus field at all.
+        let old = Form::from_json(
+            r##"{"name":"FMain","width":640,"height":480,"controls":[],"next_id":1}"##,
+        )
+        .unwrap();
+        assert!(old.menus.is_empty());
+        // Sparse menu JSON: defaults fill enabled=true etc.
+        let sparse = Form::from_json(
+            r##"{"name":"FMain","width":640,"height":480,"controls":[],
+                 "menus":[{"label":"File","items":[{"label":"Open"}]}]}"##,
+        )
+        .unwrap();
+        let item = &sparse.menus[0].items[0];
+        assert!(item.enabled && !item.separator && !item.checkable);
+        assert!(item.shortcut.is_empty() && item.children.is_empty());
+    }
+
+    #[test]
+    fn shortcut_parse_format_and_rejections() {
+        let s = parse_shortcut("Ctrl+O").unwrap().unwrap();
+        assert!(s.ctrl && !s.alt && s.key == "O");
+        assert_eq!(s.format(), "Ctrl+O");
+        // Case and aliases canonicalise; equality is honest.
+        assert_eq!(
+            parse_shortcut("control+shift+s").unwrap().unwrap(),
+            parse_shortcut("Ctrl+Shift+S").unwrap().unwrap()
+        );
+        assert_eq!(
+            parse_shortcut("Cmd+Q").unwrap().unwrap().format(),
+            "Super+Q"
+        );
+        assert_eq!(parse_shortcut("F5").unwrap().unwrap().format(), "F5");
+        assert_eq!(parse_shortcut("alt+up").unwrap().unwrap().key, "ArrowUp");
+        assert_eq!(parse_shortcut("Ctrl+=").unwrap().unwrap().key, "=");
+        assert_eq!(parse_shortcut("  ").unwrap(), None);
+        for bad in [
+            "Ctrl+",
+            "Ctrl",
+            "Hyper+O",
+            "Ctrl+Ctrl+O",
+            "Ctrl+Banana",
+            "O+P",
+            "+O",
+        ] {
+            assert!(parse_shortcut(bad).is_err(), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn menu_edit_ops_add_move_remove() {
+        let mut f = Form::new("FMain", 640, 480);
+        let mi = f.add_menu();
+        assert_eq!(f.menus[mi].label, "Menu1");
+        let a = f.add_menu_item(mi).unwrap();
+        let b = f.add_menu_item(mi).unwrap();
+        assert_eq!(f.menus[mi].items[a].label, "Item1");
+        assert_eq!(f.menus[mi].items[b].label, "Item2");
+        assert!(f.move_menu_item(mi, b, None, -1));
+        assert_eq!(f.menus[mi].items[0].label, "Item2");
+        assert!(!f.move_menu_item(mi, 0, None, -1), "already first");
+        // Submenu child, then reorder inside it.
+        let c = f.add_submenu_item(mi, 0).unwrap();
+        let d = f.add_submenu_item(mi, 0).unwrap();
+        assert!(f.menus[mi].items[0].is_submenu());
+        assert!(f.move_menu_item(mi, 0, Some(d), -1));
+        assert_eq!(f.menu_item(mi, 0, Some(c)).unwrap().label, "Item2");
+        // Separators refuse children.
+        f.menus[mi].items[1].separator = true;
+        assert!(f.add_submenu_item(mi, 1).is_none());
+        assert!(f.remove_menu_item(mi, 0, Some(0)));
+        assert!(f.remove_menu_item(mi, 1, None));
+        assert!(!f.remove_menu_item(mi, 9, None));
+        let m2 = f.add_menu();
+        assert!(f.move_menu(m2, -1));
+        assert!(!f.move_menu(0, -1));
+        assert!(f.remove_menu(0));
+        assert!(!f.remove_menu(9));
+        assert!(f.add_menu_item(9).is_none());
+    }
+
+    #[test]
+    fn menu_warnings_cover_empty_duplicate_and_dead_shortcuts() {
+        let mut f = menu_form();
+        assert!(f.menu_warnings().is_empty(), "{:?}", f.menu_warnings());
+        assert!(f.validate().is_ok());
+        // Duplicate shortcut, dodging by case.
+        f.menus[1].items[0].shortcut = "ctrl+o".into();
+        let warnings = f.menu_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Ctrl+O") && w.contains("Open") && w.contains("Word Wrap")),
+            "{warnings:?}"
+        );
+        assert!(f.validate().is_err());
+        // Empty labels, invalid shortcut, empty menu,
+        // submenu-parent shortcut.
+        f.menus[1].items[0].shortcut = "Ctrl+Banana".into();
+        f.menus[1].items[1].shortcut = "Ctrl+R".into();
+        f.menus.push(FormMenu::new(""));
+        f.menus[0].items[0].label = "  ".into();
+        let warnings = f.menu_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("empty label")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("unknown key")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("no items")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("submenu")),
+            "{warnings:?}"
+        );
+        // Actions skip separators and submenu parents.
+        let labels: Vec<&str> = f
+            .menu_actions()
+            .iter()
+            .map(|(_, item)| item.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["  ", "Quit", "Word Wrap", "a.txt"]);
     }
 }

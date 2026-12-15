@@ -143,6 +143,26 @@ controls are skipped and the Terminal log says so. Keys:
 Ctrl+Alt+L/C/R/T/M/B align, Ctrl+Alt+H/V distribute,
 Ctrl+Alt+W/E/S same width/height/both (designer-focused only).
 Every operation is one undo entry.
+
+**Designer Tier 2 menu editor (2026-12-15):** the Menus section
+at the end of the Properties scroll (below Controls; no panel
+moved) edits the form's menu bar — add/remove/rename menus and
+items, ↑/↓ reorder, separator toggle, Enabled/Checkable/Checked,
+one level of submenu (+ Sub), and a shortcut per item
+(`Ctrl+O`, `Ctrl+Shift+S`, `F5`). Menus save in the `.form.json`
+(`menus`, serde-default so old forms load), preview as a titles
+row under the canvas title strip, and generate a real native
+libcosmic menu bar in the program's header: items dispatch
+`Message` variants to `menu_<menu>_<item>_click` handlers
+(checkable items receive the tick state), shortcuts show as
+menu labels and fire via a keyboard subscription (ignored key
+events only, so typing in a text field never triggers one).
++ handler inserts/jumps to the stub in `src/main.rs` (✓ when it
+exists, like Events); Run inserts any missing. Empty labels,
+duplicate/invalid shortcuts and dead shortcuts (disabled,
+separator, submenu parent) show as ⚠ warnings in the section —
+never silent. Typing coalesces into one undo entry; every
+discrete op is one entry.
 File tabs keep unsaved text when switching (undo history does not survive a
 switch — `EditorContent` is not cloneable).
 
@@ -632,6 +652,19 @@ layout code:
   Ctrl+Alt+L/H/W keys; place-mode click, double-click handler
   jump, and single resize still behave. Same docked and
   undocked.
+- **Tier 2 menu-editor check (2026-12-15):** in Properties →
+  Menus (scroll to the bottom), + Add menu, rename it File,
+  + Item in File, rename Open…, shortcut Ctrl+O; add a
+  separator and a Quit item (Ctrl+Q); canvas title strip gains
+  a File row. Set a second item's shortcut to ctrl+o — a ⚠
+  duplicate warning appears. Click + handler on Open… (stub
+  `menu_file_open_click` lands in src/main.rs, row flips to
+  ✓ handler). Save (Ctrl+S), Run (F5): the generated window's
+  header shows File; Open…/separator/Quit render, Ctrl+O fires
+  the handler (Terminal/println), clicking Quit fires too.
+  Add a View menu with a checkable Word Wrap — tick flips in
+  the menu and the handler prints the state. ↑/↓ reorder,
+  ✕ remove, Ctrl+Z undoes each step. Same docked and undocked.
 - **Drag check (v3 fix):** drag a control across the form — it must stay under the cursor with no jump on the first move. (Was: `CursorMoved` carried window-absolute coordinates into the canvas-relative mapping, so a drag jumped by bounds.x/scale right and bounds.y/scale down.) Click-to-place a control — it must land where clicked.
 
 ## Layout
