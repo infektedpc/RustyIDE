@@ -110,9 +110,10 @@ pub struct Settings {
     /// Breadcrumb line above the code editor.
     #[serde(default = "default_true")]
     pub show_breadcrumbs: bool,
-    /// Retired (Erin, 2026-12-13): the designer always starts
-    /// docked in the main window — one window at launch —
-    /// whatever this says. Kept in the struct so existing
+    /// Retired (Erin, 2026-12-15): the designer always
+    /// launches in its own separate window — two windows at
+    /// launch, no dock/redock — whatever this says. Kept in
+    /// the struct so existing
     /// settings files still load and round-trip unchanged;
     /// nothing reads it.
     #[serde(default = "default_true")]
