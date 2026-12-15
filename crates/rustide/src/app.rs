@@ -52,6 +52,7 @@ use rustide_core::console::{classify_stderr_line, classify_stdout_line, ConsoleL
 use rustide_core::db::{
     self, Database, DbValue, GridPage, NewColumn, ObjectKind, QueryOutcome, TableInfo,
 };
+use rustide_core::explorer::{self, TreeNode};
 use rustide_core::form::{
     format_hex_color, format_number, hsv_to_rgb, items_add, items_move, items_remove,
     parse_hex_color, parse_iso_date, parse_items, rgb_to_hsv, stored_path_for, Control,
@@ -83,6 +84,7 @@ use rustide_core::project::{
     scaffold_project_with_options, validate_project_name, LicenseChoice, Project, ProjectKind,
     ProjectOptions,
 };
+use rustide_core::project_config::{self, EnvVar, ProjectConfig, ResolvedRunConfig};
 use rustide_core::run::{plan_run, OutputLine, RunRegeneration, Running};
 use rustide_core::settings::{self, Settings};
 use rustide_core::setup::{
@@ -117,6 +119,9 @@ const FIND_INPUT_ID: &str = "find-input";
 /// Widget id of the New Project name field, so opening the
 /// wizard focuses it (Gambas: name first, ready to type).
 const NP_NAME_ID: &str = "new-project-name";
+/// Widget id of the Explorer inline name edit, so starting
+/// a create/rename focuses it ready to type.
+const EXPLORER_EDIT_ID: &str = "explorer-edit";
 /// Keep only the tail of the console (structured lines) so the
 /// bottom panel stays cheap. Panic/diagnostic rows keep their
 /// parsed file:line:col so they stay clickable.
@@ -1178,6 +1183,7 @@ enum MenuAction {
     ZoomReset,
     Theme(ThemeId),
     ToggleMaximize,
+    ProjectProperties,
 }
 
 impl cosmic::widget::menu::action::MenuAction for MenuAction {
@@ -1216,6 +1222,7 @@ impl cosmic::widget::menu::action::MenuAction for MenuAction {
             MenuAction::ZoomReset => Message::ViewZoomReset,
             MenuAction::Theme(theme) => Message::SettingsThemeSelected(*theme),
             MenuAction::ToggleMaximize => Message::ViewToggleMaximize,
+            MenuAction::ProjectProperties => Message::ProjectPropertiesOpen,
         }
     }
 }
@@ -1331,6 +1338,56 @@ pub enum ColourChannel {
     H,
     S,
     V,
+}
+
+/// An in-progress Explorer name edit (Tier 2 Stage 7): the
+/// inline input row at the top of the tree. One at a time;
+/// Enter/Create commits through the core validators,
+/// Escape/Cancel abandons it with nothing written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExplorerEdit {
+    NewFile { parent: PathBuf },
+    NewFolder { parent: PathBuf },
+    Rename { path: PathBuf },
+}
+
+/// Project Properties dialog draft (Tier 2 Stage 7): edited
+/// freely, validated + persisted only on Save, discarded on
+/// Cancel. `load_error` is the malformed-config-file warning
+/// shown in the dialog (Save then replaces the file — an
+/// explicit, informed click, never silent).
+#[derive(Debug, Clone)]
+struct ProjectDialogState {
+    args: String,
+    env: Vec<(String, String)>,
+    working_dir: String,
+    startup_form: Option<String>,
+    error: Option<String>,
+    load_error: Option<String>,
+}
+
+/// A Run decided by `App::prepare_run`: the `plan_run`
+/// rule applied to the startup/open form, plus the Project
+/// Properties cargo arguments, environment, working
+/// directory, and the plain-language notes logged before
+/// launching (nothing about Run is silent magic).
+#[derive(Debug)]
+struct PreparedRun {
+    plan: rustide_core::run::RunPlan,
+    form: Option<Form>,
+    cargo_args: Vec<String>,
+    env: Vec<(String, String)>,
+    cwd: PathBuf,
+    notes: Vec<String>,
+}
+
+/// A form file stem the designer/codegen can use as the
+/// form name (`Window1`, `FMain`): letter first, then
+/// letters/digits/underscore.
+fn valid_form_stem(stem: &str) -> bool {
+    let mut chars = stem.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 #[derive(Debug, Clone)]
@@ -1456,6 +1513,47 @@ pub enum Message {
     DebugFrameSelected(usize),
     // Project browser / tabs.
     TreeFileClicked(PathBuf),
+    // Explorer depth (Tier 2 Stage 7): recursive tree,
+    // filter, in-place file operations. The Explorer stays
+    // in its column; operations act on the selected row.
+    /// Folder row clicked: expand/collapse + select it.
+    ExplorerToggleDir(PathBuf),
+    ExplorerFilterChanged(String),
+    ExplorerFilterClear,
+    /// Rescan the tree from disk (header button).
+    ExplorerRefresh,
+    /// Row "…" button: toggle that row's action strip
+    /// (New file / New folder / Rename / Delete).
+    ExplorerMenuToggle(PathBuf),
+    /// Header New file / New folder: parent is the selected
+    /// folder (or selected file's folder, or project root).
+    ExplorerNewFile,
+    ExplorerNewFolder,
+    /// Action-strip New file / New folder inside this folder.
+    ExplorerNewFileIn(PathBuf),
+    ExplorerNewFolderIn(PathBuf),
+    ExplorerRenameStart(PathBuf),
+    /// Ask to delete: refused visibly when an open dirty
+    /// file is inside, else opens the confirm dialog.
+    ExplorerDeleteStart(PathBuf),
+    ExplorerDeleteConfirm,
+    ExplorerDeleteCancel,
+    ExplorerEditChanged(String),
+    ExplorerEditSubmit,
+    ExplorerEditCancel,
+    // Project Properties dialog (Tier 2 Stage 7): run args,
+    // env vars, working directory, startup form. Overlay
+    // dialog like Settings; Save validates + persists.
+    ProjectPropertiesOpen,
+    ProjectPropertiesCancel,
+    ProjectPropertiesSave,
+    ProjectArgsChanged(String),
+    ProjectWorkingDirChanged(String),
+    ProjectEnvKeyChanged(usize, String),
+    ProjectEnvValueChanged(usize, String),
+    ProjectEnvAdd,
+    ProjectEnvRemove(usize),
+    ProjectStartupFormSelected(Option<String>),
     BottomTabSelected(BottomTab),
     // Designer placement/pane (Erin, 2026-12-13): docked in
     // its own whole pane at launch, undocked to its own
@@ -4594,6 +4692,25 @@ pub struct App {
     /// Index of the current match within `find_matches` of
     /// the live buffer; clamped whenever matches recompute.
     find_index: usize,
+    // Explorer depth (Tier 2 Stage 7): the recursive tree
+    // (the flat `tree` above stays for the first-form pick
+    // and other flat consumers; both refresh together in
+    // `refresh_tree`), which folders are expanded, the text
+    // filter, the selected row, the row whose action strip
+    // is open, an in-progress name edit, the visible notice
+    // line (errors/refusals — never a silent nothing), and
+    // the pending delete confirmation.
+    explorer_tree: Vec<TreeNode>,
+    explorer_expanded: HashSet<PathBuf>,
+    explorer_filter: String,
+    explorer_selected: Option<PathBuf>,
+    explorer_menu_for: Option<PathBuf>,
+    explorer_edit: Option<ExplorerEdit>,
+    explorer_edit_text: String,
+    explorer_notice: Option<String>,
+    explorer_delete_confirm: Option<PathBuf>,
+    /// Project Properties dialog draft; `Some` = open.
+    project_dialog: Option<ProjectDialogState>,
 }
 
 use std::fs;
@@ -4697,9 +4814,7 @@ impl App {
                 self.i18n_dirty = false;
                 self.log(format!("Translations saved: {}", path.display()));
                 self.i18n_notice = Some(format!("Saved {}", path.display()));
-                if let Some(project) = &self.project {
-                    self.tree = project.tree_files();
-                }
+                self.refresh_tree();
                 true
             }
             Err(msg) => {
@@ -4737,9 +4852,7 @@ impl App {
                      use tr!(\"..\")",
                     path.display()
                 ));
-                if let Some(project) = &self.project {
-                    self.tree = project.tree_files();
-                }
+                self.refresh_tree();
             }
             Err(msg) => {
                 self.log(format!("Translations: {msg}"));
@@ -6099,6 +6212,9 @@ impl App {
                 GitEvent::Done(outcome) => {
                     self.git_busy = false;
                     self.git_rx = None;
+                    // Checkout/pull/stash change files on
+                    // disk; the Explorer rescans with them.
+                    self.refresh_tree();
                     match outcome.result {
                         Ok(data) => {
                             self.git_status = Some(data.snapshot.status);
@@ -6275,9 +6391,7 @@ impl App {
                         ));
                     }
                     // The new dist/ file belongs in the Explorer.
-                    if let Some(project) = &self.project {
-                        self.tree = project.tree_files();
-                    }
+                    self.refresh_tree();
                 }
                 Err(msg) => self.log(format!("Package failed: {msg}")),
             }
@@ -7526,7 +7640,7 @@ impl App {
         match form.to_json() {
             Ok(json) => match fs::write(&path, json) {
                 Ok(()) => {
-                    self.tree = project.tree_files();
+                    self.refresh_tree();
                     // Load into the designer wherever it lives
                     // (docked pane or popped window) — creating
                     // a form never changes the placement.
@@ -7664,9 +7778,24 @@ impl App {
             .unwrap_or_else(|| "project".to_string());
         let kind = detect_project_kind(&path);
         let project = Project::new(name, kind, path.clone());
-        self.tree = project.tree_files();
         self.breakpoints = Breakpoints::load(&path);
         self.project = Some(project);
+        // Explorer state belongs to the old project: reset
+        // it, with src/ and forms/ expanded as the flat list
+        // always showed them (Tier 2 Stage 7).
+        self.explorer_expanded = ["src", "forms"]
+            .iter()
+            .map(|d| path.join(d))
+            .filter(|d| d.is_dir())
+            .collect();
+        self.explorer_filter.clear();
+        self.explorer_selected = None;
+        self.explorer_menu_for = None;
+        self.explorer_edit = None;
+        self.explorer_notice = None;
+        self.explorer_delete_confirm = None;
+        self.project_dialog = None;
+        self.refresh_tree();
         // A new project starts with no tabs: the first form and
         // code file loaded below open the first ones.
         self.open_files.clear();
@@ -7825,6 +7954,659 @@ impl App {
             .map(|p| p.to_string_lossy().into_owned())
     }
 
+    /// Rescan both Explorer views of the project from disk:
+    /// the flat `tree` (first-form pick, legacy consumers)
+    /// and the recursive `explorer_tree`. Called after every
+    /// IDE operation that creates/removes files (save,
+    /// create form/file, Run regeneration, package/icon
+    /// writes, Explorer's own operations) and by the header
+    /// Refresh button, so the tree never shows a stale
+    /// listing after the IDE itself changed the disk.
+    /// Expansion/selection survive for paths that still
+    /// exist; vanished ones are pruned.
+    fn refresh_tree(&mut self) {
+        match &self.project {
+            Some(project) => {
+                self.tree = project.tree_files();
+                self.explorer_tree = explorer::scan_tree(&project.path);
+            }
+            None => {
+                self.tree.clear();
+                self.explorer_tree.clear();
+            }
+        }
+        self.explorer_expanded.retain(|p| p.is_dir());
+        if self.explorer_selected.as_ref().is_some_and(|p| !p.exists()) {
+            self.explorer_selected = None;
+        }
+        if self.explorer_menu_for.as_ref().is_some_and(|p| !p.exists()) {
+            self.explorer_menu_for = None;
+        }
+    }
+
+    /// Explorer failure, shown in the Explorer notice line
+    /// and logged — never a silent nothing.
+    fn explorer_fail(&mut self, message: String) {
+        self.log(message.clone());
+        self.explorer_notice = Some(message);
+    }
+
+    /// Expand every ancestor folder of `path` (inside the
+    /// project) so a newly created/renamed row is visible.
+    fn explorer_expand_ancestors(&mut self, path: &std::path::Path) {
+        let Some(root) = self.project.as_ref().map(|p| p.path.clone()) else {
+            return;
+        };
+        let mut current = path.parent().map(|p| p.to_path_buf());
+        while let Some(dir) = current {
+            if dir == root {
+                break;
+            }
+            current = dir.parent().map(|p| p.to_path_buf());
+            self.explorer_expanded.insert(dir);
+        }
+    }
+
+    /// Where a header New file/folder lands (core rule:
+    /// selected folder, else selected file's folder, else
+    /// project root).
+    fn explorer_new_parent(&self) -> Option<PathBuf> {
+        let project = self.project.as_ref()?;
+        let selected = self.explorer_selected.as_deref();
+        let is_dir = selected.is_some_and(|p| p.is_dir());
+        Some(explorer::new_entry_parent(&project.path, selected, is_dir))
+    }
+
+    fn explorer_begin_edit(&mut self, edit: ExplorerEdit, text: String) -> Task<Message> {
+        self.explorer_edit = Some(edit);
+        self.explorer_edit_text = text;
+        self.explorer_notice = None;
+        self.explorer_menu_for = None;
+        self.designer_focused = false;
+        cosmic::iced::widget::operation::focus(WidgetId::new(EXPLORER_EDIT_ID))
+    }
+
+    /// Commit the inline name edit (Enter / Create / Rename
+    /// button). Validation and the filesystem operation are
+    /// the core's; a refusal keeps the edit open with the
+    /// reason in the notice line so the name can be fixed.
+    fn explorer_submit_edit(&mut self) {
+        let Some(edit) = self.explorer_edit.clone() else {
+            return;
+        };
+        let Some(root) = self.project.as_ref().map(|p| p.path.clone()) else {
+            self.explorer_fail("Open a project first.".to_string());
+            return;
+        };
+        let name = self.explorer_edit_text.clone();
+        match edit {
+            ExplorerEdit::NewFile { parent } => {
+                // A new .form.json gets a real empty form, not
+                // an empty file the designer cannot parse.
+                let form_stem = name
+                    .trim()
+                    .strip_suffix(".form.json")
+                    .map(|s| s.to_string());
+                if let Some(stem) = &form_stem {
+                    if !valid_form_stem(stem) {
+                        self.explorer_fail(format!(
+                            "Form name {stem:?} must start with a letter and contain only letters, digits and '_' (e.g. Window1.form.json)."
+                        ));
+                        return;
+                    }
+                }
+                match explorer::create_file(&root, &parent, &name) {
+                    Ok(path) => {
+                        if let Some(stem) = form_stem {
+                            let form = Form::new(stem, 640, 480);
+                            let written = form
+                                .to_json()
+                                .map_err(|e| e.to_string())
+                                .and_then(|json| fs::write(&path, json).map_err(|e| e.to_string()));
+                            if let Err(e) = written {
+                                self.explorer_fail(format!(
+                                    "Created {} but could not write the empty form into it: {e}",
+                                    path.display()
+                                ));
+                                self.explorer_edit = None;
+                                self.refresh_tree();
+                                return;
+                            }
+                        }
+                        self.explorer_edit = None;
+                        self.explorer_notice = None;
+                        self.refresh_tree();
+                        self.explorer_expand_ancestors(&path);
+                        self.explorer_selected = Some(path.clone());
+                        self.log(format!("Created {}", path.display()));
+                        // Open what was just created, the same
+                        // way a tree click would.
+                        let _ = self.update(Message::TreeFileClicked(path));
+                    }
+                    Err(e) => self.explorer_fail(e),
+                }
+            }
+            ExplorerEdit::NewFolder { parent } => {
+                match explorer::create_dir(&root, &parent, &name) {
+                    Ok(path) => {
+                        self.explorer_edit = None;
+                        self.explorer_notice = None;
+                        self.refresh_tree();
+                        self.explorer_expand_ancestors(&path);
+                        self.explorer_selected = Some(path.clone());
+                        self.log(format!("Created folder {}", path.display()));
+                    }
+                    Err(e) => self.explorer_fail(e),
+                }
+            }
+            ExplorerEdit::Rename { path } => {
+                if let Some(stem) = name.trim().strip_suffix(".form.json") {
+                    if !valid_form_stem(stem) {
+                        self.explorer_fail(format!(
+                            "Form name {stem:?} must start with a letter and contain only letters, digits and '_' (e.g. Window1.form.json)."
+                        ));
+                        return;
+                    }
+                }
+                match explorer::rename_entry(&root, &path, &name) {
+                    Ok(new_path) => {
+                        self.explorer_edit = None;
+                        self.explorer_notice = None;
+                        self.explorer_apply_rename(&root, &path, &new_path);
+                        self.refresh_tree();
+                        self.explorer_expand_ancestors(&new_path);
+                        self.explorer_selected = Some(new_path.clone());
+                        self.log(format!(
+                            "Renamed {} to {}",
+                            path.display(),
+                            new_path.display()
+                        ));
+                    }
+                    Err(e) => self.explorer_fail(e),
+                }
+            }
+        }
+    }
+
+    /// Follow a rename through everything that holds the old
+    /// path: editor tabs + stashes, designer form tabs, the
+    /// open form, LSP-opened set, form undo stacks,
+    /// breakpoints (relative strings), Explorer expansion,
+    /// and the Project Properties startup form. Renaming a
+    /// `.form.json` also updates the form's internal name to
+    /// the new file stem, so codegen (`<form>_ui.rs`) follows
+    /// the file; renaming a form away from `.form.json`
+    /// closes it in the designer and clears a startup-form
+    /// reference, both logged.
+    fn explorer_apply_rename(
+        &mut self,
+        root: &std::path::Path,
+        old: &std::path::Path,
+        new: &std::path::Path,
+    ) {
+        let remap =
+            |path: &PathBuf| explorer::remap_path(path, old, new).unwrap_or_else(|| path.clone());
+        self.open_files = self.open_files.iter().map(&remap).collect();
+        self.file_texts = std::mem::take(&mut self.file_texts)
+            .into_iter()
+            .map(|(path, text)| (remap(&path), text))
+            .collect();
+        if let Some(path) = &self.editor_path {
+            self.editor_path = Some(remap(path));
+        }
+        self.designer_form_tabs = self.designer_form_tabs.iter().map(&remap).collect();
+        let open_form_renamed = self.form_path.as_deref() == Some(old);
+        if let Some(path) = &self.form_path {
+            self.form_path = Some(remap(path));
+        }
+        self.lsp_opened = self.lsp_opened.iter().map(&remap).collect();
+        for stack in [&mut self.form_undo_stack, &mut self.form_redo_stack] {
+            for (path, _) in stack.iter_mut() {
+                if let Some(p) = path {
+                    *p = remap(p);
+                }
+            }
+        }
+        self.explorer_expanded = self.explorer_expanded.iter().map(&remap).collect();
+        // Breakpoints store project-relative strings.
+        if let (Ok(old_rel), Ok(new_rel)) = (old.strip_prefix(root), new.strip_prefix(root)) {
+            let old_rel = old_rel.to_path_buf();
+            let mut changed = false;
+            let items: Vec<_> = self.breakpoints.items.iter().cloned().collect();
+            for bp in items {
+                if let Some(rest) =
+                    explorer::remap_path(std::path::Path::new(&bp.file), &old_rel, new_rel)
+                {
+                    self.breakpoints.remove(&bp.file, bp.line);
+                    self.breakpoints.add(&rest.to_string_lossy(), bp.line);
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = self.breakpoints.save(root);
+            }
+        }
+        // Form internal name follows the file stem.
+        let new_is_form = new
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(".form.json"));
+        let old_is_form = old
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(".form.json"));
+        if new_is_form && new.is_file() {
+            let stem = new
+                .file_name()
+                .map(|n| {
+                    n.to_string_lossy()
+                        .trim_end_matches(".form.json")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            match fs::read_to_string(new)
+                .map_err(|e| e.to_string())
+                .and_then(|json| Form::from_json(&json).map_err(|e| e.to_string()))
+            {
+                Ok(mut form) => {
+                    if form.name != stem {
+                        form.name = stem.clone();
+                        if open_form_renamed {
+                            if let Some(open) = &mut self.form {
+                                open.name = stem.clone();
+                            }
+                        }
+                        match form
+                            .to_json()
+                            .map_err(|e| e.to_string())
+                            .and_then(|json| fs::write(new, json).map_err(|e| e.to_string()))
+                        {
+                            Ok(()) => self.log(format!(
+                                "Form renamed to {stem} (its generated module is now src/{}_ui.rs).",
+                                codegen::snake_ident(&stem)
+                            )),
+                            Err(e) => self.explorer_fail(format!(
+                                "Renamed the file, but could not update the form name inside it: {e}"
+                            )),
+                        }
+                    }
+                }
+                Err(e) => self.explorer_fail(format!(
+                    "Renamed to {}, but its contents are not a valid form ({e}) — the designer cannot open it until that is fixed.",
+                    new.display()
+                )),
+            }
+        }
+        if old_is_form && !new_is_form && open_form_renamed {
+            self.form = None;
+            self.form_path = None;
+            self.form_dirty = false;
+            self.designer_form_tabs.retain(|p| p != new);
+            self.designer_active = DesignerActive::Flex;
+            self.clear_selection();
+            self.log(
+                "The open form was renamed away from .form.json — closed it in the designer."
+                    .to_string(),
+            );
+        }
+        self.explorer_update_startup_form(root, Some((old, new)), None);
+    }
+
+    /// Keep the Project Properties startup form pointing at
+    /// the same file across a rename, or clear it when the
+    /// file is deleted / renamed away from `.form.json`.
+    /// Exactly one of `renamed` / `deleted` is given. A
+    /// malformed config is reported, never overwritten here.
+    fn explorer_update_startup_form(
+        &mut self,
+        root: &std::path::Path,
+        renamed: Option<(&std::path::Path, &std::path::Path)>,
+        deleted: Option<&std::path::Path>,
+    ) {
+        let mut config = match project_config::load_project_config(root) {
+            Ok(config) => config,
+            Err(e) => {
+                self.log(format!("Project Properties startup form not updated: {e}"));
+                return;
+            }
+        };
+        let Some(rel) = config.startup_form.clone() else {
+            return;
+        };
+        let startup_abs = root.join(&rel);
+        let updated = if let Some((old, new)) = renamed {
+            match explorer::remap_path(&startup_abs, old, new) {
+                Some(moved)
+                    if moved
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().ends_with(".form.json")) =>
+                {
+                    moved
+                        .strip_prefix(root)
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                }
+                Some(_) => None,
+                None => return,
+            }
+        } else if let Some(deleted) = deleted {
+            if explorer::path_within(&startup_abs, deleted) {
+                None
+            } else {
+                return;
+            }
+        } else {
+            return;
+        };
+        if updated.as_deref() == Some(rel.as_str()) {
+            return;
+        }
+        config.startup_form = updated.clone();
+        match project_config::save_project_config(root, &config) {
+            Ok(()) => self.log(match &updated {
+                Some(rel) => {
+                    format!("Project Properties startup form updated to {rel}.")
+                }
+                None => "Project Properties startup form cleared (the form is gone). Run uses the open form / main binary again.".to_string(),
+            }),
+            Err(e) => self.log(format!(
+                "Could not update the Project Properties startup form: {e}"
+            )),
+        }
+    }
+
+    /// Ask to delete `path`: refuse visibly when an open
+    /// dirty file (editor tab or the designer form) is the
+    /// target or inside it — unsaved work is never deleted
+    /// under the user — else open the confirm dialog naming
+    /// the full path.
+    fn explorer_request_delete(&mut self, path: PathBuf) {
+        let Some(root) = self.project.as_ref().map(|p| p.path.clone()) else {
+            self.explorer_fail("Open a project first.".to_string());
+            return;
+        };
+        if let Err(e) = explorer::validate_within_root(&root, &path) {
+            self.explorer_fail(e);
+            return;
+        }
+        for dirty in self.dirty_files() {
+            if explorer::path_within(&dirty, &path) {
+                self.explorer_fail(format!(
+                    "Not deleting {}: {} has unsaved changes. Save or close it first.",
+                    path.display(),
+                    dirty.display()
+                ));
+                return;
+            }
+        }
+        if self.form_dirty
+            && self
+                .form_path
+                .as_ref()
+                .is_some_and(|p| explorer::path_within(p, &path))
+        {
+            self.explorer_fail(format!(
+                "Not deleting {}: the open form has unsaved changes. Save it first.",
+                path.display()
+            ));
+            return;
+        }
+        self.explorer_menu_for = None;
+        self.explorer_notice = None;
+        self.explorer_delete_confirm = Some(path);
+    }
+
+    /// The confirmed permanent delete (the dialog named the
+    /// full path). Open clean tabs/form inside the deleted
+    /// path close; breakpoints and the startup-form
+    /// reference are cleaned up; the tree rescans.
+    fn explorer_confirm_delete(&mut self) {
+        let Some(path) = self.explorer_delete_confirm.clone() else {
+            return;
+        };
+        let Some(root) = self.project.as_ref().map(|p| p.path.clone()) else {
+            self.explorer_delete_confirm = None;
+            return;
+        };
+        match explorer::delete_entry(&root, &path) {
+            Ok(()) => {
+                self.explorer_delete_confirm = None;
+                self.explorer_close_deleted(&root, &path);
+                self.explorer_update_startup_form(&root, None, Some(&path));
+                self.refresh_tree();
+                self.log(format!("Deleted {} permanently.", path.display()));
+            }
+            Err(e) => {
+                // Dialog stays open with the reason showing.
+                self.explorer_notice = Some(e.clone());
+                self.log(e);
+            }
+        }
+    }
+
+    fn explorer_close_deleted(&mut self, root: &std::path::Path, deleted: &std::path::Path) {
+        self.open_files
+            .retain(|p| !explorer::path_within(p, deleted));
+        self.file_texts
+            .retain(|p, _| !explorer::path_within(p, deleted));
+        self.lsp_opened
+            .retain(|p| !explorer::path_within(p, deleted));
+        self.designer_form_tabs
+            .retain(|p| !explorer::path_within(p, deleted));
+        self.explorer_expanded
+            .retain(|p| !explorer::path_within(p, deleted));
+        if self
+            .explorer_selected
+            .as_ref()
+            .is_some_and(|p| explorer::path_within(p, deleted))
+        {
+            self.explorer_selected = None;
+        }
+        if self
+            .form_path
+            .as_ref()
+            .is_some_and(|p| explorer::path_within(p, deleted))
+        {
+            self.form = None;
+            self.form_path = None;
+            self.form_dirty = false;
+            self.designer_active = DesignerActive::Flex;
+            self.clear_selection();
+            self.log("The open form was deleted — designer cleared.".to_string());
+        }
+        if self
+            .editor_path
+            .as_ref()
+            .is_some_and(|p| explorer::path_within(p, deleted))
+        {
+            self.editor = EditorContent::new();
+            self.editor_path = None;
+            self.editor_dirty = false;
+            self.outline.clear();
+            self.outline_dirty = false;
+            match self.open_files.last().cloned() {
+                Some(next) => self.load_code_file(&next),
+                None => self.rescan_tasks(),
+            }
+        }
+        // Breakpoints inside the deleted path go too.
+        if let Ok(rel) = deleted.strip_prefix(root) {
+            let rel = rel.to_path_buf();
+            let items: Vec<_> = self.breakpoints.items.iter().cloned().collect();
+            let mut changed = false;
+            for bp in items {
+                if explorer::path_within(std::path::Path::new(&bp.file), &rel) {
+                    self.breakpoints.remove(&bp.file, bp.line);
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = self.breakpoints.save(root);
+            }
+        }
+    }
+
+    /// Open Project Properties: draft from the saved config
+    /// (defaults when there is no file; a malformed file
+    /// opens with its warning showing and defaults in the
+    /// fields, so Save is an informed replacement).
+    fn project_properties_open(&mut self) {
+        let Some(root) = self.project.as_ref().map(|p| p.path.clone()) else {
+            self.log("Open a project first, then Project Properties.");
+            return;
+        };
+        let (config, load_error) = match project_config::load_project_config(&root) {
+            Ok(config) => (config, None),
+            Err(e) => (ProjectConfig::default(), Some(e)),
+        };
+        let mut env: Vec<(String, String)> = config
+            .env
+            .iter()
+            .map(|v| (v.key.clone(), v.value.clone()))
+            .collect();
+        if env.is_empty() {
+            env.push((String::new(), String::new()));
+        }
+        self.project_dialog = Some(ProjectDialogState {
+            args: project_config::format_run_args(&config.run_args),
+            env,
+            working_dir: config.working_dir,
+            startup_form: config.startup_form,
+            error: None,
+            load_error,
+        });
+        self.designer_focused = false;
+    }
+
+    /// Save Project Properties: parse + validate everything
+    /// (the core resolver — same checks Run runs), persist,
+    /// close. Any failure stays in the dialog, visible, with
+    /// nothing written.
+    fn project_properties_save(&mut self) {
+        let Some(dialog) = self.project_dialog.clone() else {
+            return;
+        };
+        let Some(root) = self.project.as_ref().map(|p| p.path.clone()) else {
+            return;
+        };
+        let fail = |app: &mut Self, message: String| {
+            if let Some(dialog) = &mut app.project_dialog {
+                dialog.error = Some(message);
+            }
+        };
+        let run_args = match project_config::parse_run_args(&dialog.args) {
+            Ok(args) => args,
+            Err(e) => return fail(self, e),
+        };
+        let config = ProjectConfig {
+            run_args,
+            env: dialog
+                .env
+                .iter()
+                .filter(|(k, v)| !(k.trim().is_empty() && v.is_empty()))
+                .map(|(k, v)| EnvVar {
+                    key: k.trim().to_string(),
+                    value: v.clone(),
+                })
+                .collect(),
+            working_dir: dialog.working_dir.trim().to_string(),
+            startup_form: dialog.startup_form.clone(),
+        };
+        if let Err(e) = project_config::resolve_run_config(&root, &config) {
+            return fail(self, e);
+        }
+        match project_config::save_project_config(&root, &config) {
+            Ok(()) => {
+                self.project_dialog = None;
+                self.refresh_tree();
+                self.log(format!(
+                    "Saved Project Properties to {} (Run uses them; Build/Debug/Package do not).",
+                    project_config::config_path(&root).display()
+                ));
+            }
+            Err(e) => fail(self, e),
+        }
+    }
+
+    /// Decide a Run from the saved Project Properties plus
+    /// the existing `plan_run` rule. The config is re-read
+    /// every Run (hand edits apply); a malformed/invalid
+    /// config refuses the Run with the reason instead of
+    /// launching with silently different settings. When a
+    /// startup form is set it — not whichever form happens
+    /// to be open — is regenerated and launched; when it is
+    /// the open form, the in-memory (just-saved) form is
+    /// used, exactly as before.
+    fn prepare_run(&self, project_path: &std::path::Path) -> Result<PreparedRun, String> {
+        let config = project_config::load_project_config(project_path)?;
+        let resolved: ResolvedRunConfig =
+            project_config::resolve_run_config(project_path, &config)?;
+        let mut notes = Vec::new();
+        let form = match &resolved.startup_form {
+            Some(path) => {
+                notes.push(format!(
+                    "Run: startup form {} (Project Properties).",
+                    path.display()
+                ));
+                if self.form_path.as_ref() == Some(path) {
+                    self.form.clone()
+                } else {
+                    let json = fs::read_to_string(path).map_err(|e| {
+                        format!(
+                            "Cannot read startup form {}: {e} — not running.",
+                            path.display()
+                        )
+                    })?;
+                    Some(Form::from_json(&json).map_err(|e| {
+                        format!(
+                            "Cannot parse startup form {}: {e} — not running.",
+                            path.display()
+                        )
+                    })?)
+                }
+            }
+            None => self.form.clone(),
+        };
+        let plan = plan_run(project_path, form.as_ref());
+        let mut cargo_args = plan.args.clone();
+        if resolved.working_dir != project_path {
+            cargo_args.push("--manifest-path".to_string());
+            cargo_args.push(
+                project_path
+                    .join("Cargo.toml")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            notes.push(format!(
+                "Run: working directory {} (Project Properties).",
+                resolved.working_dir.display()
+            ));
+        }
+        if !resolved.args.is_empty() {
+            notes.push(format!(
+                "Run: arguments {} (Project Properties).",
+                project_config::format_run_args(&resolved.args)
+            ));
+            cargo_args.push("--".to_string());
+            cargo_args.extend(resolved.args.iter().cloned());
+        }
+        if !resolved.env.is_empty() {
+            // Keys only: values may be secrets and the
+            // Terminal is not the place to echo them.
+            let keys: Vec<&str> = resolved.env.iter().map(|(k, _)| k.as_str()).collect();
+            notes.push(format!(
+                "Run: environment {} (Project Properties).",
+                keys.join(", ")
+            ));
+        }
+        Ok(PreparedRun {
+            plan,
+            form,
+            cargo_args,
+            env: resolved.env,
+            cwd: resolved.working_dir,
+            notes,
+        })
+    }
+
     fn save_form(&mut self) {
         if let (Some(form), Some(path)) = (&self.form, &self.form_path) {
             match form.to_json() {
@@ -7850,9 +8632,7 @@ impl App {
                 self.rescan_tasks();
                 // A first save of a "+" tab creates the file on
                 // disk — rescan the tree so the Explorer gains it.
-                if let Some(project) = &self.project {
-                    self.tree = project.tree_files();
-                }
+                self.refresh_tree();
                 self.log(format!("Saved {}", path.display()));
             }
             Err(e) => self.log(format!("Cannot save {}: {e}", path.display())),
@@ -7882,7 +8662,9 @@ impl App {
             || self.show_quit_dialog
             || self.import_report.is_some()
             || self.import_error.is_some()
-            || self.show_save_as_fallback;
+            || self.show_save_as_fallback
+            || self.project_dialog.is_some()
+            || self.explorer_delete_confirm.is_some();
         match key {
             // Tier 1 designer shortcuts: F4 Properties panel,
             // F6 Toolbox panel (same Settings fields as the
@@ -8012,6 +8794,28 @@ impl App {
                 if self.show_new_dialog && self.wizard_step == 0 =>
             {
                 return self.update(Message::NewProjectCreate);
+            }
+            // Escape (Tier 2 Stage 7): modal dialogs first
+            // (delete confirm cancels, Project Properties
+            // discards its draft), then an Explorer name
+            // edit, then the Explorer filter.
+            keyboard::Key::Named(keyboard::key::Named::Escape)
+                if self.explorer_delete_confirm.is_some() =>
+            {
+                return self.update(Message::ExplorerDeleteCancel);
+            }
+            keyboard::Key::Named(keyboard::key::Named::Escape) if self.project_dialog.is_some() => {
+                return self.update(Message::ProjectPropertiesCancel);
+            }
+            keyboard::Key::Named(keyboard::key::Named::Escape)
+                if self.explorer_edit.is_some() && !in_designer =>
+            {
+                return self.update(Message::ExplorerEditCancel);
+            }
+            keyboard::Key::Named(keyboard::key::Named::Escape)
+                if !self.explorer_filter.is_empty() && !in_designer && !dialog_open =>
+            {
+                return self.update(Message::ExplorerFilterClear);
             }
             // Escape: an open "+" add menu first (mockup:
             // Escape closes the menu), then completion panel,
@@ -8371,9 +9175,7 @@ impl App {
                 self.editor_path = Some(path.clone());
                 self.editor_dirty = false;
                 self.rescan_tasks();
-                if let Some(project) = &self.project {
-                    self.tree = project.tree_files();
-                }
+                self.refresh_tree();
                 self.log(format!("Saved as {}", path.display()));
             }
             Err(e) => self.log(format!("Save As: cannot write {}: {e}", path.display())),
@@ -8389,7 +9191,11 @@ impl App {
     /// `src/bin/<form>.rs` and runs that binary, leaving the
     /// project's own `main.rs` untouched. Either form path adds
     /// the libcosmic dependency to Cargo.toml when absent —
-    /// logged, never silent.
+    /// logged, never silent. Project Properties (Tier 2
+    /// Stage 7) layer on top via `prepare_run`: a startup
+    /// form replaces the open form in that rule, and run
+    /// arguments / environment / working directory apply to
+    /// the spawned cargo (and so to the program).
     fn run_project(&mut self) {
         if self.dap_status.is_active() {
             self.log(
@@ -8414,12 +9220,22 @@ impl App {
         if self.editor_dirty {
             self.save_code();
         }
-        let plan = plan_run(&project_path, self.form.as_ref());
+        let prepared = match self.prepare_run(&project_path) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.log(e);
+                return;
+            }
+        };
+        let plan = &prepared.plan;
         self.log(plan.explanation.clone());
+        for note in &prepared.notes {
+            self.log(note.clone());
+        }
         if plan.ensure_libcosmic && !self.ensure_libcosmic_dep(&project_path) {
             return;
         }
-        if let (Some(regen), Some(form)) = (plan.regenerate, self.form.clone()) {
+        if let (Some(regen), Some(form)) = (plan.regenerate, prepared.form.clone()) {
             let (path, code) = match regen {
                 RunRegeneration::UiModule => (
                     project_path
@@ -8455,12 +9271,15 @@ impl App {
                 return;
             }
             // A regenerated file may be new to the Explorer tree.
-            if let Some(project) = &self.project {
-                self.tree = project.tree_files();
-            }
+            self.refresh_tree();
         }
-        let args: Vec<&str> = plan.args.iter().map(String::as_str).collect();
-        self.spawn_cargo(&args, &plan.label);
+        let args: Vec<&str> = prepared.cargo_args.iter().map(String::as_str).collect();
+        let env: Vec<(&str, &str)> = prepared
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        self.spawn_cargo_in(&args, &plan.label, &env, &prepared.cwd);
     }
 
     /// Add the pinned libcosmic dependency to the project's
@@ -8571,6 +9390,26 @@ impl App {
             self.log("No project open — create or open a project first.");
             return false;
         };
+        self.spawn_cargo_in(args, label, extra_env, &project_path)
+    }
+
+    /// [`Self::spawn_cargo_env`] in a chosen working
+    /// directory (Project Properties, Tier 2 Stage 7): cargo
+    /// runs the program in its own working directory, so
+    /// spawning cargo there is what makes the configured
+    /// working directory real. Build/Debug/Package keep the
+    /// project root via `spawn_cargo`/`spawn_cargo_env`.
+    fn spawn_cargo_in(
+        &mut self,
+        args: &[&str],
+        label: &str,
+        extra_env: &[(&str, &str)],
+        cwd: &std::path::Path,
+    ) -> bool {
+        if self.project.is_none() {
+            self.log("No project open — create or open a project first.");
+            return false;
+        }
         if self.running.is_some() {
             self.log("A process is already running — Stop it first.");
             return false;
@@ -8584,12 +9423,12 @@ impl App {
         self.log(format!(
             "$ cargo {}  (in {})",
             args.join(" "),
-            project_path.display()
+            cwd.display()
         ));
         match Running::spawn_env(
             "cargo",
             args,
-            &project_path,
+            cwd,
             &[
                 &[("RUST_BACKTRACE", "1"), ("CARGO_TERM_COLOR", "never")][..],
                 extra_env,
@@ -9995,6 +10834,12 @@ impl App {
             entry("Save", MenuAction::Save, can_save),
             entry("Save As…", MenuAction::SaveAs, has_file),
             menu::Item::Divider,
+            entry(
+                "Project Properties…",
+                MenuAction::ProjectProperties,
+                self.project.is_some(),
+            ),
+            menu::Item::Divider,
             entry("Quit RustyIDE", MenuAction::Quit, true),
         ];
 
@@ -10951,6 +11796,16 @@ impl Application for App {
             find_query: String::new(),
             find_case_sensitive: false,
             find_index: 0,
+            explorer_tree: Vec::new(),
+            explorer_expanded: HashSet::new(),
+            explorer_filter: String::new(),
+            explorer_selected: None,
+            explorer_menu_for: None,
+            explorer_edit: None,
+            explorer_edit_text: String::new(),
+            explorer_notice: None,
+            explorer_delete_confirm: None,
+            project_dialog: None,
         };
         // IDE settings (Settings round; the file and its
         // rules date from the icon round): loaded once. A
@@ -11180,14 +12035,21 @@ impl Application for App {
         vec![self.pill_tab_bar(tabs, add)]
     }
 
-    /// Modal dialogs, in priority order: Settings, Quit guard,
+    /// Modal dialogs, in priority order: Explorer delete
+    /// confirm, Settings, Project Properties, Quit guard,
     /// New Project wizard, Import Project, Save As fallback.
     /// All are libcosmic `Application::dialog` overlays —
     /// never in-flow, so opening one cannot squeeze the IDE
     /// underneath (2026-12-08 lesson).
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        if self.explorer_delete_confirm.is_some() {
+            return Some(self.explorer_delete_dialog());
+        }
         if self.show_settings_dialog {
             return Some(self.settings_dialog());
+        }
+        if self.project_dialog.is_some() {
+            return Some(self.project_properties_dialog());
         }
         if self.show_quit_dialog {
             return Some(self.quit_dialog());
@@ -11339,6 +12201,19 @@ impl Application for App {
             | Message::EditorTab
             | Message::EditorUnindent
             | Message::OutlineItemClicked(_)
+            | Message::ExplorerToggleDir(_)
+            | Message::ExplorerFilterChanged(_)
+            | Message::ExplorerFilterClear
+            | Message::ExplorerRefresh
+            | Message::ExplorerMenuToggle(_)
+            | Message::ExplorerNewFile
+            | Message::ExplorerNewFolder
+            | Message::ExplorerNewFileIn(_)
+            | Message::ExplorerNewFolderIn(_)
+            | Message::ExplorerRenameStart(_)
+            | Message::ExplorerDeleteStart(_)
+            | Message::ExplorerEditChanged(_)
+            | Message::ProjectPropertiesOpen
             | Message::RailFiles
             | Message::RailGit
             | Message::RailDatabase
@@ -12182,6 +13057,8 @@ impl Application for App {
                 Task::none()
             }
             Message::TreeFileClicked(path) => {
+                self.explorer_selected = Some(path.clone());
+                self.explorer_menu_for = None;
                 let is_form = path.extension().map(|e| e == "json").unwrap_or(false)
                     && path
                         .file_name()
@@ -12206,6 +13083,160 @@ impl Application for App {
                     self.show_code_pane();
                     Task::none()
                 }
+            }
+            Message::ExplorerToggleDir(path) => {
+                self.explorer_selected = Some(path.clone());
+                self.explorer_menu_for = None;
+                if !self.explorer_expanded.remove(&path) {
+                    self.explorer_expanded.insert(path);
+                }
+                Task::none()
+            }
+            Message::ExplorerFilterChanged(v) => {
+                self.explorer_filter = v;
+                Task::none()
+            }
+            Message::ExplorerFilterClear => {
+                self.explorer_filter.clear();
+                Task::none()
+            }
+            Message::ExplorerRefresh => {
+                self.refresh_tree();
+                self.log("Explorer refreshed from disk.");
+                Task::none()
+            }
+            Message::ExplorerMenuToggle(path) => {
+                self.explorer_selected = Some(path.clone());
+                self.explorer_menu_for = if self.explorer_menu_for.as_ref() == Some(&path) {
+                    None
+                } else {
+                    Some(path)
+                };
+                Task::none()
+            }
+            Message::ExplorerNewFile => match self.explorer_new_parent() {
+                Some(parent) => {
+                    self.explorer_begin_edit(ExplorerEdit::NewFile { parent }, String::new())
+                }
+                None => {
+                    self.explorer_fail("Open a project first.".to_string());
+                    Task::none()
+                }
+            },
+            Message::ExplorerNewFolder => match self.explorer_new_parent() {
+                Some(parent) => {
+                    self.explorer_begin_edit(ExplorerEdit::NewFolder { parent }, String::new())
+                }
+                None => {
+                    self.explorer_fail("Open a project first.".to_string());
+                    Task::none()
+                }
+            },
+            Message::ExplorerNewFileIn(parent) => {
+                self.explorer_begin_edit(ExplorerEdit::NewFile { parent }, String::new())
+            }
+            Message::ExplorerNewFolderIn(parent) => {
+                self.explorer_begin_edit(ExplorerEdit::NewFolder { parent }, String::new())
+            }
+            Message::ExplorerRenameStart(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.explorer_selected = Some(path.clone());
+                self.explorer_begin_edit(ExplorerEdit::Rename { path }, name)
+            }
+            Message::ExplorerDeleteStart(path) => {
+                self.explorer_request_delete(path);
+                Task::none()
+            }
+            Message::ExplorerDeleteConfirm => {
+                self.explorer_confirm_delete();
+                Task::none()
+            }
+            Message::ExplorerDeleteCancel => {
+                if let Some(path) = self.explorer_delete_confirm.take() {
+                    self.log(format!("Delete cancelled — {} kept.", path.display()));
+                }
+                self.explorer_notice = None;
+                Task::none()
+            }
+            Message::ExplorerEditChanged(v) => {
+                self.explorer_edit_text = v;
+                Task::none()
+            }
+            Message::ExplorerEditSubmit => {
+                self.explorer_submit_edit();
+                Task::none()
+            }
+            Message::ExplorerEditCancel => {
+                self.explorer_edit = None;
+                self.explorer_edit_text.clear();
+                self.explorer_notice = None;
+                Task::none()
+            }
+            Message::ProjectPropertiesOpen => {
+                self.project_properties_open();
+                Task::none()
+            }
+            Message::ProjectPropertiesCancel => {
+                self.project_dialog = None;
+                Task::none()
+            }
+            Message::ProjectPropertiesSave => {
+                self.project_properties_save();
+                Task::none()
+            }
+            Message::ProjectArgsChanged(v) => {
+                if let Some(dialog) = &mut self.project_dialog {
+                    dialog.args = v;
+                }
+                Task::none()
+            }
+            Message::ProjectWorkingDirChanged(v) => {
+                if let Some(dialog) = &mut self.project_dialog {
+                    dialog.working_dir = v;
+                }
+                Task::none()
+            }
+            Message::ProjectEnvKeyChanged(i, v) => {
+                if let Some(dialog) = &mut self.project_dialog {
+                    if let Some(row) = dialog.env.get_mut(i) {
+                        row.0 = v;
+                    }
+                }
+                Task::none()
+            }
+            Message::ProjectEnvValueChanged(i, v) => {
+                if let Some(dialog) = &mut self.project_dialog {
+                    if let Some(row) = dialog.env.get_mut(i) {
+                        row.1 = v;
+                    }
+                }
+                Task::none()
+            }
+            Message::ProjectEnvAdd => {
+                if let Some(dialog) = &mut self.project_dialog {
+                    dialog.env.push((String::new(), String::new()));
+                }
+                Task::none()
+            }
+            Message::ProjectEnvRemove(i) => {
+                if let Some(dialog) = &mut self.project_dialog {
+                    if i < dialog.env.len() {
+                        dialog.env.remove(i);
+                    }
+                    if dialog.env.is_empty() {
+                        dialog.env.push((String::new(), String::new()));
+                    }
+                }
+                Task::none()
+            }
+            Message::ProjectStartupFormSelected(v) => {
+                if let Some(dialog) = &mut self.project_dialog {
+                    dialog.startup_form = v;
+                }
+                Task::none()
             }
             Message::BottomTabSelected(tab) => {
                 self.bottom_tab = tab;
@@ -12378,6 +13409,9 @@ impl Application for App {
                 } else {
                     self.show_code_pane();
                     self.explorer_collapsed = false;
+                    // Coming back to the Explorer rescans, so
+                    // files changed outside the IDE show up.
+                    self.refresh_tree();
                 }
                 Task::none()
             }
@@ -13251,9 +14285,7 @@ impl Application for App {
                 match self.icon_ed.image.save_png(&path) {
                     Ok(()) => {
                         self.icon_ed.path_input = path.display().to_string();
-                        if let Some(project) = &self.project {
-                            self.tree = project.tree_files();
-                        }
+                        self.refresh_tree();
                         self.icon_succeed(format!("Saved {}", path.display()));
                     }
                     Err(msg) => self.icon_fail(msg),
@@ -13270,9 +14302,7 @@ impl Application for App {
                         let project_path = project.path.clone();
                         match icon::export_icon_set(&self.icon_ed.image, &project_path) {
                             Ok(written) => {
-                                if let Some(project) = &self.project {
-                                    self.tree = project.tree_files();
-                                }
+                                self.refresh_tree();
                                 self.icon_succeed(format!(
                                     "Exported {} files: {} (256, the one Package installs) \
                                      + assets/icons/icon-16/32/48/64/128/256.png",
@@ -16028,13 +17058,20 @@ impl App {
             .into()
     }
 
-    /// Explorer column (UI restyle round): the project name,
-    /// files grouped by directory (Cargo.toml + top-level files
-    /// under the project name, then `src/`, `forms/`), the
-    /// active file marked, the Open-path fallback row, and the
-    /// Outline of the open file below. Fixed 230px, scrolling.
+    /// Explorer column: project name, header actions (New
+    /// file / New folder / Refresh / Project Properties),
+    /// text filter, the recursive project tree (Tier 2
+    /// Stage 7 — nested folders, expand/collapse, indent,
+    /// forms marked ▦, code files by extension as before),
+    /// the Outline of the open file below, and the Open-path
+    /// fallback row. Same column, same width, same place —
+    /// only the listing grew depth. Hidden entries and
+    /// `target/` build folders are excluded (core
+    /// `explorer::scan_tree`); the note under the tree says
+    /// so in the UI.
     fn explorer_view(&self) -> Element<'_, Message> {
         let palette = self.palette();
+        let has_project = self.project.is_some();
         let mut items: Vec<Element<'_, Message>> = vec![
             widget::container(self.caps_head("Explorer"))
                 .padding([12, 12, 2, 12])
@@ -16049,65 +17086,201 @@ impl App {
                 )
                 .size(14),
             )
-            .padding([0, 12, 8, 12])
+            .padding([0, 12, 6, 12])
             .width(Length::Fill)
             .into(),
         ];
-        if self.project.is_none() {
+        if !has_project {
             items.push(
                 widget::container(widget::text("Open a folder or create a project."))
                     .padding([0, 12, 8, 12])
                     .into(),
             );
         }
-        // Group the flat `tree_files()` list by parent directory,
-        // keeping first-seen order (Cargo.toml first, then src/,
-        // forms/, then the rest at the top level).
-        let mut groups: Vec<(String, Vec<&PathBuf>)> = Vec::new();
-        for path in &self.tree {
-            let rel = self
-                .relative_display(path)
-                .unwrap_or_else(|| path.display().to_string());
-            let dir = rel
-                .rsplit_once('/')
-                .map(|(d, _)| d.to_string())
-                .unwrap_or_default();
-            match groups.iter_mut().find(|(g, _)| *g == dir) {
-                Some((_, files)) => files.push(path),
-                None => groups.push((dir, vec![path])),
-            }
-        }
-        for (dir, files) in groups {
-            if !dir.is_empty() {
-                items.push(
-                    widget::container(
-                        widget::text(format!("▾ {dir}"))
-                            .size(13)
-                            .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
-                    )
-                    .padding([6, 12, 2, 12])
+        // Header actions, in the Explorer's existing home.
+        // New file/folder land in the selected folder (or the
+        // selected file's folder, or the project root).
+        let header_button = |label: &'static str, message: Message| {
+            widget::button::text(label)
+                .padding([3, 6])
+                .on_press_maybe(has_project.then_some(message))
+        };
+        items.push(
+            widget::container(
+                widget::column(vec![
+                    widget::row(vec![
+                        header_button("New file", Message::ExplorerNewFile).into(),
+                        header_button("New folder", Message::ExplorerNewFolder).into(),
+                    ])
+                    .spacing(2)
+                    .into(),
+                    widget::row(vec![
+                        header_button("Refresh", Message::ExplorerRefresh).into(),
+                        header_button("Project…", Message::ProjectPropertiesOpen).into(),
+                    ])
+                    .spacing(2)
+                    .into(),
+                ])
+                .spacing(0),
+            )
+            .padding([0, 6, 4, 6])
+            .width(Length::Fill)
+            .into(),
+        );
+        // Filter: matches name or relative path, parents
+        // shown; × or Escape clears.
+        let mut filter_row: Vec<Element<'_, Message>> =
+            vec![
+                widget::text_input("Filter files…", self.explorer_filter.as_str())
+                    .on_input(Message::ExplorerFilterChanged)
                     .width(Length::Fill)
                     .into(),
+            ];
+        if !self.explorer_filter.is_empty() {
+            filter_row.push(
+                widget::button::text("×")
+                    .padding([3, 8])
+                    .on_press(Message::ExplorerFilterClear)
+                    .into(),
+            );
+        }
+        items.push(
+            widget::container(widget::row(filter_row).spacing(4))
+                .padding([0, 12, 6, 12])
+                .width(Length::Fill)
+                .into(),
+        );
+        // Visible refusal/error line — never a silent nothing.
+        if let Some(notice) = &self.explorer_notice {
+            items.push(
+                widget::container(
+                    widget::text(notice.clone())
+                        .size(12)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.highlight))),
+                )
+                .padding([0, 12, 6, 12])
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+        // Inline name edit (new file/folder, rename).
+        if let Some(edit) = &self.explorer_edit {
+            let (label, commit) = match edit {
+                ExplorerEdit::NewFile { parent } => (
+                    format!(
+                        "New file in {}:",
+                        self.relative_display(parent)
+                            .unwrap_or_else(|| "project root".to_string())
+                    ),
+                    "Create",
+                ),
+                ExplorerEdit::NewFolder { parent } => (
+                    format!(
+                        "New folder in {}:",
+                        self.relative_display(parent)
+                            .unwrap_or_else(|| "project root".to_string())
+                    ),
+                    "Create",
+                ),
+                ExplorerEdit::Rename { path } => (
+                    format!(
+                        "Rename {}:",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ),
+                    "Rename",
+                ),
+            };
+            items.push(
+                widget::container(widget::text(label).size(12))
+                    .padding([2, 12, 2, 12])
+                    .width(Length::Fill)
+                    .into(),
+            );
+            items.push(
+                widget::container(
+                    widget::column(vec![
+                        widget::text_input("name", self.explorer_edit_text.as_str())
+                            .id(WidgetId::new(EXPLORER_EDIT_ID))
+                            .on_input(Message::ExplorerEditChanged)
+                            .on_submit(|_| Message::ExplorerEditSubmit)
+                            .width(Length::Fill)
+                            .into(),
+                        widget::row(vec![
+                            widget::button::standard(commit)
+                                .padding([3, 10])
+                                .on_press(Message::ExplorerEditSubmit)
+                                .into(),
+                            widget::button::text("Cancel")
+                                .padding([3, 10])
+                                .on_press(Message::ExplorerEditCancel)
+                                .into(),
+                        ])
+                        .spacing(6)
+                        .into(),
+                    ])
+                    .spacing(4),
+                )
+                .padding([0, 12, 8, 12])
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+        // The recursive tree.
+        let rows = explorer::flatten_visible(
+            &self.explorer_tree,
+            &self.explorer_expanded,
+            &self.explorer_filter,
+        );
+        if has_project && rows.is_empty() {
+            let line = if self.explorer_filter.trim().is_empty() {
+                "Project folder is empty.".to_string()
+            } else {
+                format!("No files match {:?}.", self.explorer_filter.trim())
+            };
+            items.push(
+                widget::container(
+                    widget::text(line)
+                        .size(12)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
+                )
+                .padding([4, 12, 8, 12])
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+        for row in rows {
+            let path = row.path.clone();
+            let active =
+                Some(&path) == self.editor_path.as_ref() || Some(&path) == self.form_path.as_ref();
+            let selected = self.explorer_selected.as_ref() == Some(&path);
+            let dirty = if Some(&path) == self.editor_path.as_ref() {
+                self.editor_dirty
+            } else {
+                self.file_texts.get(&path).map(|(_, d)| *d).unwrap_or(false)
+            };
+            let indent = 6 + (row.depth as u16) * 14;
+            let mut row_items: Vec<Element<'_, Message>> = Vec::new();
+            if row.is_dir {
+                row_items.push(
+                    widget::text(if row.expanded { "▾" } else { "▸" })
+                        .size(12)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                        .into(),
                 );
-            }
-            for path in files {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                let active = Some(path) == self.editor_path.as_ref()
-                    || Some(path) == self.form_path.as_ref();
-                let dirty = if Some(path) == self.editor_path.as_ref() {
-                    self.editor_dirty
-                } else {
-                    self.file_texts.get(path).map(|(_, d)| *d).unwrap_or(false)
-                };
+            } else if row.is_form {
+                row_items.push(
+                    widget::text("▦")
+                        .size(12)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
+                        .into(),
+                );
+            } else {
                 let ext = path
                     .extension()
                     .map(|e| e.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let path = (*path).clone();
-                let mut row_items: Vec<Element<'_, Message>> = Vec::new();
                 if !ext.is_empty() {
                     row_items.push(
                         widget::text(ext)
@@ -16116,39 +17289,103 @@ impl App {
                             .into(),
                     );
                 }
-                row_items.push(widget::text(truncate_middle(&name, 26)).size(13).into());
-                if dirty {
-                    row_items.push(
-                        widget::text("●")
-                            .size(9)
-                            .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
-                            .into(),
-                    );
-                }
-                items.push(
-                    widget::container(
+            }
+            row_items.push(widget::text(truncate_middle(&row.name, 24)).size(13).into());
+            if dirty {
+                row_items.push(
+                    widget::text("●")
+                        .size(9)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
+                        .into(),
+                );
+            }
+            let click = if row.is_dir {
+                Message::ExplorerToggleDir(path.clone())
+            } else {
+                Message::TreeFileClicked(path.clone())
+            };
+            items.push(
+                widget::container(
+                    widget::row(vec![
                         widget::button::custom(
                             widget::row(row_items)
                                 .spacing(8)
                                 .align_y(cosmic::iced::Alignment::Center),
                         )
                         .class(cosmic::theme::Button::Text)
-                        .padding([5, 10])
-                        .on_press(Message::TreeFileClicked(path))
-                        .width(Length::Fill),
+                        .padding([5, 8])
+                        .on_press(click)
+                        .width(Length::Fill)
+                        .into(),
+                        widget::button::text("…")
+                            .padding([3, 6])
+                            .on_press(Message::ExplorerMenuToggle(path.clone()))
+                            .into(),
+                    ])
+                    .spacing(0)
+                    .align_y(cosmic::iced::Alignment::Center),
+                )
+                .padding([0, 4, 0, indent])
+                .width(Length::Fill)
+                .class(cosmic::theme::Container::custom(move |_theme| {
+                    if active || selected {
+                        tint_style(
+                            palette,
+                            palette.accent,
+                            if active { 0.16 } else { 0.08 },
+                            8.0,
+                        )
+                    } else {
+                        cosmic::iced::widget::container::Style::default()
+                    }
+                }))
+                .into(),
+            );
+            // The row's action strip (its context menu, in
+            // place): create inside, rename, delete.
+            if self.explorer_menu_for.as_ref() == Some(&path) {
+                let parent = if row.is_dir {
+                    path.clone()
+                } else {
+                    path.parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| path.clone())
+                };
+                let strip_button = |label: &'static str, message: Message| {
+                    widget::button::text(label)
+                        .padding([3, 6])
+                        .on_press(message)
+                };
+                items.push(
+                    widget::container(
+                        widget::row(vec![
+                            strip_button("New file", Message::ExplorerNewFileIn(parent.clone()))
+                                .into(),
+                            strip_button("New folder", Message::ExplorerNewFolderIn(parent)).into(),
+                            strip_button("Rename", Message::ExplorerRenameStart(path.clone()))
+                                .into(),
+                            strip_button("Delete", Message::ExplorerDeleteStart(path.clone()))
+                                .into(),
+                        ])
+                        .spacing(2),
                     )
-                    .padding([0, 6])
+                    .padding([2, 4, 4, indent + 14])
                     .width(Length::Fill)
-                    .class(cosmic::theme::Container::custom(move |_theme| {
-                        if active {
-                            tint_style(palette, palette.accent, 0.16, 8.0)
-                        } else {
-                            cosmic::iced::widget::container::Style::default()
-                        }
-                    }))
                     .into(),
                 );
             }
+        }
+        if has_project {
+            items.push(
+                widget::container(
+                    widget::text("Hidden files and target/ are not shown.")
+                        .size(11)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
+                )
+                .padding([6, 12, 2, 12])
+                .width(Length::Fill)
+                .into(),
+            );
         }
         // Outline of the open file (core `outline_items`):
         // click a row to jump the editor cursor to that line.
@@ -16230,6 +17467,232 @@ impl App {
             surface_style(palette, palette.surface, 0.0, false)
         }))
         .into()
+    }
+
+    /// Explorer delete confirmation (Tier 2 Stage 7): names
+    /// the full path and says plainly that the delete is
+    /// permanent — there is no trash step to undo it with.
+    fn explorer_delete_dialog(&self) -> Element<'_, Message> {
+        let Some(path) = &self.explorer_delete_confirm else {
+            return widget::text("").into();
+        };
+        let mut items: Vec<Element<'_, Message>> =
+            vec![widget::text(format!("Delete {} permanently?", path.display())).into()];
+        if path.is_dir() {
+            items.push(widget::text("It is a folder: everything inside it is deleted too.").into());
+        }
+        items.push(
+            widget::text("This cannot be undone — RustyIDE has no trash/recycle step.").into(),
+        );
+        if let Some(notice) = &self.explorer_notice {
+            items.push(
+                widget::text(notice.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(
+                        self.palette().highlight,
+                    )))
+                    .into(),
+            );
+        }
+        widget::dialog::dialog()
+            .title("Delete permanently")
+            .control(widget::column(items).spacing(6))
+            .primary_action(
+                widget::button::standard("Delete permanently")
+                    .on_press(Message::ExplorerDeleteConfirm),
+            )
+            .secondary_action(
+                widget::button::text("Cancel").on_press(Message::ExplorerDeleteCancel),
+            )
+            .max_width(560.0)
+            .into()
+    }
+
+    /// Project Properties dialog (Tier 2 Stage 7): startup
+    /// form, run arguments, environment variables, working
+    /// directory — persisted to `rustide-project.ron` in the
+    /// project root and used by Run only (the dialog says
+    /// so). Overlay dialog like Settings; Save validates
+    /// everything and stays open with the reason on error.
+    fn project_properties_dialog(&self) -> Element<'_, Message> {
+        let Some(dialog) = &self.project_dialog else {
+            return widget::text("").into();
+        };
+        let palette = self.palette();
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        items.push(
+            widget::text(
+                "These apply when you Run the project (Build, Debug and Package do not use them). \
+                 They are saved in rustide-project.ron in the project folder.",
+            )
+            .into(),
+        );
+        if let Some(error) = &dialog.load_error {
+            items.push(
+                widget::text(error.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
+                    .into(),
+            );
+        }
+        if let Some(error) = &dialog.error {
+            items.push(
+                widget::text(error.clone())
+                    .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
+                    .into(),
+            );
+        }
+
+        // Startup form selector: every .form.json in the
+        // project, plus "(none)".
+        items.push(widget::text::heading("Startup form").into());
+        items.push(
+            widget::text(
+                "The form Run regenerates and opens, whichever form is open in the designer. \
+                 (none) keeps the usual rule: the open form, or the project's main binary.",
+            )
+            .into(),
+        );
+        let forms = self
+            .project
+            .as_ref()
+            .map(|p| project_config::list_project_forms(&p.path))
+            .unwrap_or_default();
+        let choice = |label: String, selected: bool, message: Message| {
+            let button = if selected {
+                widget::button::standard(label)
+            } else {
+                widget::button::text(label)
+            };
+            button.on_press(message).width(Length::Fill)
+        };
+        items.push(
+            choice(
+                format!(
+                    "{} (none — open form / main binary)",
+                    if dialog.startup_form.is_none() {
+                        "✓"
+                    } else {
+                        " "
+                    }
+                ),
+                dialog.startup_form.is_none(),
+                Message::ProjectStartupFormSelected(None),
+            )
+            .into(),
+        );
+        let mut stored_missing = dialog.startup_form.clone();
+        for form in &forms {
+            let selected = dialog.startup_form.as_deref() == Some(form.relative_path.as_str());
+            if selected {
+                stored_missing = None;
+            }
+            items.push(
+                choice(
+                    format!(
+                        "{} {} — {}",
+                        if selected { "✓" } else { " " },
+                        form.name,
+                        form.relative_path
+                    ),
+                    selected,
+                    Message::ProjectStartupFormSelected(Some(form.relative_path.clone())),
+                )
+                .into(),
+            );
+        }
+        if forms.is_empty() {
+            items.push(widget::text("No .form.json forms in this project.").into());
+        }
+        if let Some(missing) = stored_missing {
+            items.push(
+                widget::text(format!(
+                    "⚠ Saved startup form {missing} no longer exists — pick another form or (none), then Save."
+                ))
+                .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
+                .into(),
+            );
+        }
+
+        // Run arguments.
+        items.push(widget::divider::horizontal::default().into());
+        items.push(widget::text::heading("Run arguments").into());
+        items.push(
+            widget::text_input("--verbose \"two words\"", dialog.args.as_str())
+                .on_input(Message::ProjectArgsChanged)
+                .width(Length::Fill)
+                .into(),
+        );
+        items.push(
+            widget::text("Passed to the program after `--`. Quotes group words, like a shell.")
+                .into(),
+        );
+
+        // Environment variables, key=value rows.
+        items.push(widget::divider::horizontal::default().into());
+        items.push(widget::text::heading("Environment variables").into());
+        for (i, (key, value)) in dialog.env.iter().enumerate() {
+            items.push(
+                widget::row(vec![
+                    widget::text_input("NAME", key.as_str())
+                        .on_input(move |v| Message::ProjectEnvKeyChanged(i, v))
+                        .width(Length::Fixed(200.0))
+                        .into(),
+                    widget::text("=").into(),
+                    widget::text_input("value", value.as_str())
+                        .on_input(move |v| Message::ProjectEnvValueChanged(i, v))
+                        .width(Length::Fill)
+                        .into(),
+                    widget::button::text("Remove")
+                        .on_press(Message::ProjectEnvRemove(i))
+                        .into(),
+                ])
+                .spacing(6)
+                .align_y(cosmic::iced::Alignment::Center)
+                .into(),
+            );
+        }
+        items.push(
+            widget::button::standard("Add variable")
+                .on_press(Message::ProjectEnvAdd)
+                .into(),
+        );
+
+        // Working directory.
+        items.push(widget::divider::horizontal::default().into());
+        items.push(widget::text::heading("Working directory").into());
+        items.push(
+            widget::text_input("empty = project folder", dialog.working_dir.as_str())
+                .on_input(Message::ProjectWorkingDirChanged)
+                .width(Length::Fill)
+                .into(),
+        );
+        items.push(
+            widget::text(
+                "Where the program runs. Relative paths are inside the project; \
+                 the folder must exist.",
+            )
+            .into(),
+        );
+
+        widget::dialog::dialog()
+            .title("Project Properties")
+            .control(
+                widget::scrollable(
+                    widget::column(items)
+                        .spacing(6)
+                        .padding(4)
+                        .width(Length::Fill),
+                )
+                .height(Length::Fixed(560.0))
+                .width(Length::Fill),
+            )
+            .primary_action(
+                widget::button::suggested("Save").on_press(Message::ProjectPropertiesSave),
+            )
+            .secondary_action(
+                widget::button::text("Cancel").on_press(Message::ProjectPropertiesCancel),
+            )
+            .max_width(620.0)
+            .into()
     }
 
     // --- Mockup resemblance helpers (Git Manager + interface
@@ -23531,6 +24994,16 @@ mod tests {
             find_query: String::new(),
             find_case_sensitive: false,
             find_index: 0,
+            explorer_tree: Vec::new(),
+            explorer_expanded: HashSet::new(),
+            explorer_filter: String::new(),
+            explorer_selected: None,
+            explorer_menu_for: None,
+            explorer_edit: None,
+            explorer_edit_text: String::new(),
+            explorer_notice: None,
+            explorer_delete_confirm: None,
+            project_dialog: None,
         }
     }
 
@@ -27126,5 +28599,314 @@ mod tests {
         let mut tree = cosmic::iced::core::widget::Tree::empty();
         build_frame(&mut tree, app.designer_view(DesignerPlacement::Docked));
         build_frame(&mut tree, app.designer_view(DesignerPlacement::Docked));
+    }
+
+    /// A scaffolded Graphical project wired into a test App
+    /// the way `open_project` leaves it (minus LSP/git):
+    /// project set, src/forms expanded, tree scanned, FMain
+    /// open in the designer, main.rs open in the editor.
+    fn stage7_app(tag: &str) -> (App, PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("rustide-stage7-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let project = scaffold_project("Stage7App", ProjectKind::Graphical, &base).unwrap();
+        let root = project.path.clone();
+        let mut app = test_app();
+        app.project = Some(project);
+        app.explorer_expanded = [root.join("src"), root.join("forms")].into_iter().collect();
+        app.refresh_tree();
+        app.load_form(&root.join("forms/FMain.form.json"));
+        app.load_code_file(&root.join("src/main.rs"));
+        (app, root)
+    }
+
+    #[test]
+    fn stage7_explorer_tree_expand_filter_and_view() {
+        let (mut app, root) = stage7_app("tree");
+        fs::create_dir_all(root.join("src/nested/deep")).unwrap();
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+        fs::write(root.join("src/nested/deep/util.rs"), "pub fn u() {}\n").unwrap();
+        fs::write(root.join("target/debug/junk"), "x").unwrap();
+        fs::write(root.join(".hidden"), "x").unwrap();
+        app.refresh_tree();
+        let rows = explorer::flatten_visible(
+            &app.explorer_tree,
+            &app.explorer_expanded,
+            &app.explorer_filter,
+        );
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert!(names.contains(&"nested"), "{names:?}");
+        assert!(names.contains(&"FMain.form.json"), "{names:?}");
+        assert!(names.contains(&"Cargo.toml"), "{names:?}");
+        assert!(!names.contains(&"target"), "target excluded: {names:?}");
+        assert!(!names.contains(&".hidden"), "hidden excluded: {names:?}");
+        assert!(
+            !names.contains(&"util.rs"),
+            "collapsed deep file: {names:?}"
+        );
+        // Expanding nested then deep reveals util.rs indented.
+        let _ = app.update(Message::ExplorerToggleDir(root.join("src/nested")));
+        let _ = app.update(Message::ExplorerToggleDir(root.join("src/nested/deep")));
+        let rows = explorer::flatten_visible(
+            &app.explorer_tree,
+            &app.explorer_expanded,
+            &app.explorer_filter,
+        );
+        let util = rows.iter().find(|r| r.name == "util.rs").unwrap();
+        assert_eq!(util.depth, 3);
+        // Filter shows parents, hides the rest; Escape clears.
+        let _ = app.update(Message::ExplorerFilterChanged("util".to_string()));
+        let rows = explorer::flatten_visible(
+            &app.explorer_tree,
+            &app.explorer_expanded,
+            &app.explorer_filter,
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["src", "nested", "deep", "util.rs"]
+        );
+        app.designer_focused = false;
+        let _ = app.handle_key(
+            window::Id::unique(),
+            keyboard::Key::Named(keyboard::key::Named::Escape),
+            keyboard::Modifiers::empty(),
+        );
+        assert!(app.explorer_filter.is_empty(), "Escape clears the filter");
+        // Explorer view builds twice (tree + header + filter).
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.explorer_view());
+        build_frame(&mut tree, app.explorer_view());
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn stage7_explorer_create_rename_delete_and_dirty_refusal() {
+        let (mut app, root) = stage7_app("ops");
+        // Create a file inside src/: written, tree refreshed,
+        // opened in a tab.
+        let _ = app.update(Message::ExplorerNewFileIn(root.join("src")));
+        let _ = app.update(Message::ExplorerEditChanged("notes.rs".to_string()));
+        let _ = app.update(Message::ExplorerEditSubmit);
+        let notes = root.join("src/notes.rs");
+        assert!(notes.exists());
+        assert_eq!(app.editor_path.as_ref(), Some(&notes));
+        assert!(app.open_files.contains(&notes));
+        // Invalid name: edit stays open, reason visible,
+        // nothing written outside the project.
+        let _ = app.update(Message::ExplorerNewFileIn(root.join("src")));
+        let _ = app.update(Message::ExplorerEditChanged("../evil.rs".to_string()));
+        let _ = app.update(Message::ExplorerEditSubmit);
+        assert!(app.explorer_edit.is_some());
+        assert!(app.explorer_notice.is_some());
+        assert!(!root.join("evil.rs").exists());
+        let _ = app.update(Message::ExplorerEditCancel);
+        // Collision refused, existing file untouched.
+        let main_before = fs::read_to_string(root.join("src/main.rs")).unwrap();
+        let _ = app.update(Message::ExplorerNewFileIn(root.join("src")));
+        let _ = app.update(Message::ExplorerEditChanged("main.rs".to_string()));
+        let _ = app.update(Message::ExplorerEditSubmit);
+        assert!(app
+            .explorer_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("already exists")));
+        assert_eq!(
+            fs::read_to_string(root.join("src/main.rs")).unwrap(),
+            main_before
+        );
+        let _ = app.update(Message::ExplorerEditCancel);
+        // Create a folder, then a form inside forms/ (real
+        // empty form JSON, opened in the designer).
+        let _ = app.update(Message::ExplorerNewFolderIn(root.clone()));
+        let _ = app.update(Message::ExplorerEditChanged("assets".to_string()));
+        let _ = app.update(Message::ExplorerEditSubmit);
+        assert!(root.join("assets").is_dir());
+        let _ = app.update(Message::ExplorerNewFileIn(root.join("forms")));
+        let _ = app.update(Message::ExplorerEditChanged(
+            "Window1.form.json".to_string(),
+        ));
+        let _ = app.update(Message::ExplorerEditSubmit);
+        let window1 = root.join("forms/Window1.form.json");
+        assert_eq!(app.form_path.as_ref(), Some(&window1));
+        assert_eq!(app.form.as_ref().map(|f| f.name.as_str()), Some("Window1"));
+        // Startup form points at it; renaming the form
+        // updates tabs, internal name and the config.
+        project_config::save_project_config(
+            &root,
+            &ProjectConfig {
+                startup_form: Some("forms/Window1.form.json".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = app.update(Message::ExplorerRenameStart(window1.clone()));
+        let _ = app.update(Message::ExplorerEditChanged(
+            "Settings1.form.json".to_string(),
+        ));
+        let _ = app.update(Message::ExplorerEditSubmit);
+        let settings1 = root.join("forms/Settings1.form.json");
+        assert!(settings1.exists() && !window1.exists());
+        assert_eq!(app.form_path.as_ref(), Some(&settings1));
+        assert_eq!(
+            app.form.as_ref().map(|f| f.name.as_str()),
+            Some("Settings1")
+        );
+        let on_disk = Form::from_json(&fs::read_to_string(&settings1).unwrap()).unwrap();
+        assert_eq!(on_disk.name, "Settings1");
+        assert_eq!(
+            project_config::load_project_config(&root)
+                .unwrap()
+                .startup_form
+                .as_deref(),
+            Some("forms/Settings1.form.json")
+        );
+        // Rename the open editor file: tab + path follow.
+        let _ = app.update(Message::TreeFileClicked(notes.clone()));
+        let _ = app.update(Message::ExplorerRenameStart(notes.clone()));
+        let _ = app.update(Message::ExplorerEditChanged("renamed.rs".to_string()));
+        let _ = app.update(Message::ExplorerEditSubmit);
+        let renamed = root.join("src/renamed.rs");
+        assert_eq!(app.editor_path.as_ref(), Some(&renamed));
+        assert!(app.open_files.contains(&renamed));
+        assert!(!app.open_files.contains(&notes));
+        // Dirty open file: delete refused visibly, no dialog.
+        app.editor_dirty = true;
+        let _ = app.update(Message::ExplorerDeleteStart(renamed.clone()));
+        assert!(app.explorer_delete_confirm.is_none());
+        assert!(app
+            .explorer_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("unsaved changes")));
+        assert!(renamed.exists());
+        // Clean: confirm dialog names it, confirm deletes
+        // permanently and closes the tab.
+        app.editor_dirty = false;
+        let _ = app.update(Message::ExplorerDeleteStart(renamed.clone()));
+        assert_eq!(app.explorer_delete_confirm.as_ref(), Some(&renamed));
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.explorer_delete_dialog());
+        let _ = app.update(Message::ExplorerDeleteConfirm);
+        assert!(!renamed.exists());
+        assert!(!app.open_files.contains(&renamed));
+        assert!(logged(&app, "Deleted"));
+        // Deleting the startup form clears the config entry.
+        let _ = app.update(Message::ExplorerDeleteStart(settings1.clone()));
+        let _ = app.update(Message::ExplorerDeleteConfirm);
+        assert!(!settings1.exists());
+        assert_eq!(
+            project_config::load_project_config(&root)
+                .unwrap()
+                .startup_form,
+            None
+        );
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn stage7_project_properties_save_and_prepare_run() {
+        let (mut app, root) = stage7_app("props");
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(
+            root.join("forms/Window1.form.json"),
+            Form::new("Window1", 640, 480).to_json().unwrap(),
+        )
+        .unwrap();
+        // Open the dialog and fill it in.
+        let _ = app.update(Message::ProjectPropertiesOpen);
+        assert!(app.project_dialog.is_some());
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.project_properties_dialog());
+        build_frame(&mut tree, app.project_properties_dialog());
+        let _ = app.update(Message::ProjectArgsChanged(
+            "--verbose \"two words\"".to_string(),
+        ));
+        let _ = app.update(Message::ProjectEnvKeyChanged(0, "APP_MODE".to_string()));
+        let _ = app.update(Message::ProjectEnvValueChanged(0, "secret-dev".to_string()));
+        let _ = app.update(Message::ProjectEnvAdd);
+        let _ = app.update(Message::ProjectEnvKeyChanged(1, "1BAD".to_string()));
+        let _ = app.update(Message::ProjectEnvValueChanged(1, "x".to_string()));
+        let _ = app.update(Message::ProjectWorkingDirChanged("data".to_string()));
+        let _ = app.update(Message::ProjectStartupFormSelected(Some(
+            "forms/Window1.form.json".to_string(),
+        )));
+        // Invalid env key: Save refuses, dialog stays open
+        // with the reason, nothing persisted.
+        let _ = app.update(Message::ProjectPropertiesSave);
+        assert!(app.project_dialog.is_some());
+        assert!(app
+            .project_dialog
+            .as_ref()
+            .and_then(|d| d.error.clone())
+            .is_some_and(|e| e.contains("1BAD")));
+        assert!(!project_config::config_path(&root).exists());
+        let _ = app.update(Message::ProjectEnvKeyChanged(1, "OTHER".to_string()));
+        let _ = app.update(Message::ProjectPropertiesSave);
+        assert!(app.project_dialog.is_none(), "valid save closes");
+        let saved = project_config::load_project_config(&root).unwrap();
+        assert_eq!(saved.run_args, ["--verbose", "two words"]);
+        assert_eq!(saved.working_dir, "data");
+        assert_eq!(
+            saved.startup_form.as_deref(),
+            Some("forms/Window1.form.json")
+        );
+        // Prepare Run: startup form Window1 is not the module
+        // main.rs declares, so it truly switches entry to
+        // the generated standalone bin; args after --, env
+        // set, cwd = data/ with --manifest-path so cargo
+        // still finds the project.
+        let prepared = app.prepare_run(&root).unwrap();
+        assert_eq!(
+            prepared.form.as_ref().map(|f| f.name.as_str()),
+            Some("Window1")
+        );
+        assert_eq!(
+            prepared.plan.regenerate,
+            Some(rustide_core::run::RunRegeneration::FormBin)
+        );
+        assert_eq!(&prepared.cargo_args[..3], ["run", "--bin", "window1"]);
+        assert!(prepared.cargo_args.contains(&"--manifest-path".to_string()));
+        let dashdash = prepared.cargo_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            &prepared.cargo_args[dashdash + 1..],
+            ["--verbose", "two words"]
+        );
+        assert_eq!(prepared.cwd, root.join("data"));
+        assert!(prepared
+            .env
+            .contains(&("APP_MODE".to_string(), "secret-dev".to_string())));
+        let notes = prepared.notes.join("\n");
+        assert!(notes.contains("startup form"), "{notes}");
+        assert!(notes.contains("APP_MODE"), "{notes}");
+        assert!(
+            !notes.contains("secret-dev"),
+            "env values never logged: {notes}"
+        );
+        // Startup = FMain (the module main.rs declares):
+        // UI-module regeneration + plain cargo run.
+        let _ = app.update(Message::ProjectPropertiesOpen);
+        let _ = app.update(Message::ProjectStartupFormSelected(Some(
+            "forms/FMain.form.json".to_string(),
+        )));
+        let _ = app.update(Message::ProjectWorkingDirChanged(String::new()));
+        let _ = app.update(Message::ProjectPropertiesSave);
+        let prepared = app.prepare_run(&root).unwrap();
+        assert_eq!(
+            prepared.plan.regenerate,
+            Some(rustide_core::run::RunRegeneration::UiModule)
+        );
+        assert_eq!(prepared.cargo_args[0], "run");
+        assert!(!prepared.cargo_args.contains(&"--manifest-path".to_string()));
+        assert_eq!(prepared.cwd, root);
+        // Malformed config: Run refuses with the reason, and
+        // the dialog opens showing it.
+        fs::write(project_config::config_path(&root), "not ron (\n").unwrap();
+        let err = app.prepare_run(&root).unwrap_err();
+        assert!(err.contains("rustide-project.ron"), "{err}");
+        let _ = app.update(Message::ProjectPropertiesOpen);
+        assert!(app
+            .project_dialog
+            .as_ref()
+            .is_some_and(|d| d.load_error.is_some()));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
     }
 }

@@ -13,7 +13,7 @@ project — with a form open, its window (see the Run rule below).
 | Gambas IDE | RustyIDE |
 |---|---|
 | Menu + toolbar | Header bar (interface mockup): RustyIDE + File/Edit/View dropdown menus left (native libcosmic menu widget, shortcut labels shown); code file tabs centre in the title bar as pill tabs (`rs main.rs` ext chip, dirty dot, selected tab raised `#434343` with an accent top bar, max four + `+N ›` overflow, `+` after the last tab opening a New Rust file / New text file menu); Build, Debug, Package, Designer, and one Run/Stop toggle right (▶ Run accent, green on hover; while anything runs it reads ■ Stop in red — click or F5 stops it; no separate Stop button anywhere) |
-| Project Browser (Sources/Data tree) | Left panel: real files of the open project, grouped by directory (`Cargo.toml`, `src/`, `forms/`) — click a `.rs` file to edit it, a `.form.json` to design it (in the docked designer pane, or its popped-out window); Outline below lists the open file's structs/fns — click one to jump the cursor there |
+| Project Browser (Sources/Data tree) | Left panel: the whole project as a recursive tree (nested folders expand/collapse with indent; `src/`/`forms/` start expanded; hidden files and `target/` are not shown) with a text filter, New file/folder, rename and delete in place — click a `.rs` file to edit it, a `.form.json` (▦) to design it (in the docked designer pane, or its popped-out window); Outline below lists the open file's structs/fns — click one to jump the cursor there. Project Properties (Explorer header / File menu) sets the startup form, run arguments, environment variables and working directory for Run |
 | Form designer + Toolbox | **Designer** (docked in its own whole pane at launch — the full content area, never squeezed beside the code; the pane header's Undock button shows it in its own separate window, and popping back in / closing that window returns it to its whole pane, never quits the IDE; the Designer header button / Design rail icon switches between designer and code panes): form tabs as pill tabs (in the designer pane's header row while docked, in the title bar while popped out; one per opened form, Flex tab last), `+` after the last tab opening a New window form / New dialog form menu, Toolbox on the left (19 controls, grouped: Basic / Input / Choice / Numeric / Status / Display / Containers — Button, Label, TextBox, SearchBox, CheckBox, Toggler, RadioGroup, Dropdown, ListBox, Slider, SpinBox, ProgressBar, Spinner, Image, Divider, Panel, Frame, ScrollArea, Tabs), dotted-grid canvas in the centre, Properties on the right; Flex tab shows the v5 tree-schema preview with its own inspector |
 | Properties panel (changed = bold) | Designer pane/window, right panel: Name, Text/Label/Placeholder/Title/Content, Items / page titles + page texts (`|` separated), Value/Min/Max/Step, Selected index, Checked, Image path, X, Y, W, H, Bg colour, Visible, Enabled — only the fields the selected control actually has — edits apply live; properties that differ from a fresh control's default are shown **bold** |
 | Double-click a control → its event | Double-click a control on the canvas → opens the code file and inserts the handler stub if missing, cursor on the stub |
@@ -189,13 +189,51 @@ children inside the container widget at relative offsets (Tabs
 children conditional on the selected page; a hidden container
 omits its subtree). ScrollArea is not a parent — its content
 is authored text — but it can be a child. No new keys.
+**Explorer depth + Project Properties (Tier 2 Stage 7,
+2026-12-15):** the Explorer (same column, same place) shows the
+whole project recursively — nested directories with
+expand/collapse and indent, forms marked ▦, code files by
+extension as before; hidden entries and any `target/` build
+folder are excluded (a note under the tree says so), symlinked
+folders are leaves, never followed. The header gains New file /
+New folder / Refresh / Project… and a filter box (matches name
+or path, parents shown, × or Esc clears). Each row's … opens an
+in-place action strip (New file / New folder / Rename /
+Delete); names are edited inline (Enter commits, Esc cancels)
+and validated in core — single component, inside the project,
+no hidden/`target` names, collisions refused naming the
+existing path, all reasons shown in the Explorer, never silent.
+A new `Name.form.json` is created as a real empty form and
+opened in the designer; renaming a form updates its internal
+name, open tabs, breakpoints and the startup-form reference;
+deleting asks first in a dialog naming the full path and is
+permanent (no trash step — the dialog says so), and is refused
+while an open dirty file is inside. The tree rescans after
+every IDE file operation and when the Explorer is brought
+forward. **Project Properties** (Explorer Project… / File >
+Project Properties…) is an overlay dialog like Settings:
+startup form selector (every `.form.json` in the project, or
+(none) = open form / main binary), run arguments (shell-quoted
+one line), environment variable key=value rows, and working
+directory — saved to `rustide-project.ron` in the project root
+(serde-default fields, old projects load; a malformed file is
+shown and Run refuses rather than guessing). Run re-reads it
+every time: the startup form is regenerated and launched
+whether or not it is open (its UI module when `src/main.rs`
+declares it, else the generated `src/bin/<form>.rs`), arguments
+go after `--`, environment variables are set for the program
+(keys logged, values never), and cargo spawns in the working
+directory (`--manifest-path` added when it is not the project
+root). Build/Debug/Package do not use these settings; the
+dialog says so.
+
 File tabs keep unsaved text when switching (undo history does not survive a
 switch — `EditorContent` is not cloneable).
 
 ## Menus, wizard, Find, Run/Stop (2026-12-13, menu round)
 
 - **File**: New Project… (wizard), Import Project…, Open Folder…,
-  Save, Save As…, Quit RustyIDE. **Edit**: Undo, Redo, Cut, Copy,
+  Save, Save As…, Project Properties…, Quit RustyIDE. **Edit**: Undo, Redo, Cut, Copy,
   Paste, Select All, Find… — all with working shortcuts (Ctrl+N/O/S/
   Shift+S/Q, Ctrl+Z/Shift+Z, Ctrl+X/C/V/A/F). **View**: Explorer /
   Source Control / Database / Icon Editor / AI Assistant panels,
