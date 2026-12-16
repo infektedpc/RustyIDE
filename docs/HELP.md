@@ -38,14 +38,17 @@ This is the full help. It is the source for the online wiki page
 - Form tabs sit in the designer window's title bar, one per opened
   form, with **+** immediately after the last tab for a new window or
   dialog form. Tabs are only as wide as their text + icon.
-- **Toolbox** (left, two controls side by side down the side, grouped:
-  Basic / Input / Choice / Numeric / Status / Display / Containers /
-  Bars & Menus / Non-visual): click a control, then click the canvas to
-  place it. Controls include Button, Label, TextBox, SearchBox,
-  TextArea, PasswordBox, DateBox, FileChooser, CheckBox, Toggler,
-  RadioGroup, Dropdown, ListBox, ColorButton, Slider, SpinBox,
-  ProgressBar, Spinner, Image, Divider, Panel, Frame, ScrollArea,
-  Tabs, MenuButton, Toolbar, StatusBar and Timer.
+- **Toolbox** (left, two controls side by side down the side): only
+  the twelve most common controls live on the side panel (Button,
+  Label, TextBox, TextArea, CheckBox, RadioGroup, Dropdown, ListBox,
+  Image, Panel, Frame, Tabs). Click a control, then click the canvas
+  to place it (double-click inserts at the form centre). The
+  **All Tools…** button under them opens a big scrollable window
+  with all 28 controls grouped (Basic / Input / Choice / Containers /
+  Menus & bars / Non-visual), each with a short description and a
+  search box at the top that filters as you type. Clicking a tool
+  there arms placement in the designer and closes the window; Esc
+  or Close closes it without arming.
 - **Canvas** (centre): drag to move, drag handles to resize (snap to
   grid and to other controls, with alignment guides), Ctrl-click for
   multi-select, arrow keys nudge, Delete/Duplicate/Copy/Cut/Paste/Lock

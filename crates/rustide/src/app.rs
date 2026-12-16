@@ -137,6 +137,9 @@ const FIND_INPUT_ID: &str = "find-input";
 const REPLACE_INPUT_ID: &str = "replace-input";
 /// Widget id of the Search tab's query input (Ctrl+Shift+F).
 const SEARCH_INPUT_ID: &str = "search-input";
+/// Widget id of the All Tools search box, so opening the
+/// window focuses it ready to type (Erin, 2026-12-16).
+const ALL_TOOLS_SEARCH_ID: &str = "all-tools-search";
 /// Widget id of the Rename dialog's name input.
 const RENAME_INPUT_ID: &str = "rename-input";
 /// Widget id of the New Project name field, so opening the
@@ -1682,6 +1685,17 @@ pub enum Message {
     DesignerWindowToggleMaximize,
     DesignerWindowMinimize,
     DesignerWindowCloseRequested,
+    // All Tools window (Erin, 2026-12-16): the big
+    // scrollable every-control window behind the side
+    // Toolbox's "All Tools…" button. Separate window like
+    // the designer: relaunch/raise, never duplicates,
+    // closing it never quits the IDE. Picking a tool arms
+    // placement in the designer and closes this window.
+    OpenAllTools,
+    AllToolsWindowOpened(window::Id),
+    AllToolsSearchChanged(String),
+    AllToolsSelected(ControlKind),
+    AllToolsCloseRequested,
     // File tabs in the main window's header bar.
     FileTabSelected(PathBuf),
     /// Close a code tab (the × on an inactive tab). A clean
@@ -4475,6 +4489,11 @@ pub struct App {
     // never quits the IDE and never docks it.
     designer_window: Option<window::Id>,
     designer_focused: bool,
+    // All Tools window (Erin, 2026-12-16): `None` while
+    // closed; the search text lives here so the filter
+    // survives view rebuilds (cleared on fresh open/close).
+    all_tools_window: Option<window::Id>,
+    all_tools_search: String,
     designer_form_tabs: Vec<PathBuf>,
     designer_active: DesignerActive,
     /// The designer "+" add menu (New window form / New
@@ -7871,6 +7890,44 @@ impl App {
         );
     }
 
+    /// Settings for the All Tools window: big enough for
+    /// grouped rows with descriptions, native decorations
+    /// (no tabs to put in a title bar, unlike the designer).
+    /// `exit_on_close_request` false like the designer:
+    /// closing All Tools must never quit the IDE.
+    fn all_tools_window_settings() -> window::Settings {
+        window::Settings {
+            size: Size::new(760.0, 640.0),
+            min_size: Some(Size::new(480.0, 360.0)),
+            exit_on_close_request: false,
+            ..Default::default()
+        }
+    }
+
+    /// Open the All Tools window, or raise it if already
+    /// open (Erin, 2026-12-16) — same no-duplicates rule as
+    /// the designer. A fresh open clears the search so the
+    /// full grouped list shows; raising keeps the filter
+    /// the user was typing. The search box takes focus.
+    fn ensure_all_tools_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.all_tools_window {
+            return window::gain_focus(id);
+        }
+        self.all_tools_search.clear();
+        let (id, spawn) = window::open(Self::all_tools_window_settings());
+        self.all_tools_window = Some(id);
+        spawn.map(|id| cosmic::Action::App(Message::AllToolsWindowOpened(id)))
+    }
+
+    /// The All Tools window was closed (its Close button,
+    /// Esc, or the WM): forget its id and search. Never
+    /// quits the IDE; the side Toolbox's "All Tools…"
+    /// button reopens it.
+    fn all_tools_closed(&mut self) {
+        self.all_tools_window = None;
+        self.all_tools_search.clear();
+    }
+
     /// Recompute the Explorer outline + breadcrumbs from the
     /// editor text (core `outline_items`). Skipped for very large
     /// files, which keep whatever outline was last computed.
@@ -9016,6 +9073,7 @@ impl App {
         // by window id — typing in the main window can never
         // delete a control or undo a form edit.
         let in_designer = Some(id) == self.designer_window;
+        let in_all_tools = Some(id) == self.all_tools_window;
         let dialog_open = self.show_settings_dialog
             || self.show_new_dialog
             || self.show_quit_dialog
@@ -9027,6 +9085,14 @@ impl App {
             || self.explorer_delete_confirm.is_some()
             || self.help_dialog.is_some();
         match key {
+            // All Tools window (Erin, 2026-12-16): Esc
+            // closes it, wherever focus sits inside it.
+            // Only Ignored events reach here, so Esc while
+            // typing in its search box still lands here
+            // (the input does not consume Escape).
+            keyboard::Key::Named(keyboard::key::Named::Escape) if in_all_tools => {
+                return self.update(Message::AllToolsCloseRequested);
+            }
             // Tier 1 designer shortcuts: F4 Properties panel,
             // F6 Toolbox panel (same Settings fields as the
             // View menu), F12 form <-> code switch.
@@ -13187,6 +13253,8 @@ impl Application for App {
             bottom_tab: BottomTab::Console,
             designer_window: None,
             designer_focused: false,
+            all_tools_window: None,
+            all_tools_search: String::new(),
             main_tab_scroll: 0,
             designer_tab_scroll: 0,
             main_window_width: 1280.0,
@@ -13439,11 +13507,11 @@ impl Application for App {
                 event::Status::Ignored => Some(Message::IcedEvent(id, Box::new(event))),
                 event::Status::Captured => None,
             }),
-            // Window close events: only the designer
-            // window's close matters here (it just closes —
-            // relaunchable from the main window, never docks,
-            // never quits); the main window's close exits
-            // the app by default.
+            // Window close events: the designer and All
+            // Tools windows just close (relaunchable, never
+            // dock, never quit); the main window's close
+            // exits the app by default. The handler routes
+            // by window id.
             window::close_events().map(Message::DesignerWindowClosed),
         ])
     }
@@ -14982,14 +15050,17 @@ impl Application for App {
                 }
             }
             Message::DesignerWindowClosed(id) => {
-                // The user closed the designer window from the
-                // WM: it stays closed (relaunchable from the
-                // main window) — never docks, never quits the
-                // IDE. A close for any other window (including
-                // the already-cleared id after a title-bar ×)
-                // is ignored.
+                // The user closed a secondary window from the
+                // WM: it stays closed (relaunchable) — never
+                // docks, never quits the IDE. Routed by id:
+                // designer or All Tools. A close for any
+                // other window (including an already-cleared
+                // id after a title-bar × / Close button) is
+                // ignored.
                 if self.designer_window == Some(id) {
                     self.designer_closed();
+                } else if self.all_tools_window == Some(id) {
+                    self.all_tools_closed();
                 }
                 Task::none()
             }
@@ -15073,6 +15144,66 @@ impl Application for App {
                     None => Task::none(),
                 }
             }
+            // All Tools window (Erin, 2026-12-16): open /
+            // raise from the side Toolbox button, live
+            // search, pick-to-arm, close. Never duplicates,
+            // never quits the IDE.
+            Message::OpenAllTools => self.ensure_all_tools_window(),
+            Message::AllToolsWindowOpened(id) => {
+                if self.all_tools_window == Some(id) {
+                    // Title + search focus once the window
+                    // (and its search box) actually exists.
+                    Task::batch(vec![
+                        self.set_window_title("RustyIDE — All Tools".to_string(), id),
+                        cosmic::iced::widget::operation::focus(WidgetId::new(ALL_TOOLS_SEARCH_ID)),
+                    ])
+                } else {
+                    Task::none()
+                }
+            }
+            Message::AllToolsSearchChanged(query) => {
+                self.all_tools_search = query;
+                Task::none()
+            }
+            Message::AllToolsSelected(kind) => {
+                // Picking a tool arms placement exactly like
+                // a side Toolbox click, then closes All Tools
+                // and raises the designer so the armed state
+                // (✓ + "Placing …" hint) is in front of the
+                // user. Single click only — no double-click
+                // centre-insert from here, and a stale side
+                // click must not turn this into one.
+                self.toolbox_pending = Some(kind);
+                self.toolbox_last_click = None;
+                // Placement lives on the flat canvas: if the
+                // Flex tab was showing, switch back to the
+                // first form tab so the armed tool has
+                // somewhere to land.
+                if self.designer_active == DesignerActive::Flex {
+                    if let Some(path) = self.designer_form_tabs.first().cloned() {
+                        self.load_form(&path);
+                    }
+                }
+                self.log(format!(
+                    "Placing {} — click the form canvas to place it, or drag a rectangle to size it. Esc disarms.",
+                    kind.label()
+                ));
+                let close = match self.all_tools_window {
+                    Some(id) => {
+                        self.all_tools_closed();
+                        window::close(id)
+                    }
+                    None => Task::none(),
+                };
+                Task::batch(vec![close, self.ensure_designer_window()])
+            }
+            Message::AllToolsCloseRequested => match self.all_tools_window {
+                Some(id) => {
+                    self.all_tools_closed();
+                    window::close(id)
+                }
+                None => Task::none(),
+            },
             Message::FileTabSelected(path) => {
                 // Code tabs live in the main title bar: picking
                 // one brings the code pane forward (the
@@ -18460,10 +18591,13 @@ impl Application for App {
     /// would render transparent (same trap as rv64-emu-gui's
     /// display window).
     fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
-        if Some(id) != self.designer_window {
-            return widget::text("Unknown window").into();
+        if Some(id) == self.designer_window {
+            self.designer_view()
+        } else if Some(id) == self.all_tools_window {
+            self.all_tools_view()
+        } else {
+            widget::text("Unknown window").into()
         }
-        self.designer_view()
     }
 }
 
@@ -24070,16 +24204,20 @@ impl App {
     }
 
     /// Toolbox column for the designer: the left panel.
-    /// Two controls side by side running down the side
-    /// (Erin, 2026-12-15 — tighten it up), group headings
-    /// kept, items paired two-across within each group,
-    /// tighter spacing/padding. Real buttons: the one
-    /// being placed carries a ✓. Click-place, double-click
-    /// insert and drag-rect are unchanged (same
-    /// `ToolboxSelected` message). Absolute mode only —
-    /// the flex canvas has no placement, so it gets the
-    /// schema picker instead. The column scrolls, so every
-    /// control stays reachable.
+    /// Only the most-common controls live here now (Erin,
+    /// 2026-12-16 — Gambas has 100+ tools, the side panel
+    /// stays clean): twelve, two side by side down the
+    /// side (Erin, 2026-12-15), then a prominent
+    /// "All Tools…" button opening the big grouped,
+    /// searchable window with every control. Nothing was
+    /// removed — the other sixteen moved into All Tools.
+    /// Real buttons: the one being placed carries a ✓,
+    /// and an armed non-common tool still shows its
+    /// "Placing …" line here so the state is never hidden.
+    /// Click-place, double-click insert and drag-rect are
+    /// unchanged (same `ToolboxSelected` message).
+    /// Absolute mode only — the flex canvas has no
+    /// placement, so it gets the schema picker instead.
     fn toolbox_view(&self, width: f32) -> Element<'_, Message> {
         let palette = self.palette();
         let mut items: Vec<Element<'_, Message>> =
@@ -24087,55 +24225,52 @@ impl App {
                 .padding([10, 10, 4, 10])
                 .width(Length::Fill)
                 .into()];
-        // Twenty-eight controls, grouped Gambas-style under
-        // category headers (`ControlKind::ALL` is in
-        // category order), each with its glyph, paired
-        // two-across within the group.
-        let mut last_category = "";
-        let mut group: Vec<ControlKind> = Vec::new();
-        let flush = |items: &mut Vec<Element<'_, Message>>, group: &mut Vec<ControlKind>| {
-            for (first, second) in toolbox_pairs(group) {
-                let kinds = [Some(first), second];
-                let mut cells: Vec<Element<'_, Message>> = kinds
-                    .iter()
-                    .flatten()
-                    .map(|kind| {
-                        let label = if self.toolbox_pending == Some(*kind) {
-                            format!("{} {} ✓", kind.glyph(), kind.label())
-                        } else {
-                            format!("{} {}", kind.glyph(), kind.label())
-                        };
-                        widget::button::custom(nowrap_text(label).size(12))
-                            .class(cosmic::theme::Button::Standard)
-                            .padding([5, 6])
-                            .width(Length::FillPortion(1))
-                            .on_press(Message::ToolboxSelected(*kind))
-                            .into()
-                    })
-                    .collect();
-                if cells.len() == 1 {
-                    // Odd last item: keep its column width,
-                    // blank space beside it.
-                    cells.push(widget::Space::new().width(Length::FillPortion(1)).into());
-                }
-                items.push(widget::row(cells).spacing(4).width(Length::Fill).into());
+        for (first, second) in toolbox_pairs(&ControlKind::COMMON) {
+            let kinds = [Some(first), second];
+            let mut cells: Vec<Element<'_, Message>> = kinds
+                .iter()
+                .flatten()
+                .map(|kind| {
+                    let label = if self.toolbox_pending == Some(*kind) {
+                        format!("{} {} ✓", kind.glyph(), kind.label())
+                    } else {
+                        format!("{} {}", kind.glyph(), kind.label())
+                    };
+                    widget::button::custom(nowrap_text(label).size(12))
+                        .class(cosmic::theme::Button::Standard)
+                        .padding([5, 6])
+                        .width(Length::FillPortion(1))
+                        .on_press(Message::ToolboxSelected(*kind))
+                        .into()
+                })
+                .collect();
+            if cells.len() == 1 {
+                // Odd last item: keep its column width,
+                // blank space beside it.
+                cells.push(widget::Space::new().width(Length::FillPortion(1)).into());
             }
-            group.clear();
-        };
-        for kind in ControlKind::ALL {
-            if kind.category() != last_category {
-                flush(&mut items, &mut group);
-                last_category = kind.category();
-                items.push(
-                    widget::container(self.caps_head(last_category))
-                        .padding([8, 10, 2, 10])
-                        .width(Length::Fill)
-                        .into(),
-                );
-            }
-            group.push(kind);
+            items.push(widget::row(cells).spacing(4).width(Length::Fill).into());
         }
-        flush(&mut items, &mut group);
+        // Every control, grouped + searchable (Erin,
+        // 2026-12-16). Suggested style so it reads as the
+        // way to the full zoo, not another tool.
+        items.push(
+            widget::button::suggested(format!("All Tools… ({})", ControlKind::ALL.len()))
+                .padding([7, 6])
+                .width(Length::Fill)
+                .on_press(Message::OpenAllTools)
+                .into(),
+        );
+        if let Some(kind) = self.toolbox_pending {
+            items.push(
+                widget::text(format!(
+                    "✓ Placing {} — click the canvas, Esc disarms.",
+                    kind.label()
+                ))
+                .size(12)
+                .into(),
+            );
+        }
         widget::container(
             widget::scrollable(
                 widget::column(items)
@@ -24151,6 +24286,107 @@ impl App {
         .class(cosmic::theme::Container::custom(move |_theme| {
             surface_style(palette, palette.surface, 0.0, false)
         }))
+        .into()
+    }
+
+    /// All Tools window (Erin, 2026-12-16): every control
+    /// in one big scrollable window, grouped Gambas-style
+    /// (Basic / Input / Choice / Containers / Menus &
+    /// bars / Non-visual), search at the top filtering
+    /// live by name, description or group. Each row is
+    /// glyph + name + short description; clicking arms
+    /// placement in the designer and closes this window
+    /// (`AllToolsSelected`). Esc or Close closes without
+    /// arming. Paints its own background like the
+    /// designer window (the main-window template does not
+    /// apply here).
+    fn all_tools_view(&self) -> Element<'_, Message> {
+        let palette = self.palette();
+        let groups = ControlKind::all_tools_filtered(&self.all_tools_search);
+        let shown: usize = groups.iter().map(|(_, kinds)| kinds.len()).sum();
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        if groups.is_empty() {
+            items.push(
+                widget::text(format!(
+                    "No tools match “{}”. Clear the search to see all {}.",
+                    self.all_tools_search.trim(),
+                    ControlKind::ALL.len()
+                ))
+                .into(),
+            );
+        }
+        for (group, kinds) in groups {
+            items.push(
+                widget::container(self.caps_head(group))
+                    .padding([10, 2, 2, 2])
+                    .width(Length::Fill)
+                    .into(),
+            );
+            for kind in kinds {
+                let armed = self.toolbox_pending == Some(kind);
+                let label = format!(
+                    "{}  {}{} — {}",
+                    kind.glyph(),
+                    kind.label(),
+                    if armed { " ✓ placing" } else { "" },
+                    kind.description()
+                );
+                items.push(
+                    widget::button::custom(nowrap_text(label).size(13))
+                        .class(cosmic::theme::Button::Standard)
+                        .padding([6, 8])
+                        .width(Length::Fill)
+                        .on_press(Message::AllToolsSelected(kind))
+                        .into(),
+                );
+            }
+        }
+        let header = widget::row(vec![
+            widget::text::heading("All Tools").into(),
+            widget::text(format!(
+                "{} of {} controls — click one to place it on the form",
+                shown,
+                ControlKind::ALL.len()
+            ))
+            .size(12)
+            .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+            .into(),
+            widget::Space::new().width(Length::Fill).into(),
+            widget::button::text("Close")
+                .on_press(Message::AllToolsCloseRequested)
+                .into(),
+        ])
+        .spacing(10)
+        .align_y(cosmic::iced::Alignment::Center);
+        let search = widget::text_input(
+            "Search tools… (name, description or group)",
+            self.all_tools_search.as_str(),
+        )
+        .id(WidgetId::new(ALL_TOOLS_SEARCH_ID))
+        .on_input(Message::AllToolsSearchChanged)
+        .width(Length::Fill);
+        widget::container(
+            widget::column(vec![
+                header.into(),
+                search.into(),
+                widget::scrollable(
+                    widget::column(items)
+                        .spacing(4)
+                        .padding([0, 16, 10, 0])
+                        .width(Length::Fill),
+                )
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into(),
+            ])
+            .spacing(10)
+            .padding(14)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(designer_background_style))
         .into()
     }
 
@@ -27799,6 +28035,8 @@ mod tests {
             bottom_tab: BottomTab::Console,
             designer_window: None,
             designer_focused: false,
+            all_tools_window: None,
+            all_tools_search: String::new(),
             main_tab_scroll: 0,
             designer_tab_scroll: 0,
             main_window_width: 1280.0,
@@ -28099,6 +28337,104 @@ mod tests {
         assert_eq!(app.designer_window, id);
         let _ = app.update(Message::OpenDesigner);
         assert_eq!(app.designer_window, id);
+    }
+
+    #[test]
+    fn all_tools_window_open_raise_close_no_duplicates() {
+        // Erin, 2026-12-16: All Tools is a separate window
+        // like the designer — relaunch/raise, no duplicates,
+        // closing never quits (state only here; the window
+        // settings carry exit_on_close_request: false).
+        let mut app = test_app();
+        assert_eq!(app.all_tools_window, None);
+        let _ = app.update(Message::OpenAllTools);
+        let id = app.all_tools_window.expect("All Tools window id");
+        // Already open: raise, same id, filter kept.
+        let _ = app.update(Message::AllToolsSearchChanged("timer".to_string()));
+        let _ = app.update(Message::OpenAllTools);
+        assert_eq!(app.all_tools_window, Some(id));
+        assert_eq!(app.all_tools_search, "timer");
+        // Esc in the All Tools window closes it (routed by
+        // window id), clearing id + search.
+        let _ = app.handle_key(
+            id,
+            keyboard::Key::Named(keyboard::key::Named::Escape),
+            keyboard::Modifiers::default(),
+        );
+        assert_eq!(app.all_tools_window, None);
+        assert!(app.all_tools_search.is_empty());
+        // Reopen fresh: new id, empty search (full list).
+        let _ = app.update(Message::OpenAllTools);
+        let id2 = app.all_tools_window.expect("reopened id");
+        assert_ne!(id2, id);
+        assert!(app.all_tools_search.is_empty());
+        // WM close routed by id; a stale/foreign close is
+        // ignored and never touches the designer.
+        let _ = app.ensure_designer_window();
+        let designer = app.designer_window;
+        let _ = app.update(Message::DesignerWindowClosed(window::Id::unique()));
+        assert_eq!(app.all_tools_window, Some(id2));
+        assert_eq!(app.designer_window, designer);
+        let _ = app.update(Message::DesignerWindowClosed(id2));
+        assert_eq!(app.all_tools_window, None);
+        assert_eq!(app.designer_window, designer);
+        // Close button path, then close again: no-op.
+        let _ = app.update(Message::OpenAllTools);
+        assert!(app.all_tools_window.is_some());
+        let _ = app.update(Message::AllToolsCloseRequested);
+        assert_eq!(app.all_tools_window, None);
+        let _ = app.update(Message::AllToolsCloseRequested);
+        assert_eq!(app.all_tools_window, None);
+    }
+
+    #[test]
+    fn all_tools_pick_arms_placement_and_closes() {
+        // Erin, 2026-12-16: clicking a tool in All Tools
+        // arms placement in the designer (same pending
+        // state as a side Toolbox click) and closes the
+        // window; the designer is raised/opened.
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        let _ = app.update(Message::OpenAllTools);
+        assert!(app.all_tools_window.is_some());
+        assert_eq!(app.designer_window, None);
+        // Timer is not on the side panel — the whole point
+        // of All Tools.
+        assert!(!ControlKind::COMMON.contains(&ControlKind::Timer));
+        let _ = app.update(Message::AllToolsSelected(ControlKind::Timer));
+        assert_eq!(app.toolbox_pending, Some(ControlKind::Timer));
+        assert_eq!(app.all_tools_window, None);
+        assert!(app.designer_window.is_some(), "designer raised");
+        assert!(app.form.as_ref().unwrap().controls.is_empty());
+        assert!(logged(&app, "Placing Timer"));
+        // A stale side click must not turn the pick into a
+        // double-click centre insert: last-click cleared.
+        assert!(app.toolbox_last_click.is_none());
+        // Esc in the designer still disarms.
+        let designer = app.designer_window.unwrap();
+        let _ = app.handle_key(
+            designer,
+            keyboard::Key::Named(keyboard::key::Named::Escape),
+            keyboard::Modifiers::default(),
+        );
+        assert_eq!(app.toolbox_pending, None);
+    }
+
+    #[test]
+    fn side_toolbox_is_common_only() {
+        // The side panel list is the twelve most common,
+        // two-across = six rows; everything else is in
+        // All Tools (core test covers group coverage).
+        assert_eq!(toolbox_pairs(&ControlKind::COMMON).len(), 6);
+        for kind in [
+            ControlKind::Timer,
+            ControlKind::PasswordBox,
+            ControlKind::FileChooser,
+            ControlKind::Toolbar,
+        ] {
+            assert!(!ControlKind::COMMON.contains(&kind), "{kind:?}");
+        }
     }
 
     #[test]

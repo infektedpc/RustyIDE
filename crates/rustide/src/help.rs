@@ -59,7 +59,7 @@ pub const KEY_POINTS: &[HelpSection] = &[
     HelpSection {
         title: "Designer",
         points: &[
-            "Toolbox left (two across): click a control, then click the canvas to place it.",
+            "Toolbox left (twelve most common, two across): click a control, then click the canvas to place it. All Tools… opens every control, grouped + searchable.",
             "Drag to move, handles to resize; snap to grid + controls with alignment guides. Ctrl-click multi-selects, arrows nudge.",
             "Double-click a control to jump to its event handler in code (stub inserted if missing).",
             "Properties right: control selected = its properties; nothing selected = the form itself. Bold label = changed from default.",

@@ -155,6 +155,152 @@ impl ControlKind {
         ControlKind::Timer,
     ];
 
+    /// The most-common controls shown on the designer side
+    /// Toolbox (Erin, 2026-12-16: only the most common on
+    /// the side panel, everything else in the big All Tools
+    /// window). Twelve, paired two-across down the side;
+    /// every kind here is also in [`ControlKind::ALL`] and
+    /// in the All Tools groups — nothing is side-only.
+    pub const COMMON: [ControlKind; 12] = [
+        ControlKind::Button,
+        ControlKind::Label,
+        ControlKind::TextBox,
+        ControlKind::TextArea,
+        ControlKind::CheckBox,
+        ControlKind::RadioGroup,
+        ControlKind::Dropdown,
+        ControlKind::ListBox,
+        ControlKind::Image,
+        ControlKind::Panel,
+        ControlKind::Frame,
+        ControlKind::Tabs,
+    ];
+
+    /// All Tools window groups (Erin, 2026-12-16): every
+    /// kind exactly once, grouped Gambas-style by family.
+    /// Groups grow as gap controls land (GridView, TreeView,
+    /// DrawingArea, WebView…); the side panel stays at the
+    /// twelve most common.
+    pub const ALL_TOOLS_GROUPS: [(&'static str, &'static [ControlKind]); 6] = [
+        (
+            "Basic",
+            &[
+                ControlKind::Button,
+                ControlKind::Label,
+                ControlKind::Image,
+                ControlKind::Divider,
+                ControlKind::Spinner,
+                ControlKind::ProgressBar,
+            ],
+        ),
+        (
+            "Input",
+            &[
+                ControlKind::TextBox,
+                ControlKind::PasswordBox,
+                ControlKind::TextArea,
+                ControlKind::SearchBox,
+                ControlKind::SpinBox,
+                ControlKind::Slider,
+                ControlKind::DateBox,
+                ControlKind::ColorButton,
+                ControlKind::FileChooser,
+            ],
+        ),
+        (
+            "Choice",
+            &[
+                ControlKind::CheckBox,
+                ControlKind::Toggler,
+                ControlKind::RadioGroup,
+                ControlKind::Dropdown,
+                ControlKind::ListBox,
+            ],
+        ),
+        (
+            "Containers",
+            &[
+                ControlKind::Panel,
+                ControlKind::Frame,
+                ControlKind::Tabs,
+                ControlKind::ScrollArea,
+            ],
+        ),
+        (
+            "Menus & bars",
+            &[
+                ControlKind::MenuButton,
+                ControlKind::Toolbar,
+                ControlKind::StatusBar,
+            ],
+        ),
+        ("Non-visual", &[ControlKind::Timer]),
+    ];
+
+    /// One-line description shown beside the name in the
+    /// All Tools window, so a kind is recognisable before
+    /// it is placed. Also searched by the All Tools filter.
+    pub fn description(self) -> &'static str {
+        match self {
+            ControlKind::Button => "Push button that fires Click",
+            ControlKind::Label => "Static text",
+            ControlKind::TextBox => "Single-line text entry",
+            ControlKind::CheckBox => "On/off check with a label",
+            ControlKind::Slider => "Draggable value slider",
+            ControlKind::Panel => "Container that holds other controls",
+            ControlKind::Dropdown => "Pick one item from a drop-down list",
+            ControlKind::Toggler => "On/off switch",
+            ControlKind::RadioGroup => "Pick one of a set of radio options",
+            ControlKind::ProgressBar => "Shows progress towards done",
+            ControlKind::Spinner => "Animated busy indicator",
+            ControlKind::Image => "Picture",
+            ControlKind::Divider => "Horizontal separator line",
+            ControlKind::SearchBox => "Text entry with a search glyph",
+            ControlKind::SpinBox => "Numeric entry with up/down steppers",
+            ControlKind::ListBox => "Scrollable list, pick one item",
+            ControlKind::Tabs => "Tabbed pages that hold controls",
+            ControlKind::ScrollArea => "Scrollable block of text",
+            ControlKind::Frame => "Captioned container that holds controls",
+            ControlKind::TextArea => "Multi-line text entry",
+            ControlKind::Timer => "Fires on an interval, invisible at runtime",
+            ControlKind::DateBox => "Date entry with a calendar picker",
+            ControlKind::ColorButton => "Button that picks a colour",
+            ControlKind::FileChooser => "Button that picks a file",
+            ControlKind::MenuButton => "Button that opens a menu of items",
+            ControlKind::Toolbar => "Row of tool buttons",
+            ControlKind::StatusBar => "Status text bar for the form bottom",
+            ControlKind::PasswordBox => "Masked password entry",
+        }
+    }
+
+    /// All Tools groups filtered by a search query: a kind
+    /// matches when every whitespace-separated word of the
+    /// query appears (case-insensitively) in its label,
+    /// description or group name. Empty query = everything.
+    /// Groups with no matches are dropped, so the window
+    /// never shows a heading over nothing.
+    pub fn all_tools_filtered(query: &str) -> Vec<(&'static str, Vec<ControlKind>)> {
+        let words: Vec<String> = query
+            .split_whitespace()
+            .map(|word| word.to_lowercase())
+            .collect();
+        ControlKind::ALL_TOOLS_GROUPS
+            .iter()
+            .filter_map(|(group, kinds)| {
+                let matched: Vec<ControlKind> = kinds
+                    .iter()
+                    .copied()
+                    .filter(|kind| {
+                        let haystack = format!("{} {} {}", kind.label(), kind.description(), group)
+                            .to_lowercase();
+                        words.iter().all(|word| haystack.contains(word))
+                    })
+                    .collect();
+                (!matched.is_empty()).then_some((*group, matched))
+            })
+            .collect()
+    }
+
     /// Toolbox category header this kind sits under.
     pub fn category(self) -> &'static str {
         match self {
@@ -2704,6 +2850,90 @@ mod tests {
     fn default_event_name() {
         let c = Control::new("c1", ControlKind::Button, "Button1", 0, 0);
         assert_eq!(c.default_event_name(), "Button1_Click");
+    }
+
+    #[test]
+    fn toolbox_split_common_and_all_tools_groups() {
+        // Erin, 2026-12-16: side Toolbox shows only the
+        // most common; All Tools shows everything grouped.
+        assert_eq!(ControlKind::COMMON.len(), 12);
+        for kind in ControlKind::COMMON {
+            assert!(ControlKind::ALL.contains(&kind), "{kind:?}");
+        }
+        // No duplicates on the side panel.
+        let mut common = ControlKind::COMMON.to_vec();
+        common.sort_by_key(|kind| kind.label());
+        common.dedup();
+        assert_eq!(common.len(), 12);
+        // All Tools covers every kind exactly once.
+        let grouped: Vec<ControlKind> = ControlKind::ALL_TOOLS_GROUPS
+            .iter()
+            .flat_map(|(_, kinds)| kinds.iter().copied())
+            .collect();
+        assert_eq!(grouped.len(), ControlKind::ALL.len());
+        for kind in ControlKind::ALL {
+            assert_eq!(
+                grouped.iter().filter(|k| **k == kind).count(),
+                1,
+                "{kind:?} must appear exactly once in All Tools"
+            );
+            assert!(!kind.description().is_empty(), "{kind:?}");
+        }
+        let group_names: Vec<&str> = ControlKind::ALL_TOOLS_GROUPS
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(
+            group_names,
+            [
+                "Basic",
+                "Input",
+                "Choice",
+                "Containers",
+                "Menus & bars",
+                "Non-visual"
+            ]
+        );
+    }
+
+    #[test]
+    fn all_tools_search_filters_live() {
+        let flat = |query: &str| -> Vec<ControlKind> {
+            ControlKind::all_tools_filtered(query)
+                .into_iter()
+                .flat_map(|(_, kinds)| kinds)
+                .collect()
+        };
+        // Empty / blank query: everything, groups intact.
+        assert_eq!(flat("").len(), 28);
+        assert_eq!(flat("   ").len(), 28);
+        assert_eq!(ControlKind::all_tools_filtered("").len(), 6);
+        // Label match, case-insensitive.
+        assert_eq!(flat("timer"), [ControlKind::Timer]);
+        assert_eq!(flat("TEXTBOX"), [ControlKind::TextBox]);
+        // Description words match too ("password" is only
+        // in PasswordBox's label+description; "calendar"
+        // only in DateBox's description).
+        assert_eq!(flat("calendar"), [ControlKind::DateBox]);
+        // Multi-word: every word must match.
+        assert_eq!(
+            flat("text entry"),
+            [
+                ControlKind::TextBox,
+                ControlKind::TextArea,
+                ControlKind::SearchBox
+            ]
+        );
+        assert!(flat("text zzz").is_empty());
+        // Group name matches the whole group, and empty
+        // groups are dropped from the result.
+        let containers = ControlKind::all_tools_filtered("containers");
+        assert_eq!(containers.len(), 1);
+        assert_eq!(containers[0].0, "Containers");
+        assert_eq!(containers[0].1.len(), 4);
+        // No match at all: no groups (window shows its
+        // "no tools match" line instead of bare headings).
+        assert!(ControlKind::all_tools_filtered("zzzz").is_empty());
     }
 
     #[test]
