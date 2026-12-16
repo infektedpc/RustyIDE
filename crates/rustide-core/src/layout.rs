@@ -162,15 +162,11 @@ pub fn zoom_step(current: Option<f32>, direction: i32) -> f32 {
 }
 
 /// The canvas transform for a zoom/pan view state. Fit (`None`)
-/// with zero pan is exactly [`canvas_transform`]; at Fit a pan
-/// offset is clamped to the slack around the fitted form, so
-/// the form rect can never leave the bounds — a pan left over
-/// from a maximised window must not push the form over the
-/// Properties panel after un-maximising (Erin photo,
-/// 2026-12-15). At zoom > fit the form may extend past the
-/// bounds; the draw path clips painting to the canvas bounds,
-/// and hit-testing is form-space, so a control half off-canvas
-/// is still hit exactly where it is painted.
+/// with zero pan is exactly [`canvas_transform`]; a pan offset
+/// shifts the form within the bounds (the form may extend past
+/// the bounds at zoom > fit — the draw path clips everything to
+/// the canvas bounds, and hit-testing is form-space, so a control
+/// half off-canvas is still hit exactly where it is painted).
 pub fn canvas_transform_zoomed(
     form_w: f32,
     form_h: f32,
@@ -184,15 +180,10 @@ pub fn canvas_transform_zoomed(
         if fit.scale <= 0.0 {
             return fit;
         }
-        // Clamp the panned origin into [0, slack] per axis
-        // (min/max, not clamp(): a NaN pan must degrade, not
-        // panic — NaN comparisons yield the max(0.0) floor).
-        let slack_x = (bounds_w - form_w * fit.scale).max(0.0);
-        let slack_y = (bounds_h - form_h * fit.scale).max(0.0);
         return CanvasTransform {
             scale: fit.scale,
-            ox: (fit.ox + pan.0).min(slack_x).max(0.0),
-            oy: (fit.oy + pan.1).min(slack_y).max(0.0),
+            ox: fit.ox + pan.0,
+            oy: fit.oy + pan.1,
         };
     };
     if form_w <= 0.0 || form_h <= 0.0 || bounds_w <= 0.0 || bounds_h <= 0.0 {
@@ -350,58 +341,6 @@ pub fn middle_row_widths(available: f32, left_fixed: f32, right_fixed: f32) -> (
     (left, available - left - right, right)
 }
 
-/// Designer centre-column width for a window width: the window
-/// minus the shown fixed sides (Toolbox 230, Properties 260).
-/// The app sets the centre column (and the canvas inside it) to
-/// exactly this Fixed width instead of Fill, so the canvas
-/// layout bounds are the column between the panels by
-/// construction — a Fill child resolves to its layout limits'
-/// max, and if those limits ever exceed the column (stale or
-/// intermediate resize limits), the canvas bounds faithfully
-/// become wider than the column and its geometry paints over
-/// Properties (Erin photos, 2026-12-15, after two clip fixes
-/// that clipped to the wrong bounds). Hidden panels hand their
-/// width to the centre. NaN/negative window width degrades to
-/// the sides only, never negative.
-pub fn designer_centre_width(window_w: f32, show_toolbox: bool, show_properties: bool) -> f32 {
-    let left = if show_toolbox { SIDE_LEFT_WIDTH } else { 0.0 };
-    let right = if show_properties {
-        SIDE_RIGHT_WIDTH
-    } else {
-        0.0
-    };
-    middle_row_widths(window_w, left, right).1
-}
-
-/// Designer body rectangles (x, y, w, h) for Toolbox, canvas
-/// and Properties inside a body of `window_w` x `body_h`, with
-/// `rows_h` reserved under the canvas for the button rows.
-/// Pure layout arithmetic replicating the designer body at a
-/// given window size: canvas right edge == Properties left
-/// edge, canvas bottom + rows == body bottom, at every size.
-pub fn designer_body_rects(
-    window_w: f32,
-    body_h: f32,
-    show_toolbox: bool,
-    show_properties: bool,
-    rows_h: f32,
-) -> [(f32, f32, f32, f32); 3] {
-    let left_w = if show_toolbox { SIDE_LEFT_WIDTH } else { 0.0 };
-    let right_w = if show_properties {
-        SIDE_RIGHT_WIDTH
-    } else {
-        0.0
-    };
-    let (left, centre, right) = middle_row_widths(window_w, left_w, right_w);
-    let body_h = body_h.max(0.0);
-    let canvas_h = (body_h - rows_h.max(0.0)).max(0.0);
-    [
-        (0.0, 0.0, left, body_h),
-        (left, 0.0, centre, canvas_h),
-        (left + centre, 0.0, right, body_h),
-    ]
-}
-
 /// Intersect `rect` with the canvas bounds `(0, 0, bounds_w,
 /// bounds_h)`; `None` when there is no overlap. This is the clip
 /// the canvas draw path must apply to EVERYTHING it paints —
@@ -441,123 +380,6 @@ pub fn clamp_rect_to(
     } else {
         Some((x0, y0, x1 - x0, y1 - y0))
     }
-}
-
-/// Renderer-level clip rect for the designer canvas: the canvas
-/// column's layout bounds intersected with the viewport. This is
-/// the rect handed to `Renderer::with_layer` by the app's
-/// `ClippedCanvas` wrapper. It exists because the previous fix's
-/// `container(...).clip(true)` never clipped canvas geometry at
-/// all: in the pinned iced, `Container::draw` with `clip` only
-/// swaps the `viewport` argument it passes to its content, and
-/// `Canvas::draw` ignores that argument (`_viewport`) — it draws
-/// its geometry into the renderer's current (base, window-sized)
-/// layer, whose triangle pass paints over neighbouring panels'
-/// quads. `with_layer(bounds)` is the mechanism scrollable/float
-/// use: it creates a layer whose bounds become the triangle
-/// render bounds (scissor), and layers created later (Properties'
-/// scrollable) paint over it. `None` = nothing visible, draw
-/// nothing. NaN/degenerate input degrades to `None`, never panic.
-pub fn canvas_clip_rect(
-    bounds: (f32, f32, f32, f32),
-    viewport: (f32, f32, f32, f32),
-) -> Option<(f32, f32, f32, f32)> {
-    if [bounds.0, bounds.1, bounds.2, bounds.3]
-        .iter()
-        .any(|v| !v.is_finite())
-    {
-        return None;
-    }
-    clamp_rect_to(bounds, viewport)
-}
-
-/// Did the canvas layout bounds change since the last frame the
-/// program saw? The form canvas keeps no geometry cache — every
-/// `draw` builds a fresh `Frame` keyed by the current bounds —
-/// but a resize (maximise -> un-maximise) must still force a
-/// redraw with the new bounds instead of letting the compositor
-/// keep presenting the old surface while panels relayout around
-/// it. `None` (first frame) counts as changed. Sub-pixel jitter
-/// (< 0.5px) does not, so a resize drag does not request a
-/// redraw per intermediate event beyond the frames it already
-/// gets. NaN bounds count as changed (degrade to redraw).
-pub fn canvas_bounds_changed(
-    previous: Option<(f32, f32, f32, f32)>,
-    bounds: (f32, f32, f32, f32),
-) -> bool {
-    let Some(previous) = previous else {
-        return true;
-    };
-    [previous.0, previous.1, previous.2, previous.3]
-        .iter()
-        .zip([bounds.0, bounds.1, bounds.2, bounds.3].iter())
-        .any(|(a, b)| !a.is_finite() || !b.is_finite() || (a - b).abs() >= 0.5)
-}
-
-/// Dotted-grid dot centres for the designer canvas, in canvas
-/// space. Dots sit on the form's grid (every `spacing` form
-/// units, offset one step from the form corner) and are kept
-/// only inside `visible` — the form rect intersected with the
-/// canvas bounds — so no dot vertex is ever generated outside
-/// the canvas column, at any zoom/pan or after a bounds shrink.
-/// Pure so the shrink case is a unit test, not a hope: geometry
-/// is regenerated from the current bounds every frame, and this
-/// is the exact set of centres the draw path fills.
-pub fn grid_dot_positions(
-    form: (f32, f32, f32, f32),
-    visible: (f32, f32, f32, f32),
-    spacing: f32,
-    scale: f32,
-) -> Vec<(f32, f32)> {
-    let step = spacing * scale;
-    if step.is_nan() || step <= 0.0 || !step.is_finite() {
-        return Vec::new();
-    }
-    let mut dots = Vec::new();
-    let mut gy = form.1 + step;
-    while gy < form.1 + form.3 {
-        if gy >= visible.1 && gy <= visible.1 + visible.3 {
-            let mut gx = form.0 + step;
-            while gx < form.0 + form.2 {
-                if gx >= visible.0 && gx <= visible.0 + visible.2 {
-                    dots.push((gx, gy));
-                }
-                gx += step;
-            }
-        }
-        gy += step;
-    }
-    dots
-}
-
-/// Major ruler tick positions (canvas px along one axis) plus
-/// their form-unit values: ticks start one step before the
-/// visible range so edge labels draw, and every returned
-/// position is `< bounds_len` — a tick vertex is never
-/// generated past the canvas edge, however large the bounds
-/// were on the previous (maximised) frame. `origin` is the
-/// form corner in canvas px, `ruler_px` the ruler strip
-/// thickness the ticks must clear.
-pub fn ruler_major_positions(
-    origin: f32,
-    scale: f32,
-    step: f32,
-    ruler_px: f32,
-    bounds_len: f32,
-) -> Vec<(f32, f32)> {
-    if scale.is_nan() || scale <= 0.0 || step.is_nan() || step <= 0.0 || !bounds_len.is_finite() {
-        return Vec::new();
-    }
-    let mut ticks = Vec::new();
-    let mut g = ((ruler_px - origin) / scale / step).floor() * step;
-    while origin + g * scale < bounds_len {
-        let px = origin + g * scale;
-        if px >= ruler_px {
-            ticks.push((px, g));
-        }
-        g += step;
-    }
-    ticks
 }
 
 /// Split `available` height between the middle row and the bottom
@@ -1578,63 +1400,6 @@ mod tests {
     }
 
     #[test]
-    fn designer_canvas_bounds_are_the_centre_column_at_photo_sizes() {
-        // Erin photo window: designer opens 1100x750; body
-        // height ~670 after header/status, rows ~80 under
-        // the canvas. Canvas must end exactly where
-        // Properties starts and rows must fit under it.
-        for (window_w, body_h) in [
-            (1100.0, 670.0),
-            (1366.0, 688.0),
-            (800.0, 520.0),
-            (1920.0, 1000.0),
-        ] {
-            let [toolbox, canvas, properties] =
-                designer_body_rects(window_w, body_h, true, true, 80.0);
-            assert_eq!(toolbox.2, SIDE_LEFT_WIDTH, "toolbox at {window_w}");
-            assert_eq!(properties.2, SIDE_RIGHT_WIDTH, "properties at {window_w}");
-            assert_eq!(canvas.0, toolbox.0 + toolbox.2, "canvas left at {window_w}");
-            assert_eq!(
-                canvas.0 + canvas.2,
-                properties.0,
-                "canvas right == properties left at {window_w}"
-            );
-            assert_eq!(
-                properties.0 + properties.2,
-                window_w,
-                "row sums at {window_w}"
-            );
-            assert_eq!(
-                canvas.1 + canvas.3 + 80.0,
-                body_h,
-                "rows under canvas at {window_w}"
-            );
-            assert_eq!(
-                designer_centre_width(window_w, true, true),
-                canvas.2,
-                "centre width at {window_w}"
-            );
-        }
-        // Photo size exact numbers.
-        let [_, canvas, properties] = designer_body_rects(1100.0, 670.0, true, true, 80.0);
-        assert_eq!(canvas, (230.0, 0.0, 610.0, 590.0));
-        assert_eq!(properties.0, 840.0);
-    }
-
-    #[test]
-    fn designer_centre_width_hands_hidden_panels_to_canvas() {
-        assert_eq!(designer_centre_width(1100.0, false, true), 840.0);
-        assert_eq!(designer_centre_width(1100.0, true, false), 870.0);
-        assert_eq!(designer_centre_width(1100.0, false, false), 1100.0);
-        assert_eq!(designer_centre_width(400.0, true, true), 0.0);
-        assert_eq!(designer_centre_width(-50.0, true, true), 0.0);
-        let [toolbox, canvas, properties] = designer_body_rects(1100.0, 670.0, false, true, 80.0);
-        assert_eq!(toolbox.2, 0.0);
-        assert_eq!(canvas.0, 0.0);
-        assert_eq!(canvas.0 + canvas.2, properties.0);
-    }
-
-    #[test]
     fn middle_row_widths_shrink_sides_instead_of_overflowing() {
         // Window narrower than both fixed sides: sides shrink, the
         // row still sums to the window, nothing goes negative.
@@ -1682,94 +1447,6 @@ mod tests {
         assert_eq!(clip_rect_to_bounds(inside, 500.0, 460.0), Some(inside));
         // Degenerate bounds clip everything.
         assert_eq!(clip_rect_to_bounds(inside, 0.0, 0.0), None);
-    }
-
-    #[test]
-    fn canvas_clip_rect_is_column_intersect_viewport() {
-        // Designer column between Toolbox (230) and Properties
-        // (260) in a 1160x800 window: the layer clip is exactly
-        // the column, never the window.
-        let column = (230.0, 40.0, 670.0, 640.0);
-        let window = (0.0, 0.0, 1160.0, 800.0);
-        assert_eq!(canvas_clip_rect(column, window), Some(column));
-        // Bounds left over from a maximised layout, larger than
-        // the now-smaller viewport: clipped to the viewport.
-        let stale = (230.0, 40.0, 1200.0, 900.0);
-        assert_eq!(
-            canvas_clip_rect(stale, window),
-            Some((230.0, 40.0, 930.0, 760.0))
-        );
-        // Fully outside / degenerate / NaN: draw nothing.
-        assert_eq!(canvas_clip_rect((2000.0, 0.0, 100.0, 100.0), window), None);
-        assert_eq!(canvas_clip_rect((0.0, 0.0, 0.0, 100.0), window), None);
-        assert_eq!(
-            canvas_clip_rect((f32::NAN, 0.0, 100.0, 100.0), window),
-            None
-        );
-    }
-
-    #[test]
-    fn canvas_bounds_changed_detects_unmaximise_shrink() {
-        let maximised = (230.0, 40.0, 1430.0, 940.0);
-        let restored = (230.0, 40.0, 670.0, 640.0);
-        assert!(canvas_bounds_changed(None, restored));
-        assert!(canvas_bounds_changed(Some(maximised), restored));
-        assert!(canvas_bounds_changed(Some(restored), maximised));
-        // Same bounds, and sub-pixel jitter: no forced redraw.
-        assert!(!canvas_bounds_changed(Some(restored), restored));
-        assert!(!canvas_bounds_changed(
-            Some(restored),
-            (230.2, 40.1, 670.3, 639.8)
-        ));
-        // Position-only change (panel toggled) also counts.
-        assert!(canvas_bounds_changed(
-            Some(restored),
-            (0.0, 40.0, 900.0, 640.0)
-        ));
-    }
-
-    #[test]
-    fn grid_dots_and_ruler_ticks_regenerate_inside_shrunk_bounds() {
-        // Maximised frame, then un-maximised: geometry is rebuilt
-        // from the current bounds, and every generated dot/tick
-        // vertex lies inside the shrunk canvas column — the
-        // Erin-photo spill (dots/title/ruler over Properties and
-        // the bottom rows) cannot be produced by these sets.
-        for (bw, bh) in [(1430.0, 940.0), (670.0, 640.0), (500.0, 460.0)] {
-            let t = canvas_transform_zoomed(640.0, 480.0, bw, bh, None, (400.0, 300.0));
-            let frect = form_rect(t, 640.0, 480.0);
-            let visible = clip_rect_to_bounds(frect, bw, bh).expect("form visible");
-            let dots = grid_dot_positions(frect, visible, 20.0, t.scale);
-            assert!(!dots.is_empty(), "dots at {bw}x{bh}");
-            for (x, y) in &dots {
-                assert!(
-                    *x >= 0.0 && *x <= bw && *y >= 0.0 && *y <= bh,
-                    "dot ({x},{y}) outside {bw}x{bh}"
-                );
-                assert!(
-                    *x <= visible.0 + visible.2 && *y <= visible.1 + visible.3,
-                    "dot ({x},{y}) outside visible form {visible:?}"
-                );
-            }
-            let step = ruler_step(t.scale);
-            for (px, _g) in ruler_major_positions(t.ox, t.scale, step, 18.0, bw) {
-                assert!(px >= 18.0 && px < bw, "tick {px} outside width {bw}");
-            }
-            for (py, _g) in ruler_major_positions(t.oy, t.scale, step, 18.0, bh) {
-                assert!(py >= 18.0 && py < bh, "tick {py} outside height {bh}");
-            }
-        }
-        // Zoomed past fit with a stale pan: form extends past the
-        // bounds, dots still stop at the visible intersection.
-        let t = canvas_transform_zoomed(640.0, 480.0, 670.0, 640.0, Some(2.0), (0.0, 0.0));
-        let frect = form_rect(t, 640.0, 480.0);
-        let visible = clip_rect_to_bounds(frect, 670.0, 640.0).unwrap();
-        for (x, y) in grid_dot_positions(frect, visible, 20.0, t.scale) {
-            assert!((0.0..=670.0).contains(&x) && (0.0..=640.0).contains(&y));
-        }
-        // Degenerate inputs produce nothing, never panic/hang.
-        assert!(grid_dot_positions(frect, visible, 20.0, 0.0).is_empty());
-        assert!(ruler_major_positions(0.0, 0.0, 100.0, 18.0, 670.0).is_empty());
     }
 
     #[test]
@@ -2171,18 +1848,9 @@ mod tests {
             canvas_transform_zoomed(640.0, 480.0, 800.0, 600.0, None, (0.0, 0.0)),
             fit
         );
-        // At exact fit there is no slack: a stale pan (left
-        // over from a maximised window, Erin 2026-12-15) is
-        // clamped away, form rect stays inside the bounds.
         let panned = canvas_transform_zoomed(640.0, 480.0, 800.0, 600.0, None, (30.0, -12.0));
         assert_eq!(panned.scale, fit.scale);
-        assert_eq!((panned.ox, panned.oy), (0.0, 0.0));
-        let stale = canvas_transform_zoomed(640.0, 480.0, 720.0, 560.0, None, (400.0, 300.0));
-        assert!(stale.ox >= 0.0 && stale.ox + 640.0 * stale.scale <= 720.01);
-        assert!(stale.oy >= 0.0 && stale.oy + 480.0 * stale.scale <= 560.01);
-        // With slack, a pan inside the slack is preserved.
-        let slack = canvas_transform_zoomed(640.0, 480.0, 1000.0, 600.0, None, (50.0, 0.0));
-        assert_eq!(slack.ox, 150.0);
+        assert_eq!((panned.ox, panned.oy), (fit.ox + 30.0, fit.oy - 12.0));
         // 200%: scale exactly 2, form centred then panned; the
         // origin goes negative (form larger than bounds) and
         // canvas_to_form still inverts control_rect exactly.
