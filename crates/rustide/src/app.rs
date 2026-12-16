@@ -2216,11 +2216,24 @@ fn debug_bounds_enabled() -> bool {
 
 struct ClippedCanvas<'a> {
     content: Element<'a, Message>,
+    /// For RUSTIDE_DEBUG_BOUNDS: tracked designer width +
+    /// window id, to compare against actual layout bounds
+    /// (stale tracked state vs wrong geometry, one log).
+    tracked_width: f32,
+    window_id: Option<window::Id>,
 }
 
 impl<'a> ClippedCanvas<'a> {
-    fn wrap(content: Element<'a, Message>) -> Element<'a, Message> {
-        Element::new(Self { content })
+    fn wrap(
+        content: Element<'a, Message>,
+        tracked_width: f32,
+        window_id: Option<window::Id>,
+    ) -> Element<'a, Message> {
+        Element::new(Self {
+            content,
+            tracked_width,
+            window_id,
+        })
     }
 }
 
@@ -2351,7 +2364,8 @@ impl cosmic::iced::advanced::widget::Widget<Message, cosmic::Theme, cosmic::Rend
                 eprintln!(
                     "[rustide bounds] canvas x={:.1} y={:.1} w={:.1} h={:.1} \
                      viewport x={:.1} y={:.1} w={:.1} h={:.1} \
-                     clip x={:.1} y={:.1} w={:.1} h={:.1}",
+                     clip x={:.1} y={:.1} w={:.1} h={:.1} \
+                     tracked_designer_w={:.1} window_id={:?}",
                     bounds.x,
                     bounds.y,
                     bounds.width,
@@ -2364,6 +2378,8 @@ impl cosmic::iced::advanced::widget::Widget<Message, cosmic::Theme, cosmic::Rend
                     clip.y,
                     clip.width,
                     clip.height,
+                    self.tracked_width,
+                    self.window_id,
                 );
             }
         }
@@ -8131,6 +8147,12 @@ impl App {
             return window::gain_focus(id);
         }
         self.designer_add_menu_open = false;
+        // Fresh window = fresh view state, even if close
+        // came via a path that skipped designer_closed.
+        self.designer_zoom = None;
+        self.designer_pan = (0.0, 0.0);
+        self.designer_window_width = 1100.0;
+        self.designer_tab_scroll = 0;
         let (id, spawn) = window::open(Self::designer_window_settings());
         self.designer_window = Some(id);
         self.designer_focused = true;
@@ -8142,6 +8164,16 @@ impl App {
     /// designer keyboard focus, and say how to get it back.
     /// Never docks, never quits the IDE.
     fn designer_closed(&mut self) {
+        // Reset designer VIEW state (Erin, 2026-12-15: after
+        // maximise -> un-maximise corruption, closing and
+        // reopening kept the messed-up state — it lives in
+        // app state, not the surface). Relaunch starts at
+        // Fit zoom, zero pan, tracked width = the new
+        // window's opening size. Form/selection untouched.
+        self.designer_zoom = None;
+        self.designer_pan = (0.0, 0.0);
+        self.designer_window_width = 1100.0;
+        self.designer_tab_scroll = 0;
         self.designer_window = None;
         self.designer_focused = false;
         self.designer_add_menu_open = false;
@@ -14047,13 +14079,35 @@ impl Application for App {
                 Task::none()
             }
             Message::IcedEvent(id, ev) => {
-                if let cosmic::iced::Event::Window(window::Event::Resized(size)) = *ev {
-                    // Title-bar tab fit budgets (Firefox-style
-                    // overflow arrows/fade, no scrollbar).
+                // Window size tracking, filtered by window id:
+                // designer events never touch main width and
+                // vice versa. Opened carries the real opening
+                // size; Resized every configure. NOTE: centre
+                // column no longer derives from this tracked
+                // width (layout responsive does, see
+                // designer_view) — tracked width only feeds
+                // tab-fit budgets, so a stale/missing Resized
+                // after un-maximise cannot corrupt layout.
+                let win_size = match *ev {
+                    cosmic::iced::Event::Window(window::Event::Resized(size)) => Some(size),
+                    cosmic::iced::Event::Window(window::Event::Opened { size, .. }) => Some(size),
+                    _ => None,
+                };
+                if let Some(size) = win_size {
                     if Some(id) == self.designer_window {
                         self.designer_window_width = size.width;
                     } else {
                         self.main_window_width = size.width;
+                    }
+                    if debug_bounds_enabled() {
+                        eprintln!(
+                            "[rustide bounds] window event id={id:?} designer={} \
+                             size w={:.1} h={:.1} tracked_designer_w={:.1}",
+                            Some(id) == self.designer_window,
+                            size.width,
+                            size.height,
+                            self.designer_window_width,
+                        );
                     }
                     return Task::none();
                 }
@@ -23686,7 +23740,8 @@ impl App {
         // swaps — so the dot grid/title/ruler still painted
         // over Properties and the bottom rows after
         // un-maximising (Erin photo, 2026-12-15).
-        let canvas: Element<'_, Message> = ClippedCanvas::wrap(canvas);
+        let canvas: Element<'_, Message> =
+            ClippedCanvas::wrap(canvas, self.designer_window_width, self.designer_window);
         let mut items: Vec<Element<'_, Message>> = vec![canvas];
         if self.form.is_some() {
             // Buttons on one row, the "Placing …" hint on its own
@@ -23917,24 +23972,25 @@ impl App {
             .into()
     }
 
-    /// The designer itself, in its own separate window:
-    /// title bar, Toolbox left, canvas centre, Properties
-    /// right, designer status bar. Fixed sides + Fill
-    /// centre, same v4 rule as the main window, so maximise
-    /// -> un-maximise cannot overlap the panels.
-    fn designer_view(&self) -> Element<'_, Message> {
+    /// Designer body row [Toolbox | centre | Properties],
+    /// built inside a `responsive` so `layout_width` is the
+    /// width the layout actually allocated this frame.
+    fn designer_body(&self, layout_width: f32) -> Element<'_, Message> {
         let flex_active = self.designer_active == DesignerActive::Flex;
         let (left_width, right_width) = (SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
-        // Centre column width by arithmetic from the tracked
-        // designer window width (Resized events; initial
-        // 1100 from designer_window_settings), not Fill
-        // resolution — see design_view.
+        // Centre column width by arithmetic from the ACTUAL
+        // layout width handed to the responsive body (see
+        // designer_view) — never from tracked Resized state,
+        // which goes stale if un-maximise configure events
+        // are missed/coalesced (Erin, 2026-12-15: resize
+        // before maximise holds, after un-maximise messed
+        // up, resizing after makes it worse; close/reopen
+        // kept it). Layout limits cannot be stale.
         let centre_width = designer_centre_width(
-            self.designer_window_width,
+            layout_width,
             self.settings.show_toolbox,
             self.settings.show_properties,
         );
-        let tab_row = self.designer_header();
 
         // Body: [toolbox | canvas | properties] in absolute mode,
         // [schema picker | flex canvas | flex inspector] in Flex.
@@ -23945,7 +24001,7 @@ impl App {
         ) = if flex_active {
             (
                 self.flex_left_view(left_width),
-                flex_design_view(
+                widget::container(flex_design_view(
                     &self.flex_schema,
                     &self.flex_source_label(),
                     self.flex_preview,
@@ -23953,7 +24009,10 @@ impl App {
                     self.flex_viewport,
                     self.flex_selected.as_deref(),
                     self.palette(),
-                ),
+                ))
+                .width(Length::Fixed(centre_width))
+                .height(Length::Fill)
+                .into(),
                 widget::container(if self.flex_preview {
                     flex_preview_inspector_view(&self.flex_preview_state)
                 } else {
@@ -23981,11 +24040,28 @@ impl App {
         if self.settings.show_properties {
             body_items.push(right);
         }
-        let body = widget::row(body_items)
+        widget::row(body_items)
             .spacing(0)
             .width(Length::Fill)
-            .height(Length::Fill);
+            .height(Length::Fill)
+            .into()
+    }
 
+    /// The designer itself, in its own separate window:
+    /// title bar, Toolbox left, canvas centre, Properties
+    /// right, designer status bar. Fixed sides + Fill
+    /// centre, same v4 rule as the main window, so maximise
+    /// -> un-maximise cannot overlap the panels.
+    fn designer_view(&self) -> Element<'_, Message> {
+        let flex_active = self.designer_active == DesignerActive::Flex;
+        let (left_width, right_width) = (SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
+        let tab_row = self.designer_header();
+        // Body via responsive: centre width derives from
+        // actual layout limits each frame, not tracked
+        // window state (see designer_body).
+        let body = widget::responsive(move |size| self.designer_body(size.width))
+            .width(Length::Fill)
+            .height(Length::Fill);
         // Designer status bar: control count + sync state.
         let (count_label, sync_label) = if flex_active {
             let n = self.flex_schema.root.count_nodes();
@@ -28239,6 +28315,74 @@ mod tests {
         let _ = app.update(Message::OpenDesigner);
         assert!(app.designer_window.is_some());
         assert_ne!(app.designer_window, Some(id));
+    }
+
+    #[test]
+    fn designer_relaunch_resets_view_state() {
+        // Erin, 2026-12-15: maximise -> un-maximise
+        // corruption survived close + Designer-button
+        // reopen — stale view state in app state. Close and
+        // relaunch must reset zoom/pan/tracked width.
+        let mut app = test_app();
+        let _ = app.ensure_designer_window();
+        let id = app.designer_window.unwrap();
+        app.designer_zoom = Some(2.0);
+        app.designer_pan = (-300.0, -120.0);
+        app.designer_window_width = 1920.0; // stale maximised
+        app.designer_tab_scroll = 3;
+        let _ = app.update(Message::DesignerWindowClosed(id));
+        assert_eq!(app.designer_zoom, None, "Fit on close");
+        assert_eq!(app.designer_pan, (0.0, 0.0));
+        assert_eq!(app.designer_window_width, 1100.0);
+        // Corrupt again while closed; relaunch resets too.
+        app.designer_zoom = Some(0.5);
+        app.designer_pan = (50.0, 50.0);
+        app.designer_window_width = 1920.0;
+        let _ = app.update(Message::OpenDesigner);
+        assert!(app.designer_window.is_some());
+        assert_eq!(app.designer_zoom, None);
+        assert_eq!(app.designer_pan, (0.0, 0.0));
+        assert_eq!(app.designer_window_width, 1100.0);
+        assert_eq!(app.designer_tab_scroll, 0);
+    }
+
+    #[test]
+    fn window_resize_tracked_per_window_id() {
+        // Two windows: a main-window Resized must never
+        // overwrite designer width and vice versa.
+        let mut app = test_app();
+        let _ = app.ensure_designer_window();
+        let designer = app.designer_window.unwrap();
+        let main = window::Id::unique();
+        let resized = |id, w| {
+            Message::IcedEvent(
+                id,
+                Box::new(cosmic::iced::Event::Window(window::Event::Resized(
+                    Size::new(w, 800.0),
+                ))),
+            )
+        };
+        let _ = app.update(resized(main, 1600.0));
+        assert_eq!(app.main_window_width, 1600.0);
+        assert_eq!(
+            app.designer_window_width, 1100.0,
+            "main resize untouched designer"
+        );
+        let _ = app.update(resized(designer, 1920.0));
+        assert_eq!(app.designer_window_width, 1920.0);
+        assert_eq!(app.main_window_width, 1600.0);
+        // Un-maximise back to opening size.
+        let _ = app.update(resized(designer, 1100.0));
+        assert_eq!(app.designer_window_width, 1100.0);
+        // Opened carries real size too.
+        let _ = app.update(Message::IcedEvent(
+            designer,
+            Box::new(cosmic::iced::Event::Window(window::Event::Opened {
+                position: None,
+                size: Size::new(1100.0, 750.0),
+            })),
+        ));
+        assert_eq!(app.designer_window_width, 1100.0);
     }
 
     #[test]
