@@ -19,9 +19,10 @@ This is the full help. It is the source for the online wiki page
 - **File → New Project…** opens the Gambas-style project wizard:
   Graphical (COSMIC, default), KDE (Qt 6), GNOME (GTK 4), Command-line,
   Database, or Library, with location, license, README, git and
-  toolchain steps. KDE/GNOME projects are honest code projects — the
-  form designer/codegen targets COSMIC today — and need their system
-  dev libraries installed to compile.
+  toolchain steps. KDE/GNOME are designer projects too: the same form
+  generates QML (KDE, `qml/main.qml`) or GTK code (GNOME, generated UI
+  module), with visible warnings for Stage 1 gaps. They need their
+  system dev libraries installed to compile.
 - **File → Open Folder…** opens an existing project. The Explorer shows
   the whole project as a recursive tree (`src/` and `forms/` start
   expanded; hidden files and `target/` are not shown) with a text

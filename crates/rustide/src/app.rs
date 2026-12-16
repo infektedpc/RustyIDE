@@ -109,6 +109,7 @@ use rustide_core::setup::{
 };
 use rustide_core::sync_form_to_disk;
 use rustide_core::theme::{ThemeId, ThemePalette};
+use rustide_core::toolkit::{self, Toolkit};
 use rustide_core::ui_schema::{FormSchema, WidgetKind};
 use rustide_core::{ensure_handler_exists, scan_tasks, user_logic_template, TaskItem};
 
@@ -10838,21 +10839,50 @@ impl App {
             return;
         }
         if let (Some(regen), Some(form)) = (plan.regenerate, prepared.form.clone()) {
-            let (path, code) = match regen {
-                RunRegeneration::UiModule => (
-                    project_path
+            // Generate respects the project toolkit (GTK/Qt
+            // Stage 1): GNOME regenerates the GTK module/bin,
+            // KDE the QML window, everything else libcosmic.
+            let toolkit = self
+                .project
+                .as_ref()
+                .map(|p| Toolkit::from_project_kind(p.kind))
+                .unwrap_or(Toolkit::Cosmic);
+            let (path, code, warnings) = match regen {
+                RunRegeneration::UiModule => {
+                    let path = project_path
                         .join("src")
-                        .join(codegen::form_ui_module_file_name(&form)),
-                    codegen::form_to_ui_module(&form),
-                ),
-                RunRegeneration::FormBin => (
-                    project_path
+                        .join(codegen::form_ui_module_file_name(&form));
+                    if toolkit == Toolkit::Gtk {
+                        let generated = toolkit::form_to_gtk_ui_module(&form);
+                        (path, generated.code, generated.warnings)
+                    } else {
+                        (path, codegen::form_to_ui_module(&form), Vec::new())
+                    }
+                }
+                RunRegeneration::FormBin => {
+                    let path = project_path
                         .join("src")
                         .join("bin")
-                        .join(codegen::form_program_file_name(&form)),
-                    codegen::form_to_rust_code(&form),
-                ),
+                        .join(codegen::form_program_file_name(&form));
+                    if toolkit == Toolkit::Gtk {
+                        let generated = toolkit::form_to_gtk_program(&form);
+                        (path, generated.code, generated.warnings)
+                    } else {
+                        (path, codegen::form_to_rust_code(&form), Vec::new())
+                    }
+                }
+                RunRegeneration::QmlMain => {
+                    let generated = toolkit::form_to_qml(&form);
+                    (
+                        project_path.join("qml").join("main.qml"),
+                        generated.code,
+                        generated.warnings,
+                    )
+                }
             };
+            for warning in &warnings {
+                self.log(format!("Generate warning: {warning}"));
+            }
             let write = path
                 .parent()
                 .map(std::fs::create_dir_all)
@@ -12289,8 +12319,9 @@ impl App {
         self.editor.text().contains(&needle)
     }
 
-    /// Generate a complete libcosmic program from the open form
-    /// into `src/bin/<form>.rs` in the open project (layout-sketch
+    /// Generate a complete program from the open form for the
+    /// project toolkit (libcosmic/GTK into `src/bin/<form>.rs`,
+    /// Qt into `qml/main.qml`) in the open project (layout-sketch
     /// backlog round: the old button printed a commented sketch to
     /// the console; the output is a real, compilable binary now,
     /// and Cargo picks it up as an extra bin target without
@@ -12302,13 +12333,45 @@ impl App {
             self.log("No form open — nothing to generate.");
             return;
         };
-        let Some(project_path) = self.project.as_ref().map(|p| p.path.clone()) else {
+        let Some(project) = self.project.clone() else {
             self.log("No project open — open a project first, the program is written into it.");
             return;
         };
+        let project_path = project.path.clone();
+        // Generate respects the project toolkit (GTK/Qt
+        // Stage 1): KDE writes the QML window its main loads,
+        // GNOME a GTK program, everything else libcosmic.
+        let toolkit = Toolkit::from_project_kind(project.kind);
         let file_name = codegen::form_program_file_name(&form);
         let bin_stem = file_name.trim_end_matches(".rs").to_string();
-        let path = project_path.join("src").join("bin").join(&file_name);
+        let (path, code, warnings, hint) = match toolkit {
+            Toolkit::Qt => {
+                let generated = toolkit::form_to_qml(&form);
+                (
+                    project_path.join("qml").join("main.qml"),
+                    generated.code,
+                    generated.warnings,
+                    "Run (F5) regenerates it and launches the project.".to_string(),
+                )
+            }
+            Toolkit::Gtk => {
+                let generated = toolkit::form_to_gtk_program(&form);
+                (
+                    project_path.join("src").join("bin").join(&file_name),
+                    generated.code,
+                    generated.warnings,
+                    format!("by hand it is `cargo run --bin {bin_stem}`."),
+                )
+            }
+            Toolkit::Cosmic => (
+                project_path.join("src").join("bin").join(&file_name),
+                codegen::form_to_rust_code(&form),
+                Vec::new(),
+                format!(
+                    "Run (F5) regenerates and launches the open form; by hand it is `cargo run --bin {bin_stem}`."
+                ),
+            ),
+        };
         if let Ok(existing) = std::fs::read_to_string(&path) {
             if !existing.contains(codegen::GENERATED_PROGRAM_MARKER) {
                 self.log(format!(
@@ -12319,11 +12382,13 @@ impl App {
                 return;
             }
         }
-        if !self.ensure_libcosmic_dep(&project_path) {
+        if toolkit == Toolkit::Cosmic && !self.ensure_libcosmic_dep(&project_path) {
             self.bottom_tab = BottomTab::Console;
             return;
         }
-        let code = codegen::form_to_rust_code(&form);
+        for warning in &warnings {
+            self.log(format!("Generate warning: {warning}"));
+        }
         let write = path
             .parent()
             .map(std::fs::create_dir_all)
@@ -12331,8 +12396,8 @@ impl App {
             .and_then(|()| std::fs::write(&path, code));
         match write {
             Ok(()) => self.log(format!(
-                "Generated program: {} — Run (F5) regenerates and launches the \
-                 open form; by hand it is `cargo run --bin {bin_stem}`.",
+                "Generated {} program: {} — {hint}",
+                toolkit.label(),
                 path.display()
             )),
             Err(e) => self.log(format!("Could not write {}: {e}", path.display())),
@@ -23753,6 +23818,11 @@ impl App {
             // not left-aligned.
             let locked = self.selected_control().is_some_and(|c| c.locked);
             let lock_label = if locked { "Unlock" } else { "Lock" };
+            // Generate target follows the project toolkit.
+            let generate_label = match self.project.as_ref().map(|p| p.kind) {
+                Some(ProjectKind::Kde) => "Generate program → qml/main.qml",
+                _ => "Generate program → src/bin",
+            };
             items.push(centred_row(
                 est_menu_row_width(
                     &[
@@ -23762,7 +23832,7 @@ impl App {
                         "Cut",
                         "Paste",
                         lock_label,
-                        "Generate program → src/bin",
+                        generate_label,
                     ],
                     2.0,
                 ),
@@ -23799,7 +23869,7 @@ impl App {
                             Some(Message::ToggleLockSelected),
                         ),
                         self.designer_menu_item(
-                            "Generate program → src/bin".to_string(),
+                            generate_label.to_string(),
                             false,
                             Some(Message::GenerateFormProgram),
                         ),

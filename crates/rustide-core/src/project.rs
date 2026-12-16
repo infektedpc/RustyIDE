@@ -14,10 +14,10 @@ use crate::form::Form;
 /// application or a kde one or a gnome one") and Library
 /// last; Graphical (COSMIC) is the default selection, as
 /// Gambas highlights Graphical. Every card scaffolds a
-/// real project. Designer/codegen support is COSMIC-only
-/// today: KDE/GNOME cards are honest code projects (window,
-/// hello, button handler), not designer projects — toolkit
-/// codegen is a follow-up stage, not claimed here.
+/// real project. KDE/GNOME are designer projects too
+/// (GTK/Qt Stage 1, 2026-12-15): the form generates GTK
+/// (gtk4-rs) or QML (cxx-qt) code — see `toolkit.rs` for
+/// the mapping and its honest Stage 1 gaps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectKind {
     Graphical,
@@ -61,10 +61,10 @@ impl ProjectKind {
                 "A graphical application with a form designer (libcosmic, Wayland + X11)."
             }
             ProjectKind::Kde => {
-                "A graphical application using the Qt component (KDE, cxx-qt + QML)."
+                "A graphical application with a form designer using the Qt component (KDE, cxx-qt + QML)."
             }
             ProjectKind::Gnome => {
-                "A graphical application using the GTK component (GNOME, gtk4-rs)."
+                "A graphical application with a form designer using the GTK component (GNOME, gtk4-rs)."
             }
             ProjectKind::Console => {
                 "A command-line application without graphical user interface and using no component."
@@ -91,7 +91,10 @@ impl ProjectKind {
 
     /// Does this kind get a designer form (`forms/`)?
     pub fn has_form(self) -> bool {
-        matches!(self, ProjectKind::Graphical | ProjectKind::Database)
+        matches!(
+            self,
+            ProjectKind::Graphical | ProjectKind::Database | ProjectKind::Kde | ProjectKind::Gnome
+        )
     }
 
     pub fn all() -> [ProjectKind; 6] {
@@ -145,18 +148,21 @@ pub fn validate_project_name(name: &str) -> Result<String, String> {
 /// else command-line. Shared by Open and Import so a
 /// scaffolded project reopens as the kind it was created as.
 pub fn detect_project_kind(path: &Path) -> ProjectKind {
-    if path.join("forms").is_dir() {
-        if path.join("src").join("db.rs").is_file() {
-            return ProjectKind::Database;
-        }
-        return ProjectKind::Graphical;
-    }
+    // Toolkit first: KDE/GNOME designer projects carry
+    // forms/ too (Stage 1), so checking forms first would
+    // misread them as COSMIC Graphical.
     let cargo = fs::read_to_string(path.join("Cargo.toml")).unwrap_or_default();
     if cargo.contains("cxx-qt") {
         return ProjectKind::Kde;
     }
     if cargo.contains("gtk4") {
         return ProjectKind::Gnome;
+    }
+    if path.join("forms").is_dir() {
+        if path.join("src").join("db.rs").is_file() {
+            return ProjectKind::Database;
+        }
+        return ProjectKind::Graphical;
     }
     if path.join("src").join("lib.rs").is_file() && !path.join("src").join("main.rs").is_file() {
         return ProjectKind::Library;
@@ -349,53 +355,22 @@ pub fn main_rs_template(name: &str, kind: ProjectKind) -> String {
         ProjectKind::Database => format!(
             "//! {name} — database application created by RustyIDE.\n//!\n//! Form FMain is defined in `forms/FMain.form.json` and drawn by\n//! the generated `src/f_main_ui.rs` module (Run regenerates it\n//! from the designer, so do not edit that file). The SQLite\n//! database lives in `src/db.rs`; open the `.db` file it creates\n//! in RustyIDE's Database manager to browse and edit it.\n//! Event handlers live here: double-click a control in the\n//! designer to add its handler stub to this file.\n\nmod db;\nmod f_main_ui;\n\nfn main() -> cosmic::iced::Result {{\n    match db::ensure_database() {{\n        Ok(count) => println!(\"Database ready: {{count}} note(s).\"),\n        Err(e) => eprintln!(\"Database error: {{e}}\"),\n    }}\n    f_main_ui::run()\n}}\n\n/// Button1 clicked — list the notes in the database\n/// (FMain.Button1).\nfn button1_click() {{\n    match db::list_notes() {{\n        Ok(notes) => {{\n            for note in &notes {{\n                println!(\"note: {{note}}\");\n            }}\n            println!(\"{{}} note(s) in the database.\", notes.len());\n        }}\n        Err(e) => eprintln!(\"Database error: {{e}}\"),\n    }}\n}}\n"
         ),
-        // GNOME / GTK 4 via gtk4-rs. Client-side decorations
-        // are GTK's native mode: an explicit HeaderBar is the
-        // title bar on Wayland and X11 alike. This is a code
-        // project — the RustyIDE form designer targets
-        // libcosmic today, so there is no .form.json here.
+        // GNOME / GTK 4 via gtk4-rs. The form designer
+        // generates `src/f_main_ui.rs` (GTK Stage 1); handlers
+        // live here like the COSMIC shape. HeaderBar CSD is
+        // in the generated module.
         ProjectKind::Gnome => format!(
-            "//! {name} — GNOME application (GTK 4) created by RustyIDE.\n\
-             //!\n\
-             //! Build needs the system GTK 4 development libraries\n\
-             //! (`libgtk-4-dev` on Debian/Ubuntu). Client-side\n\
-             //! decorations: the HeaderBar below is the title bar\n\
-             //! on Wayland and X11 alike.\n\n\
-             use gtk4::prelude::{{ApplicationExt, ApplicationExtManual, BoxExt, ButtonExt, GtkWindowExt, WidgetExt}};\n\
-             use gtk4::{{Application, ApplicationWindow, Box as GtkBox, Button, HeaderBar, Label, Orientation}};\n\n\
-             fn main() -> gtk4::glib::ExitCode {{\n\
-             \x20   let app = Application::builder()\n\
-             \x20       .application_id(\"com.example.{}\")\n\
-             \x20       .build();\n\
-             \x20   app.connect_activate(build_ui);\n\
-             \x20   app.run()\n\
-             }}\n\n\
-             fn build_ui(app: &Application) {{\n\
-             \x20   let label = Label::new(Some(\"Hello from {name}!\"));\n\
-             \x20   let button = Button::with_label(\"Click me\");\n\
-             \x20   button.connect_clicked(|_| {{\n\
-             \x20       println!(\"Hello!\");\n\
-             \x20   }});\n\
-             \x20   let content = GtkBox::new(Orientation::Vertical, 12);\n\
-             \x20   content.set_margin_top(24);\n\
-             \x20   content.set_margin_bottom(24);\n\
-             \x20   content.set_margin_start(24);\n\
-             \x20   content.set_margin_end(24);\n\
-             \x20   content.append(&label);\n\
-             \x20   content.append(&button);\n\
-             \x20   let window = ApplicationWindow::builder()\n\
-             \x20       .application(app)\n\
-             \x20       .title(\"{name}\")\n\
-             \x20       .default_width(640)\n\
-             \x20       .default_height(480)\n\
-             \x20       .child(&content)\n\
-             \x20       .build();\n\
-             \x20   // Forced client-side decorations: our HeaderBar is\n\
-             \x20   // the title bar, not the window manager's.\n\
-             \x20   window.set_titlebar(Some(&HeaderBar::new()));\n\
-             \x20   window.present();\n\
-             }}\n",
-            crate_name(name).replace('-', "_")
+            "//! {name} — GNOME application (GTK 4) created by RustyIDE.\n//!
+             //! Form FMain is defined in `forms/FMain.form.json` and drawn by\n\
+             //! the generated `src/f_main_ui.rs` module (Run regenerates it\n\
+             //! from the designer, so do not edit that file). Event handlers\n\
+             //! live here: double-click a control in the designer to add its\n\
+             //! handler stub to this file. Build needs the system GTK 4\n\
+             //! development libraries (`libgtk-4-dev` on Debian/Ubuntu).\n\n\
+             mod f_main_ui;\n\n\
+             fn main() -> gtk4::glib::ExitCode {{\n    f_main_ui::run()\n}}\n\n\
+             /// Button1 clicked — the HelloWorld event (FMain.Button1).\n\
+             fn button1_click() {{\n    println!(\"Hello!\");\n}}\n"
         ),
         // KDE / Qt 6 via cxx-qt: main.rs boots the QML engine,
         // the window lives in qml/main.qml (registered as a
@@ -444,36 +419,14 @@ pub fn kde_build_rs_template(name: &str) -> String {
     )
 }
 
-/// `qml/main.qml` for a KDE project: an ApplicationWindow with
-/// a hello label and a button whose handler updates it.
+/// `qml/main.qml` for a KDE project: generated from the
+/// HelloWorld designer form (Qt Stage 1), so the window the
+/// scaffold opens is the form in `forms/FMain.form.json`.
 /// Qt/KWin owns the window decorations (no standard forced-
-/// CSD switch in Qt); the header below is in-window content.
-pub fn kde_qml_template(name: &str) -> String {
-    format!(
-        "import QtQuick\n\
-         import QtQuick.Controls\n\
-         import QtQuick.Layouts\n\n\
-         ApplicationWindow {{\n\
-         \x20   width: 640\n\
-         \x20   height: 480\n\
-         \x20   visible: true\n\
-         \x20   title: \"{name}\"\n\n\
-         \x20   ColumnLayout {{\n\
-         \x20       anchors.centerIn: parent\n\
-         \x20       spacing: 12\n\n\
-         \x20       Label {{\n\
-         \x20           id: helloLabel\n\
-         \x20           text: \"Hello from {name}!\"\n\
-         \x20           Layout.alignment: Qt.AlignHCenter\n\
-         \x20       }}\n\n\
-         \x20       Button {{\n\
-         \x20           text: \"Click me\"\n\
-         \x20           Layout.alignment: Qt.AlignHCenter\n\
-         \x20           onClicked: helloLabel.text = \"Hello!\"\n\
-         \x20       }}\n\
-         \x20   }}\n\
-         }}\n"
-    )
+/// CSD switch in Qt). The `name` is unused now the form
+/// carries the title; kept for call-site stability.
+pub fn kde_qml_template(_name: &str) -> String {
+    crate::toolkit::form_to_qml(&hello_world_form()).code
 }
 
 /// `src/db.rs` for a Database project: a small, honest SQLite
@@ -721,12 +674,21 @@ pub fn scaffold_project_with_options(
         // The generated UI module main.rs declares, so the fresh
         // project opens its form window on the first `cargo run`
         // without needing the IDE to regenerate anything first.
-        fs::write(
-            dir.join("src")
-                .join(codegen::form_ui_module_file_name(&form)),
-            codegen::form_to_ui_module(&form),
-        )
-        .map_err(|e| format!("cannot write f_main_ui.rs: {e}"))?;
+        // KDE's generated window is qml/main.qml (written above
+        // from the same form); GNOME gets the GTK module.
+        if kind != ProjectKind::Kde {
+            let ui_code = if kind == ProjectKind::Gnome {
+                crate::toolkit::form_to_gtk_ui_module(&form).code
+            } else {
+                codegen::form_to_ui_module(&form)
+            };
+            fs::write(
+                dir.join("src")
+                    .join(codegen::form_ui_module_file_name(&form)),
+                ui_code,
+            )
+            .map_err(|e| format!("cannot write f_main_ui.rs: {e}"))?;
+        }
     }
     if options.readme {
         let extra = match kind {
@@ -743,14 +705,17 @@ pub fn scaffold_project_with_options(
             ProjectKind::Console => {
                 "\nA command-line application. `cargo run` prints a greeting.\n".to_string()
             }
-            ProjectKind::Kde => "\nA KDE application (Qt 6, cxx-qt + QML in `qml/main.qml`).\n\
-                 Build needs Qt 6 development libraries, CMake and a C++\n\
-                 compiler: `sudo apt install qt6-base-dev qt6-declarative-dev cmake g++`\n\
-                 on Debian/Ubuntu, then `cargo run`.\n"
+            ProjectKind::Kde => "\nA KDE application (Qt 6, cxx-qt + QML). Design the form in\n\
+                 RustyIDE's designer (`forms/FMain.form.json`); Run regenerates\n\
+                 `qml/main.qml` from it. Build needs Qt 6 development libraries,\n\
+                 CMake and a C++ compiler: `sudo apt install qt6-base-dev\n\
+                 qt6-declarative-dev cmake g++` on Debian/Ubuntu, then `cargo run`.\n"
                 .to_string(),
-            ProjectKind::Gnome => "\nA GNOME application (GTK 4, gtk4-rs). Build needs the\n\
-                 system GTK 4 development libraries: `sudo apt install libgtk-4-dev`\n\
-                 on Debian/Ubuntu, then `cargo run`.\n"
+            ProjectKind::Gnome => "\nA GNOME application (GTK 4, gtk4-rs). Design the form in\n\
+                 RustyIDE's designer (`forms/FMain.form.json`); handlers live in\n\
+                 `src/main.rs`. Build needs the system GTK 4 development\n\
+                 libraries: `sudo apt install libgtk-4-dev` on Debian/Ubuntu,\n\
+                 then `cargo run`.\n"
                 .to_string(),
             ProjectKind::Library => "\nA library crate. `cargo test` runs its tests.\n".to_string(),
         };
@@ -1042,8 +1007,8 @@ mod tests {
         assert!(ProjectKind::Graphical.has_form());
         assert!(ProjectKind::Database.has_form());
         assert!(!ProjectKind::Console.has_form());
-        assert!(!ProjectKind::Kde.has_form(), "designer is COSMIC-only");
-        assert!(!ProjectKind::Gnome.has_form(), "designer is COSMIC-only");
+        assert!(ProjectKind::Kde.has_form(), "Qt designer Stage 1");
+        assert!(ProjectKind::Gnome.has_form(), "GTK designer Stage 1");
         assert!(!ProjectKind::Library.has_form());
     }
 
@@ -1109,12 +1074,12 @@ mod tests {
     }
 
     #[test]
-    fn scaffold_kde_and_gnome_code_projects() {
-        // KDE/Qt: cxx-qt Cargo, build.rs QML module, qml window,
-        // no form (designer is COSMIC-only — not claimed).
+    fn scaffold_kde_and_gnome_designer_projects() {
+        // KDE/Qt: cxx-qt Cargo, build.rs QML module, generated
+        // qml window + designer form (Qt Stage 1).
         let base = temp_dir("kde");
         let project = scaffold_project("Kde App", ProjectKind::Kde, &base).unwrap();
-        assert!(!project.forms_dir().exists());
+        assert!(project.form_path("FMain").exists());
         let cargo = fs::read_to_string(project.cargo_toml_path()).unwrap();
         assert!(cargo.contains("cxx-qt = \"0.7\""), "{cargo}");
         assert!(cargo.contains("cxx-qt-build = \"0.7\""), "{cargo}");
@@ -1133,27 +1098,29 @@ mod tests {
         syn::parse_str::<syn::File>(&build).expect("kde build.rs parses");
         let qml = fs::read_to_string(project.path.join("qml").join("main.qml")).unwrap();
         assert!(qml.contains("ApplicationWindow"), "{qml}");
-        assert!(qml.contains("onClicked"), "{qml}");
+        assert!(qml.contains("onClicked: button1_click()"), "{qml}");
+        assert!(qml.contains(codegen::GENERATED_PROGRAM_MARKER), "{qml}");
         assert_eq!(detect_project_kind(&project.path), ProjectKind::Kde);
         let readme = fs::read_to_string(project.path.join("README.md")).unwrap();
         assert!(readme.contains("qt6-base-dev"), "{readme}");
         let _ = fs::remove_dir_all(&base);
 
-        // GNOME/GTK: gtk4-rs Cargo, HeaderBar CSD, button handler.
+        // GNOME/GTK: gtk4-rs Cargo, designer form, generated
+        // GTK UI module (HeaderBar CSD), handler in main.rs.
         let base = temp_dir("gnome");
         let project = scaffold_project("Gnome App", ProjectKind::Gnome, &base).unwrap();
-        assert!(!project.forms_dir().exists());
+        assert!(project.form_path("FMain").exists());
         let cargo = fs::read_to_string(project.cargo_toml_path()).unwrap();
         assert!(cargo.contains("gtk4 = \"0.9\""), "{cargo}");
         let main = fs::read_to_string(project.main_rs_path()).unwrap();
-        assert!(main.contains("ApplicationWindow::builder()"), "{main}");
-        assert!(
-            main.contains("set_titlebar(Some(&HeaderBar::new()))"),
-            "{main}"
-        );
-        assert!(main.contains("connect_clicked"), "{main}");
-        assert!(main.contains("com.example.gnome_app"), "{main}");
+        assert!(main.contains("mod f_main_ui;"), "{main}");
+        assert!(main.contains("fn button1_click()"), "{main}");
         syn::parse_str::<syn::File>(&main).expect("gnome main.rs parses");
+        let ui = fs::read_to_string(project.path.join("src").join("f_main_ui.rs")).unwrap();
+        assert!(ui.contains("ApplicationWindow::builder()"), "{ui}");
+        assert!(ui.contains("set_titlebar(Some(&HeaderBar::new()))"), "{ui}");
+        assert!(ui.contains("crate::button1_click()"), "{ui}");
+        syn::parse_str::<syn::File>(&ui).expect("gnome ui module parses");
         assert_eq!(detect_project_kind(&project.path), ProjectKind::Gnome);
         let readme = fs::read_to_string(project.path.join("README.md")).unwrap();
         assert!(readme.contains("libgtk-4-dev"), "{readme}");

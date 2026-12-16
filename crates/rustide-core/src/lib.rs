@@ -32,6 +32,7 @@ pub mod settings;
 pub mod setup;
 pub mod tasks;
 pub mod theme;
+pub mod toolkit;
 pub mod ui_schema;
 
 pub use ast_inject::{ensure_handler_exists, user_logic_template};
