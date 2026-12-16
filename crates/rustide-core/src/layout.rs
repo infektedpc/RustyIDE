@@ -350,6 +350,58 @@ pub fn middle_row_widths(available: f32, left_fixed: f32, right_fixed: f32) -> (
     (left, available - left - right, right)
 }
 
+/// Designer centre-column width for a window width: the window
+/// minus the shown fixed sides (Toolbox 230, Properties 260).
+/// The app sets the centre column (and the canvas inside it) to
+/// exactly this Fixed width instead of Fill, so the canvas
+/// layout bounds are the column between the panels by
+/// construction — a Fill child resolves to its layout limits'
+/// max, and if those limits ever exceed the column (stale or
+/// intermediate resize limits), the canvas bounds faithfully
+/// become wider than the column and its geometry paints over
+/// Properties (Erin photos, 2026-12-15, after two clip fixes
+/// that clipped to the wrong bounds). Hidden panels hand their
+/// width to the centre. NaN/negative window width degrades to
+/// the sides only, never negative.
+pub fn designer_centre_width(window_w: f32, show_toolbox: bool, show_properties: bool) -> f32 {
+    let left = if show_toolbox { SIDE_LEFT_WIDTH } else { 0.0 };
+    let right = if show_properties {
+        SIDE_RIGHT_WIDTH
+    } else {
+        0.0
+    };
+    middle_row_widths(window_w, left, right).1
+}
+
+/// Designer body rectangles (x, y, w, h) for Toolbox, canvas
+/// and Properties inside a body of `window_w` x `body_h`, with
+/// `rows_h` reserved under the canvas for the button rows.
+/// Pure layout arithmetic replicating the designer body at a
+/// given window size: canvas right edge == Properties left
+/// edge, canvas bottom + rows == body bottom, at every size.
+pub fn designer_body_rects(
+    window_w: f32,
+    body_h: f32,
+    show_toolbox: bool,
+    show_properties: bool,
+    rows_h: f32,
+) -> [(f32, f32, f32, f32); 3] {
+    let left_w = if show_toolbox { SIDE_LEFT_WIDTH } else { 0.0 };
+    let right_w = if show_properties {
+        SIDE_RIGHT_WIDTH
+    } else {
+        0.0
+    };
+    let (left, centre, right) = middle_row_widths(window_w, left_w, right_w);
+    let body_h = body_h.max(0.0);
+    let canvas_h = (body_h - rows_h.max(0.0)).max(0.0);
+    [
+        (0.0, 0.0, left, body_h),
+        (left, 0.0, centre, canvas_h),
+        (left + centre, 0.0, right, body_h),
+    ]
+}
+
 /// Intersect `rect` with the canvas bounds `(0, 0, bounds_w,
 /// bounds_h)`; `None` when there is no overlap. This is the clip
 /// the canvas draw path must apply to EVERYTHING it paints —
@@ -1523,6 +1575,63 @@ mod tests {
         // only the overflow guarantee is new.
         let (l2, _c2, r2) = middle_row_widths(1000.0, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
         assert!((l2 - 230.0).abs() < 0.01 && (r2 - 260.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn designer_canvas_bounds_are_the_centre_column_at_photo_sizes() {
+        // Erin photo window: designer opens 1100x750; body
+        // height ~670 after header/status, rows ~80 under
+        // the canvas. Canvas must end exactly where
+        // Properties starts and rows must fit under it.
+        for (window_w, body_h) in [
+            (1100.0, 670.0),
+            (1366.0, 688.0),
+            (800.0, 520.0),
+            (1920.0, 1000.0),
+        ] {
+            let [toolbox, canvas, properties] =
+                designer_body_rects(window_w, body_h, true, true, 80.0);
+            assert_eq!(toolbox.2, SIDE_LEFT_WIDTH, "toolbox at {window_w}");
+            assert_eq!(properties.2, SIDE_RIGHT_WIDTH, "properties at {window_w}");
+            assert_eq!(canvas.0, toolbox.0 + toolbox.2, "canvas left at {window_w}");
+            assert_eq!(
+                canvas.0 + canvas.2,
+                properties.0,
+                "canvas right == properties left at {window_w}"
+            );
+            assert_eq!(
+                properties.0 + properties.2,
+                window_w,
+                "row sums at {window_w}"
+            );
+            assert_eq!(
+                canvas.1 + canvas.3 + 80.0,
+                body_h,
+                "rows under canvas at {window_w}"
+            );
+            assert_eq!(
+                designer_centre_width(window_w, true, true),
+                canvas.2,
+                "centre width at {window_w}"
+            );
+        }
+        // Photo size exact numbers.
+        let [_, canvas, properties] = designer_body_rects(1100.0, 670.0, true, true, 80.0);
+        assert_eq!(canvas, (230.0, 0.0, 610.0, 590.0));
+        assert_eq!(properties.0, 840.0);
+    }
+
+    #[test]
+    fn designer_centre_width_hands_hidden_panels_to_canvas() {
+        assert_eq!(designer_centre_width(1100.0, false, true), 840.0);
+        assert_eq!(designer_centre_width(1100.0, true, false), 870.0);
+        assert_eq!(designer_centre_width(1100.0, false, false), 1100.0);
+        assert_eq!(designer_centre_width(400.0, true, true), 0.0);
+        assert_eq!(designer_centre_width(-50.0, true, true), 0.0);
+        let [toolbox, canvas, properties] = designer_body_rects(1100.0, 670.0, false, true, 80.0);
+        assert_eq!(toolbox.2, 0.0);
+        assert_eq!(canvas.0, 0.0);
+        assert_eq!(canvas.0 + canvas.2, properties.0);
     }
 
     #[test]

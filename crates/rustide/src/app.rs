@@ -81,11 +81,12 @@ use rustide_core::icon::{self, IconImage, Rgba, ICON_SIZES};
 use rustide_core::layout::{
     canvas_bounds_changed, canvas_clip_rect, canvas_to_form, canvas_transform_zoomed,
     clamp_group_delta, clamp_rect_to, clip_rect_to_bounds, context_menu_rect, context_menu_row_at,
-    control_rect, creation_rect, form_rect, grid_dot_positions, lasso_rect, layout_op_rects,
-    nudge_rect, plural, rect_intersects_lasso, resize_by_key, resize_handle_at, resize_rect,
-    ruler_major_positions, ruler_step, scale_rects_to_bbox, selection_bbox, snap_move_to_guides,
-    snap_resize_to_guides, snap_value, truncate_middle, window_to_form, zoom_at_cursor, zoom_step,
-    Guide, LayoutOp, Rect, ResizeHandle, CONTEXT_MENU_ROW_H, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
+    control_rect, creation_rect, designer_centre_width, form_rect, grid_dot_positions, lasso_rect,
+    layout_op_rects, nudge_rect, plural, rect_intersects_lasso, resize_by_key, resize_handle_at,
+    resize_rect, ruler_major_positions, ruler_step, scale_rects_to_bbox, selection_bbox,
+    snap_move_to_guides, snap_resize_to_guides, snap_value, truncate_middle, window_to_form,
+    zoom_at_cursor, zoom_step, Guide, LayoutOp, Rect, ResizeHandle, CONTEXT_MENU_ROW_H,
+    SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
 };
 use rustide_core::mcp::{self, McpClient, McpServerConfig, McpTool};
 use rustide_core::outline::{fn_at_line, outline_items, OutlineItem};
@@ -2203,6 +2204,16 @@ pub enum Message {
 /// later (Properties' scrollable) paint over it. This wrapper
 /// does exactly that around the canvas, sized Fill x Fill in
 /// its column; everything else forwards to the content.
+/// `RUSTIDE_DEBUG_BOUNDS=1` prints the designer canvas layout
+/// bounds / viewport / clip rect to stderr whenever they
+/// change, so an on-box resize photo can be matched with the
+/// exact numbers the layout produced (2026-12-15 canvas spill
+/// audit: clip fixes failed twice, bounds are the suspect).
+fn debug_bounds_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUSTIDE_DEBUG_BOUNDS").is_some())
+}
+
 struct ClippedCanvas<'a> {
     content: Element<'a, Message>,
 }
@@ -2242,7 +2253,19 @@ impl cosmic::iced::advanced::widget::Widget<Message, cosmic::Theme, cosmic::Rend
             .content
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, &limits);
-        cosmic::iced::advanced::layout::Node::with_children(limits.max(), vec![node])
+        // Node size is the CONTENT's resolved size, clamped to
+        // the limits — never limits.max() outright: if the
+        // limits handed down ever exceed the column (stale or
+        // intermediate resize limits), limits.max() would make
+        // this widget's bounds wider/taller than the column it
+        // sits in, and the layer clip in draw() would faithfully
+        // clip to those wrong bounds, painting over Properties
+        // and the bottom rows (Erin photos, 2026-12-15).
+        let size = Size::new(
+            node.size().width.min(limits.max().width).max(0.0),
+            node.size().height.min(limits.max().height).max(0.0),
+        );
+        cosmic::iced::advanced::layout::Node::with_children(size, vec![node])
     }
 
     fn operate(
@@ -2319,6 +2342,31 @@ impl cosmic::iced::advanced::widget::Widget<Message, cosmic::Theme, cosmic::Rend
             return;
         };
         let clip = Rectangle::new(Point::new(x, y), Size::new(w, h));
+        if debug_bounds_enabled() {
+            static LAST: std::sync::Mutex<Option<[f32; 4]>> = std::sync::Mutex::new(None);
+            let key = [bounds.x, bounds.y, bounds.width, bounds.height];
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if *last != Some(key) {
+                *last = Some(key);
+                eprintln!(
+                    "[rustide bounds] canvas x={:.1} y={:.1} w={:.1} h={:.1} \
+                     viewport x={:.1} y={:.1} w={:.1} h={:.1} \
+                     clip x={:.1} y={:.1} w={:.1} h={:.1}",
+                    bounds.x,
+                    bounds.y,
+                    bounds.width,
+                    bounds.height,
+                    viewport.x,
+                    viewport.y,
+                    viewport.width,
+                    viewport.height,
+                    clip.x,
+                    clip.y,
+                    clip.width,
+                    clip.height,
+                );
+            }
+        }
         renderer.with_layer(clip, |renderer| {
             self.content.as_widget().draw(
                 &tree.children[0],
@@ -3756,6 +3804,33 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
     ) -> Vec<Geometry<cosmic::Renderer>> {
         let mut frame = Frame::new(renderer, bounds.size());
         let t = self.transform_struct(bounds);
+        if debug_bounds_enabled() {
+            static LAST: std::sync::Mutex<Option<[i32; 5]>> = std::sync::Mutex::new(None);
+            let key = [
+                bounds.width.round() as i32,
+                bounds.height.round() as i32,
+                (t.scale * 1000.0).round() as i32,
+                t.ox.round() as i32,
+                t.oy.round() as i32,
+            ];
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if *last != Some(key) {
+                *last = Some(key);
+                eprintln!(
+                    "[rustide bounds] form canvas bounds w={:.1} h={:.1} \
+                     scale={:.3} ox={:.1} oy={:.1} form={}x{} zoom={:?} pan={:?}",
+                    bounds.width,
+                    bounds.height,
+                    t.scale,
+                    t.ox,
+                    t.oy,
+                    self.form.width,
+                    self.form.height,
+                    self.zoom,
+                    self.pan,
+                );
+            }
+        }
         if t.scale <= 0.0 {
             return vec![frame.into_geometry()];
         }
@@ -23579,7 +23654,7 @@ impl App {
     /// is the designer header's tab row now, not a mode row here
     /// (UI restyle round); the Flex canvas is `flex_design_view`
     /// in flex.rs, hosted by `designer_view` directly.
-    fn design_view(&self) -> Element<'_, Message> {
+    fn design_view(&self, centre_width: f32) -> Element<'_, Message> {
         let canvas: Element<'_, Message> = match &self.form {
             Some(form) => widget::Canvas::new(FormCanvasData {
                 form: form.clone(),
@@ -23593,7 +23668,14 @@ impl App {
                 tab_badges: self.show_tab_badges,
                 context_menu: self.canvas_context_menu(),
             })
-            .width(Length::Fill)
+            // Fixed centre-column width, not Fill: a Fill
+            // canvas resolves to its layout limits' max, and
+            // if those limits exceed the column the canvas
+            // bounds spill over Properties (Erin photos,
+            // 2026-12-15). Fixed(centre_width) is the column
+            // between Toolbox and Properties by arithmetic
+            // (`designer_centre_width`, unit-tested).
+            .width(Length::Fixed(centre_width))
             .height(Length::Fill)
             .into(),
             None => widget::text("No form open — open a .form.json from the Project Browser, or create a Graphical project.").into(),
@@ -23720,12 +23802,13 @@ impl App {
                 }));
             }
         }
-        // Width Fill so the column spans the whole canvas
-        // column between Toolbox and Properties — the
-        // centred rows centre within that space.
+        // Fixed centre-column width (see canvas above): the
+        // column spans exactly the space between Toolbox and
+        // Properties, centred rows centre within it, and the
+        // body row cannot hand it a wider allocation.
         widget::column(items)
             .spacing(8)
-            .width(Length::Fill)
+            .width(Length::Fixed(centre_width))
             .height(Length::Fill)
             .into()
     }
@@ -23842,6 +23925,15 @@ impl App {
     fn designer_view(&self) -> Element<'_, Message> {
         let flex_active = self.designer_active == DesignerActive::Flex;
         let (left_width, right_width) = (SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
+        // Centre column width by arithmetic from the tracked
+        // designer window width (Resized events; initial
+        // 1100 from designer_window_settings), not Fill
+        // resolution — see design_view.
+        let centre_width = designer_centre_width(
+            self.designer_window_width,
+            self.settings.show_toolbox,
+            self.settings.show_properties,
+        );
         let tab_row = self.designer_header();
 
         // Body: [toolbox | canvas | properties] in absolute mode,
@@ -23874,7 +23966,7 @@ impl App {
         } else {
             (
                 self.toolbox_view(left_width),
-                self.design_view(),
+                self.design_view(centre_width),
                 self.properties_view(right_width),
             )
         };
@@ -23889,7 +23981,10 @@ impl App {
         if self.settings.show_properties {
             body_items.push(right);
         }
-        let body = widget::row(body_items).spacing(0).height(Length::Fill);
+        let body = widget::row(body_items)
+            .spacing(0)
+            .width(Length::Fill)
+            .height(Length::Fill);
 
         // Designer status bar: control count + sync state.
         let (count_label, sync_label) = if flex_active {
