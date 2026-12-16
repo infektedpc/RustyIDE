@@ -43,8 +43,8 @@ pub use console::{
     classify_stderr_line, classify_stdout_line, extract_rust_location, ConsoleLine, LogLevel,
 };
 pub use form::{
-    intersect_rect, parse_shortcut, Control, ControlKind, DropOutcome, Form, FormMenu, MenuItem,
-    Shortcut,
+    intersect_rect, parse_shortcut, Arrangement, BorderStyle, Control, ControlKind, DropOutcome,
+    Form, FormMenu, MenuItem, Shortcut,
 };
 pub use highlight::{highlight_rust, TokenKind};
 pub use history::{apply_command, invert_command, CommandHistory, EditCommand, PropertyValue};

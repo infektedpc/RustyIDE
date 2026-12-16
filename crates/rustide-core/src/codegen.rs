@@ -8,8 +8,8 @@
 //! ([`generate_ui_file`]) is further down.
 
 use crate::form::{
-    default_bg, filter_globs, parse_hex_color, parse_iso_date, Control, ControlKind, Form,
-    FormMenu, MenuItem, Shortcut,
+    default_bg, filter_globs, parse_hex_color, parse_iso_date, Arrangement, BorderStyle, Control,
+    ControlKind, Form, FormMenu, MenuItem, Shortcut,
 };
 use crate::ui_schema::{ButtonStyle, FormSchema, ParamValue, SizeRule, WidgetKind, WidgetNode};
 use proc_macro2::TokenStream;
@@ -760,7 +760,29 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
     let gen = gen_controls_with(form, &mut sets);
     let menu_actions = gen_menu_actions(form, &mut sets);
     let has_menus = !form.menus.is_empty();
-    let has_shortcuts = menu_actions.iter().any(|a| a.shortcut.is_some());
+    // Gambas Shortcut property: a Button's shortcut fires
+    // its Click. Menu shortcuts claim first, then buttons
+    // in form order; duplicates/invalid/non-Button are
+    // warned (property_warnings), never silently wired.
+    let mut claimed: Vec<Shortcut> = menu_actions
+        .iter()
+        .filter_map(|a| a.shortcut.clone())
+        .collect();
+    let mut control_shortcuts: Vec<(String, String, Shortcut)> = Vec::new();
+    for g in &gen {
+        let c = g.control;
+        if c.kind != ControlKind::Button || !c.enabled {
+            continue;
+        }
+        if let (Some(variant), Some(shortcut)) = (&g.variant, c.parsed_shortcut()) {
+            if !claimed.contains(&shortcut) {
+                claimed.push(shortcut.clone());
+                control_shortcuts.push((c.name.clone(), variant.clone(), shortcut));
+            }
+        }
+    }
+    let has_shortcuts =
+        menu_actions.iter().any(|a| a.shortcut.is_some()) || !control_shortcuts.is_empty();
     let has_menu_buttons = gen
         .iter()
         .any(|g| g.control.kind == ControlKind::MenuButton);
@@ -795,12 +817,12 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
          use cosmic::widget;\n\
          use cosmic::{executor, Application, Element};\n",
     );
+    if has_shortcuts {
+        // Keyboard only when a shortcut actually dispatches
+        // (menu item or Button Shortcut property).
+        out.push_str("use cosmic::iced::keyboard;\n");
+    }
     if has_menus || has_menu_buttons {
-        // Menu bar in the header / MenuButton dropdown;
-        // keyboard only when a shortcut actually dispatches.
-        if has_shortcuts {
-            out.push_str("use cosmic::iced::keyboard;\n");
-        }
         out.push_str("use std::collections::HashMap;\n");
     }
     out.push('\n');
@@ -837,6 +859,28 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
              #[allow(dead_code)]\n\
              const TAB_ORDER: &[&str] = &[{names}];\n\n"
         ));
+    }
+    // Gambas Tag property: free-form user data per
+    // control, emitted as data the handlers can read.
+    let tags: Vec<String> = form
+        .controls
+        .iter()
+        .filter(|c| !c.tag.is_empty())
+        .map(|c| format!("({:?}, {:?})", c.name, c.tag))
+        .collect();
+    if !tags.is_empty() {
+        out.push_str(&format!(
+            "/// Gambas Tag property per control (Properties > Tag).\n\
+             #[allow(dead_code)]\n\
+             const CONTROL_TAGS: &[(&str, &str)] = &[{}];\n\n",
+            tags.join(", ")
+        ));
+    }
+    for warning in form.property_warnings() {
+        out.push_str(&format!("// WARNING: {warning}\n"));
+    }
+    if !form.property_warnings().is_empty() {
+        out.push('\n');
     }
     let entry = match mode {
         ProgramMode::Standalone => "fn main()",
@@ -1077,7 +1121,11 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
         out.push_str(&gen_menu_header(form, &menu_actions));
     }
     if has_shortcuts || !timers.is_empty() {
-        out.push_str(&gen_subscription(&menu_actions, &timers));
+        out.push_str(&gen_subscription(
+            &menu_actions,
+            &control_shortcuts,
+            &timers,
+        ));
     }
 
     out.push_str(
@@ -1573,7 +1621,11 @@ fn gen_menu_items(items: &[MenuItem], path: &[usize], actions: &[GenMenuAction<'
 /// Each enabled Timer ticks on its own interval; a
 /// disabled Timer gets no subscription at all (flagged in
 /// `view()`), so design-time Enabled is the whole story.
-fn gen_subscription(actions: &[GenMenuAction<'_>], timers: &[&GenControl<'_>]) -> String {
+fn gen_subscription(
+    actions: &[GenMenuAction<'_>],
+    control_shortcuts: &[(String, String, Shortcut)],
+    timers: &[&GenControl<'_>],
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     for timer in timers {
         let variant = timer.variant.as_deref().unwrap_or_default();
@@ -1583,8 +1635,8 @@ fn gen_subscription(actions: &[GenMenuAction<'_>], timers: &[&GenControl<'_>]) -
             timer.control.effective_interval_ms()
         ));
     }
-    if actions.iter().any(|a| a.shortcut.is_some()) {
-        parts.push(gen_shortcut_subscription(actions));
+    if actions.iter().any(|a| a.shortcut.is_some()) || !control_shortcuts.is_empty() {
+        parts.push(gen_shortcut_subscription(actions, control_shortcuts));
     }
     format!(
         "    fn subscription(&self) -> cosmic::iced::Subscription<Self::Message> {{\n        \
@@ -1594,7 +1646,10 @@ fn gen_subscription(actions: &[GenMenuAction<'_>], timers: &[&GenControl<'_>]) -
 }
 
 /// The keyboard-shortcut subscription expression.
-fn gen_shortcut_subscription(actions: &[GenMenuAction<'_>]) -> String {
+fn gen_shortcut_subscription(
+    actions: &[GenMenuAction<'_>],
+    control_shortcuts: &[(String, String, Shortcut)],
+) -> String {
     let mut out = String::from(
         "keyboard::listen().filter_map(|event| {\n            \
          let keyboard::Event::KeyPressed {\n                \
@@ -1635,6 +1690,28 @@ fn gen_shortcut_subscription(actions: &[GenMenuAction<'_>]) -> String {
             action.item.label,
             shortcut.format(),
             action.variant
+        ));
+    }
+    for (name, variant, shortcut) in control_shortcuts {
+        let pattern = if shortcut.is_named_key() {
+            format!(
+                "keyboard::Key::Named(keyboard::key::Named::{})",
+                shortcut.key
+            )
+        } else {
+            "keyboard::Key::Character(c)".to_string()
+        };
+        let mut guard = format!(
+            "ctrl == {} && alt == {} && shift == {} && logo == {}",
+            shortcut.ctrl, shortcut.alt, shortcut.shift, shortcut.super_key
+        );
+        if !shortcut.is_named_key() {
+            guard.push_str(&format!(" && c.eq_ignore_ascii_case({:?})", shortcut.key));
+        }
+        out.push_str(&format!(
+            "                // {name} Shortcut property — {}\n                \
+             {pattern} if {guard} => Some(Message::{variant}),\n",
+            shortcut.format()
         ));
     }
     out.push_str(
@@ -1862,7 +1939,7 @@ fn font_emits(kind: ControlKind) -> bool {
 fn wrap_appearance(c: &Control, widget: String) -> String {
     let bg = authored_bg(c);
     let fg = authored_fg(c);
-    if bg.is_none() && fg.is_none() {
+    if bg.is_none() && fg.is_none() && c.border.is_none() {
         return widget;
     }
     let background = bg
@@ -1871,11 +1948,32 @@ fn wrap_appearance(c: &Control, widget: String) -> String {
     let text_color = fg
         .map(|fg| format!("text_color: Some({fg}), "))
         .unwrap_or_default();
+    // Gambas Border: Plain = 1px grey, Sunken = 2px dark,
+    // Raised = 2px light (single-colour approximation of
+    // the classic two-tone bevel, same as canvas paint).
+    let border = match c.border {
+        BorderStyle::None => String::new(),
+        BorderStyle::Plain => "border: cosmic::iced::Border { color: cosmic::iced::Color::from_rgb(0.5020, 0.5020, 0.5020), width: 1.0, radius: 0.0.into() }, ".to_string(),
+        BorderStyle::Sunken => "border: cosmic::iced::Border { color: cosmic::iced::Color::from_rgb(0.1020, 0.1020, 0.1020), width: 2.0, radius: 0.0.into() }, ".to_string(),
+        BorderStyle::Raised => "border: cosmic::iced::Border { color: cosmic::iced::Color::from_rgb(0.8784, 0.8784, 0.8784), width: 2.0, radius: 0.0.into() }, ".to_string(),
+    };
     format!(
         "widget::container({widget})\n                    \
          .width(Length::Fill)\n                    \
          .height(Length::Fill)\n                    \
-         .class(cosmic::theme::Container::custom(|_| cosmic::iced::widget::container::Style {{ {background}{text_color}..Default::default() }}))"
+         .class(cosmic::theme::Container::custom(|_| cosmic::iced::widget::container::Style {{ {background}{text_color}{border}..Default::default() }}))"
+    )
+}
+
+/// Gambas ToolTip: wrap in libcosmic's real tooltip
+/// widget (hover shows the text above the control).
+fn wrap_tooltip(c: &Control, widget: String) -> String {
+    if c.tooltip.trim().is_empty() || c.kind.is_non_visual() {
+        return widget;
+    }
+    format!(
+        "widget::tooltip({widget}, widget::text({:?}), widget::tooltip::Position::Top)",
+        c.tooltip
     )
 }
 
@@ -2490,8 +2588,14 @@ fn gen_widget_expr(
     // Authored bg/fg paint for every kind (Button already
     // painted its own above); a font on a kind with no font
     // hook is flagged in the generated code, not dropped.
-    let widget = if c.kind == ControlKind::Button {
+    // Button paints its own bg/fg; only a Border wraps it.
+    let widget = if c.kind == ControlKind::Button && c.border.is_none() {
         widget
+    } else if c.kind == ControlKind::Button {
+        let mut bare = c.clone();
+        bare.bg = default_bg(c.kind);
+        bare.fg = "#FFFFFF".to_string();
+        wrap_appearance(&bare, widget)
     } else {
         wrap_appearance(c, widget)
     };
@@ -2505,7 +2609,7 @@ fn gen_widget_expr(
         widget
     };
     if child_indices.is_empty() || !c.kind.is_container() {
-        return widget;
+        return wrap_tooltip(c, widget);
     }
     let base = format!(
         "widget::container({widget})\n                    \
@@ -2524,22 +2628,66 @@ fn gen_widget_expr(
                 "                    if self.{field} == {page} {{ layers.push(\n{layer}                    ); }}\n"
             ));
         }
-        format!(
-            "{{\n                    \
-             let mut layers: Vec<Element<'_, Message>> = vec![{base}                    ];\n\
-             {pushes}                    \
-             stack(layers).width(Length::Fill).height(Length::Fill)\n                \
-             }}"
+        wrap_tooltip(
+            c,
+            format!(
+                "{{\n                    \
+                 let mut layers: Vec<Element<'_, Message>> = vec![{base}                    ];\n\
+                 {pushes}                    \
+                 stack(layers).width(Length::Fill).height(Length::Fill)\n                \
+                 }}"
+            ),
+        )
+    } else if !c.arrangement.is_none() {
+        // Gambas Arrangement: children flow in a row/column
+        // with Spacing, inset by Padding, over the
+        // container's own base widget. Sizes stay designed.
+        let flow = match c.arrangement {
+            Arrangement::Horizontal => "row",
+            _ => "column",
+        };
+        let mut items = String::new();
+        for child in child_indices {
+            let child_control = gen[child].control;
+            let child_widget = gen_widget_expr(form, gen, children, child, emitted);
+            items.push_str(&format!(
+                "                    widget::container({child_widget})\n                        \
+                 .width(Length::Fixed({}.0))\n                        \
+                 .height(Length::Fixed({}.0))\n                        \
+                 .into(),\n",
+                child_control.w, child_control.h
+            ));
+        }
+        wrap_tooltip(
+            c,
+            format!(
+                "stack(vec![\n{base}                    \
+                 widget::container(\n                        \
+                 widget::{flow}(vec![\n{items}                        ])\n                        \
+                 .spacing({})\n                    \
+                 )\n                    \
+                 .padding({})\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)\n                    \
+                 .into(),\n                    \
+                 ])\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)",
+                c.spacing, c.padding
+            ),
         )
     } else {
         let mut layers = base;
         for child in child_indices {
             layers.push_str(&gen_child_layer(form, gen, children, child, emitted, c));
         }
-        format!(
-            "stack(vec![\n{layers}                    ])\n                    \
-             .width(Length::Fill)\n                    \
-             .height(Length::Fill)"
+        wrap_tooltip(
+            c,
+            format!(
+                "stack(vec![\n{layers}                    ])\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)"
+            ),
         )
     }
 }
@@ -3631,6 +3779,48 @@ mod tests {
             output.status.success(),
             "generated code failed cargo check:\n{stderr}\n--- program ---\n{program}\n--- ui.rs ---\n{ui_rs}"
         );
+    }
+
+    #[test]
+    fn gambas_properties_cosmic_codegen() {
+        let mut form = Form::new("FMain", 640, 480);
+        let panel = form.add_control(ControlKind::Panel, 20, 20).id.clone();
+        let button = form.add_control(ControlKind::Button, 30, 30).id.clone();
+        let label = form.add_control(ControlKind::Label, 30, 80).id.clone();
+        form.embed(&button, &panel, 0).unwrap();
+        form.embed(&label, &panel, 0).unwrap();
+        {
+            let p = form.control_mut(&panel).unwrap();
+            p.w = 300;
+            p.h = 200;
+            p.arrangement = crate::form::Arrangement::Vertical;
+            p.spacing = 6;
+            p.padding = 10;
+        }
+        {
+            let c = form.control_mut(&button).unwrap();
+            c.tooltip = "Save it".into();
+            c.tag = "row-7".into();
+            c.border = crate::form::BorderStyle::Sunken;
+            c.shortcut = "Ctrl+S".into();
+        }
+        form.control_mut(&label).unwrap().shortcut = "Ctrl+L".into();
+        let code = form_to_rust_code(&form);
+        syn::parse_str::<syn::File>(&code).expect("program must parse");
+        assert!(code.contains("widget::tooltip("), "{code}");
+        assert!(code.contains("\"Save it\""), "{code}");
+        assert!(code.contains("CONTROL_TAGS"), "{code}");
+        assert!(code.contains("\"row-7\""), "{code}");
+        assert!(code.contains("cosmic::iced::Border"), "{code}");
+        // Shortcut fires Button Click via subscription.
+        assert!(code.contains("Button1 Shortcut property"), "{code}");
+        assert!(code.contains("Some(Message::Button1Click)"), "{code}");
+        // Arrangement emits the column with spacing/padding.
+        assert!(code.contains("widget::column(vec!["), "{code}");
+        assert!(code.contains(".spacing(6)"), "{code}");
+        assert!(code.contains(".padding(10)"), "{code}");
+        // Non-Button shortcut warned in generated code.
+        assert!(code.contains("WARNING: Label1 Shortcut"), "{code}");
     }
 }
 

@@ -19,7 +19,7 @@
 //! the on-box build is the remaining proof.
 
 use crate::codegen::{snake_ident, GENERATED_PROGRAM_MARKER};
-use crate::form::{Control, ControlKind, Form};
+use crate::form::{BorderStyle, Control, ControlKind, Form};
 use crate::project::ProjectKind;
 use std::collections::HashSet;
 
@@ -131,6 +131,37 @@ pub fn control_mapping(kind: ControlKind, toolkit: Toolkit) -> Option<&'static s
     })
 }
 
+/// QML kinds whose generated element carries a `font`
+/// property (Qt Quick Controls base). Composites
+/// (Column/Row), Image, Rectangle divider, BusyIndicator
+/// and Timer have none — warned, not faked.
+fn qml_font_applies(kind: ControlKind) -> bool {
+    use ControlKind::*;
+    matches!(
+        kind,
+        Button
+            | Label
+            | TextBox
+            | SearchBox
+            | TextArea
+            | PasswordBox
+            | CheckBox
+            | Toggler
+            | Slider
+            | SpinBox
+            | ProgressBar
+            | Panel
+            | Frame
+            | Tabs
+            | Dropdown
+            | StatusBar
+            | ColorButton
+            | FileChooser
+            | MenuButton
+            | DateBox
+    )
+}
+
 /// Warnings for generating `form` for `toolkit`: unsupported
 /// visible controls, flattened container nesting, and form
 /// menus (not generated in Stage 1). Empty = clean mapping.
@@ -151,6 +182,50 @@ pub fn generation_warnings(form: &Form, toolkit: Toolkit) -> Vec<String> {
                 control.name,
                 toolkit.label()
             ));
+        }
+    }
+    // Gambas uniform properties: core warnings (invalid/
+    // duplicate/unfireable shortcut, misplaced
+    // arrangement) apply to every toolkit; then the
+    // toolkit-specific limits, visible never silent.
+    warnings.extend(form.property_warnings());
+    for control in form.controls.iter().filter(|c| c.visible) {
+        if !control.arrangement.is_none()
+            && matches!(control.kind, ControlKind::Panel | ControlKind::Frame)
+        {
+            warnings.push(format!(
+                "{} Arrangement {} is not generated for {} in Stage 1 — children keep absolute positions (COSMIC generates the row/column).",
+                control.name,
+                control.arrangement.label(),
+                toolkit.label()
+            ));
+        }
+        match toolkit {
+            Toolkit::Gtk => {
+                if control.kind == ControlKind::Button && control.parsed_shortcut().is_some() {
+                    warnings.push(format!(
+                        "{} Shortcut '{}' is not wired for GTK in Stage 1 — it stays in the .form.json (COSMIC/Qt fire it).",
+                        control.name, control.shortcut
+                    ));
+                }
+            }
+            Toolkit::Qt => {
+                if !control.border.is_none() {
+                    warnings.push(format!(
+                        "{} Border {} is not generated for Qt in Stage 1 — QML controls style their own background (COSMIC/GTK draw it).",
+                        control.name,
+                        control.border.label()
+                    ));
+                }
+                if !form.effective_font(control).is_default() && !qml_font_applies(control.kind) {
+                    warnings.push(format!(
+                        "{} Font is not generated for Qt — {} has no font property in QML.",
+                        control.name,
+                        control.kind.label()
+                    ));
+                }
+            }
+            Toolkit::Cosmic => {}
         }
     }
     if !form.menus.is_empty() {
@@ -243,6 +318,11 @@ fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
     };
     let mut body = String::new();
     let mut used = HashSet::new();
+    // Gambas Font/Border for GTK ride one CSS provider:
+    // a class per styled control (font-family/size/
+    // weight/style, border frame). ToolTip is the real
+    // gtk_widget_set_tooltip_text.
+    let mut css_rules: Vec<String> = Vec::new();
     for (control, handler) in visible_controls(form).iter().zip(&handlers) {
         let var = unique(snake_ident(&control.name), &mut used);
         body.push_str(&gtk_widget(control, &var, &call(handler)));
@@ -254,8 +334,70 @@ fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
             if !control.enabled {
                 body.push_str(&format!("    {var}.set_sensitive(false);\n"));
             }
+            if !control.tooltip.trim().is_empty() {
+                body.push_str(&format!(
+                    "    {var}.set_tooltip_text(Some({:?}));\n",
+                    control.tooltip
+                ));
+            }
+            let font = form.effective_font(control);
+            let mut rule = String::new();
+            if !font.family.trim().is_empty() {
+                rule.push_str(&format!(
+                    "font-family: {:?}; ",
+                    font.family.trim().replace('"', "")
+                ));
+            }
+            if font.size > 0 {
+                rule.push_str(&format!("font-size: {}pt; ", font.size));
+            }
+            if font.bold {
+                rule.push_str("font-weight: bold; ");
+            }
+            if font.italic {
+                rule.push_str("font-style: italic; ");
+            }
+            match control.border {
+                BorderStyle::None => {}
+                BorderStyle::Plain => rule.push_str("border: 1px solid #808080; "),
+                BorderStyle::Sunken => rule.push_str("border: 2px inset #808080; "),
+                BorderStyle::Raised => rule.push_str("border: 2px outset #808080; "),
+            }
+            if !rule.is_empty() {
+                let class = format!("rustide-{var}");
+                css_rules.push(format!(".{class} {{ {rule}}}"));
+                body.push_str(&format!("    {var}.add_css_class({class:?});\n"));
+            }
         }
     }
+    if !css_rules.is_empty() {
+        let css = css_rules.join("\n");
+        body = format!(
+            "    // Gambas Font/Border properties as GTK CSS.\n    \
+             let provider = gtk4::CssProvider::new();\n    \
+             provider.load_from_data({css:?});\n    \
+             gtk4::style_context_add_provider_for_display(\n        \
+             &gtk4::gdk::Display::default().expect(\"display\"),\n        \
+             &provider,\n        \
+             gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,\n    \
+             );\n{body}"
+        );
+    }
+    // Gambas Tag property as data (same shape as COSMIC).
+    let tags: Vec<String> = form
+        .controls
+        .iter()
+        .filter(|c| !c.tag.is_empty())
+        .map(|c| format!("({:?}, {:?})", c.name, c.tag))
+        .collect();
+    let tags_const = if tags.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "/// Gambas Tag property per control (Properties > Tag).\n#[allow(dead_code)]\nconst CONTROL_TAGS: &[(&str, &str)] = &[{}];\n\n",
+            tags.join(", ")
+        )
+    };
     let app_id = format!("com.example.{}", snake_ident(&form.name));
     let entry = if ui_module {
         format!(
@@ -285,7 +427,7 @@ fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
          //! Build needs system GTK 4 dev libraries (`libgtk-4-dev`).\n{warnings}\n\
          use gtk4::prelude::*;\n\
          use gtk4::{{Application, ApplicationWindow, Box as GtkBox, Button, Calendar, CheckButton, ColorDialog, ColorDialogButton, DropDown, Entry, Fixed, Frame, HeaderBar, Label, ListBox, Notebook, Orientation, PasswordEntry, Picture, ProgressBar, Scale, ScrolledWindow, SearchEntry, Separator, SpinButton, Spinner, Switch, TextView}};\n\n\
-         {entry}\n\
+         {tags_const}{entry}\n\
          fn build_ui(app: &Application) {{\n    let fixed = Fixed::new();\n{body}    let window = ApplicationWindow::builder().application(app).title({title:?}).default_width({w}).default_height({h}).child(&fixed).build();\n    window.set_titlebar(Some(&HeaderBar::new()));\n    window.present();\n}}\n\n{stubs}",
         marker = GENERATED_PROGRAM_MARKER,
         form_name = form.name,
@@ -593,7 +735,7 @@ pub fn form_to_qml(form: &Form) -> GeneratedToolkitForm {
     let mut used = HashSet::new();
     for (control, handler) in visible_controls(form).iter().zip(&handlers) {
         let id = unique(camel_ident(&control.name), &mut used);
-        body.push_str(&qml_widget(control, &id, handler));
+        body.push_str(&qml_widget(form, control, &id, handler));
     }
     let code = format!(
         "// {marker} {form_name} for Qt 6 (QML) — do not edit; the designer regenerates it.\n{warnings}\
@@ -609,7 +751,7 @@ pub fn form_to_qml(form: &Form) -> GeneratedToolkitForm {
     GeneratedToolkitForm { code, warnings }
 }
 
-fn qml_widget(c: &Control, id: &str, handler: &str) -> String {
+fn qml_widget(form: &Form, c: &Control, id: &str, handler: &str) -> String {
     use ControlKind::*;
     let geo = format!(
         "x: {}; y: {}; width: {}; height: {}; enabled: {}; ",
@@ -757,6 +899,56 @@ fn qml_widget(c: &Control, id: &str, handler: &str) -> String {
             qml_string(&format!("[{}: DateBox not supported in Qt Stage 1]", c.name))
         ),
     };
+    // Gambas uniform properties inside the element:
+    // ToolTip (attached property), Font, Tag (a real
+    // QML property), Shortcut (Button only, real QML
+    // Shortcut element). Border/Arrangement are warned
+    // in generation_warnings, not faked here.
+    let mut extra = String::new();
+    if c.kind != ControlKind::Timer {
+        if !c.tooltip.trim().is_empty() {
+            extra.push_str(&format!(
+                "ToolTip.text: {}; ToolTip.visible: hovered; ",
+                qml_string(&c.tooltip)
+            ));
+        }
+        let font = form.effective_font(c);
+        if !font.is_default() && qml_font_applies(c.kind) {
+            if !font.family.trim().is_empty() {
+                extra.push_str(&format!(
+                    "font.family: {}; ",
+                    qml_string(font.family.trim())
+                ));
+            }
+            if font.size > 0 {
+                extra.push_str(&format!("font.pointSize: {}; ", font.size));
+            }
+            if font.bold {
+                extra.push_str("font.bold: true; ");
+            }
+            if font.italic {
+                extra.push_str("font.italic: true; ");
+            }
+        }
+        if !c.tag.is_empty() {
+            extra.push_str(&format!("property string tag: {}; ", qml_string(&c.tag)));
+        }
+        if c.kind == ControlKind::Button {
+            if let Some(shortcut) = c.parsed_shortcut() {
+                extra.push_str(&format!(
+                    "Shortcut {{ sequence: {}; onActivated: {handler}() }} ",
+                    qml_string(&shortcut.format())
+                ));
+            }
+        }
+    }
+    let line = if extra.is_empty() {
+        line
+    } else if let Some(stripped) = line.strip_suffix('}') {
+        format!("{stripped}{extra}}}")
+    } else {
+        line
+    };
     format!("    {line}\n")
 }
 
@@ -883,6 +1075,68 @@ mod tests {
         assert_eq!(
             Toolkit::from_project_kind(ProjectKind::Graphical),
             Toolkit::Cosmic
+        );
+    }
+
+    #[test]
+    fn gambas_properties_gtk_and_qml() {
+        let mut form = Form::new("FMain", 640, 480);
+        let id = form.add_control(ControlKind::Button, 10, 10).id.clone();
+        {
+            let c = form.control_mut(&id).unwrap();
+            c.tooltip = "Save it".into();
+            c.tag = "row-7".into();
+            c.border = BorderStyle::Raised;
+            c.shortcut = "Ctrl+S".into();
+            c.font_family = "DejaVu Sans".into();
+            c.font_size = 14;
+            c.font_bold = true;
+        }
+        let gtk = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&gtk.code).expect("GTK parses");
+        assert!(
+            gtk.code.contains("set_tooltip_text(Some(\"Save it\"))"),
+            "{}",
+            gtk.code
+        );
+        assert!(gtk.code.contains("CONTROL_TAGS"), "{}", gtk.code);
+        assert!(gtk.code.contains("row-7"), "{}", gtk.code);
+        assert!(gtk.code.contains("font-family"), "{}", gtk.code);
+        assert!(gtk.code.contains("border: 2px outset"), "{}", gtk.code);
+        assert!(
+            gtk.warnings
+                .iter()
+                .any(|w| w.contains("Shortcut") && w.contains("GTK")),
+            "{:?}",
+            gtk.warnings
+        );
+        let qml = form_to_qml(&form);
+        assert!(
+            qml.code.contains("ToolTip.text: \"Save it\""),
+            "{}",
+            qml.code
+        );
+        assert!(
+            qml.code.contains("property string tag: \"row-7\""),
+            "{}",
+            qml.code
+        );
+        assert!(
+            qml.code.contains("font.family: \"DejaVu Sans\""),
+            "{}",
+            qml.code
+        );
+        assert!(qml.code.contains("font.pointSize: 14"), "{}", qml.code);
+        assert!(qml.code.contains("font.bold: true"), "{}", qml.code);
+        assert!(
+            qml.code.contains("Shortcut { sequence: \"Ctrl+S\""),
+            "{}",
+            qml.code
+        );
+        assert!(
+            qml.warnings.iter().any(|w| w.contains("Border")),
+            "{:?}",
+            qml.warnings
         );
     }
 }

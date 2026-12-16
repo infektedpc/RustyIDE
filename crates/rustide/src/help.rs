@@ -62,7 +62,7 @@ pub const KEY_POINTS: &[HelpSection] = &[
             "Toolbox left (twelve most common, two across): click a control, then click the canvas to place it. All Tools… opens every control, grouped + searchable.",
             "Drag to move, handles to resize; snap to grid + controls with alignment guides. Ctrl-click multi-selects, arrows nudge.",
             "Double-click a control to jump to its event handler in code (stub inserted if missing).",
-            "Properties right: control selected = its properties; nothing selected = the form itself. Bold label = changed from default.",
+            "Properties right: control selected = its properties (incl. ToolTip, Tag, Border, Shortcut, Arrangement); nothing selected = the form itself. Bold label = changed from default.",
             "Rows under the canvas: Delete/Duplicate/Copy/Cut/Paste/Lock/Generate, Z-order, Grid snap/Undo/Redo/zoom Fit.",
             "Drop a control onto Panel/Frame/ScrollArea/Tabs to embed it; drag out to un-embed.",
         ],

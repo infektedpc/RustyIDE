@@ -68,8 +68,8 @@ use rustide_core::flex_preview::{
 };
 use rustide_core::form::{
     format_hex_color, format_number, hsv_to_rgb, items_add, items_move, items_remove,
-    parse_hex_color, parse_iso_date, parse_items, rgb_to_hsv, stored_path_for, Control,
-    ControlKind, DropOutcome, EffectiveFont, Form,
+    parse_hex_color, parse_iso_date, parse_items, rgb_to_hsv, stored_path_for, Arrangement,
+    BorderStyle, Control, ControlKind, DropOutcome, EffectiveFont, Form,
 };
 use rustide_core::git::{
     self, BlameLine, Branch, CommitInfo, DiffFile, DiffLineKind, FileStat, GitError, GitSnapshot,
@@ -2062,6 +2062,17 @@ pub enum Message {
     PropIntervalChanged(String),
     PropFilterChanged(String),
     PropColorChanged(String),
+    // Gambas uniform properties (2026-12-16): ToolTip,
+    // Tag, Border, Shortcut, container Arrangement +
+    // Spacing/Padding. Text edits coalesce like other
+    // Properties fields; Border/Arrangement are discrete.
+    PropTooltipChanged(String),
+    PropTagChanged(String),
+    PropShortcutChanged(String),
+    PropBorderPicked(BorderStyle),
+    PropArrangementPicked(Arrangement),
+    PropSpacingChanged(String),
+    PropPaddingChanged(String),
     PropSwatchColor(String),
     // Tier 1 stage 3: Fg + colour swatches, form
     // properties (nothing selected), Events list.
@@ -3122,14 +3133,44 @@ fn paint_form_control(
             .with_color(hex_color(palette.selection))
             .with_width(2.5)
     } else {
-        Stroke::default()
-            .with_color(hex_color_alpha(
-                palette.canvas_control_border,
-                palette.canvas_control_border_alpha,
-            ))
-            .with_width(1.0)
+        // Gambas Border property paints on the canvas:
+        // Plain grey, Sunken dark, Raised light (the
+        // inner bevel line below completes the effect).
+        match c.border {
+            BorderStyle::None => Stroke::default()
+                .with_color(hex_color_alpha(
+                    palette.canvas_control_border,
+                    palette.canvas_control_border_alpha,
+                ))
+                .with_width(1.0),
+            BorderStyle::Plain => Stroke::default()
+                .with_color(hex_color("#808080"))
+                .with_width(1.0),
+            BorderStyle::Sunken => Stroke::default()
+                .with_color(hex_color("#1A1A1A"))
+                .with_width(2.0),
+            BorderStyle::Raised => Stroke::default()
+                .with_color(hex_color("#E0E0E0"))
+                .with_width(2.0),
+        }
     };
     frame.stroke(&rect, border);
+    if selected_set.is_empty() && matches!(c.border, BorderStyle::Sunken | BorderStyle::Raised) {
+        let inner = if c.border == BorderStyle::Sunken {
+            "#E0E0E0"
+        } else {
+            "#1A1A1A"
+        };
+        canvas_stroke_rect(
+            frame,
+            x + 2.0,
+            y + 2.0,
+            (w - 4.0).max(0.0),
+            (h - 4.0).max(0.0),
+            hex_color(inner),
+            1.0,
+        );
+    }
     // Generic centred caption only for the kinds that do
     // not draw their own text above — but only when it
     // actually fits in the scaled rect. The old code
@@ -13654,6 +13695,13 @@ impl Application for App {
             | Message::PropIntervalChanged(_)
             | Message::PropFilterChanged(_)
             | Message::PropColorChanged(_)
+            | Message::PropTooltipChanged(_)
+            | Message::PropTagChanged(_)
+            | Message::PropShortcutChanged(_)
+            | Message::PropBorderPicked(_)
+            | Message::PropArrangementPicked(_)
+            | Message::PropSpacingChanged(_)
+            | Message::PropPaddingChanged(_)
             | Message::PropSwatchColor(_)
             | Message::PropFgChanged(_)
             | Message::PropSwatchBg(_)
@@ -17704,6 +17752,82 @@ impl Application for App {
                 if let Some(c) = self.selected_control_mut() {
                     c.font_italic = v;
                     self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropTooltipChanged(v) => {
+                self.prop_edit_begin("tooltip");
+                if let Some(c) = self.selected_control_mut() {
+                    c.tooltip = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropTagChanged(v) => {
+                self.prop_edit_begin("tag");
+                if let Some(c) = self.selected_control_mut() {
+                    c.tag = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropShortcutChanged(v) => {
+                self.prop_edit_begin("shortcut");
+                if let Some(c) = self.selected_control_mut() {
+                    c.shortcut = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropBorderPicked(border) => {
+                if self.selected_control.is_some() {
+                    self.discrete_edit_begin();
+                }
+                if let Some(c) = self.selected_control_mut() {
+                    c.border = border;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropArrangementPicked(arrangement) => {
+                if self.selected_control.is_some() {
+                    self.discrete_edit_begin();
+                }
+                if let Some(id) = self.selected_control.clone() {
+                    if let Some(form) = &mut self.form {
+                        if let Some(c) = form.control_mut(&id) {
+                            c.arrangement = arrangement;
+                        }
+                        // Gambas reflows the designer too.
+                        form.apply_arrangement(&id);
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::PropSpacingChanged(v) => {
+                self.prop_edit_begin("spacing");
+                if let Some(id) = self.selected_control.clone() {
+                    if let Some(form) = &mut self.form {
+                        if let Some(c) = form.control_mut(&id) {
+                            c.spacing = v.trim().parse::<u32>().unwrap_or(0).min(200);
+                        }
+                        form.apply_arrangement(&id);
+                        self.form_dirty = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::PropPaddingChanged(v) => {
+                self.prop_edit_begin("padding");
+                if let Some(id) = self.selected_control.clone() {
+                    if let Some(form) = &mut self.form {
+                        if let Some(c) = form.control_mut(&id) {
+                            c.padding = v.trim().parse::<u32>().unwrap_or(0).min(200);
+                        }
+                        form.apply_arrangement(&id);
+                        self.form_dirty = true;
+                    }
                 }
                 Task::none()
             }
@@ -25860,6 +25984,20 @@ impl App {
                     c.name.clone(),
                     Message::PropNameChanged,
                 ));
+                items.push(self.prop_field(
+                    "ToolTip",
+                    !c.tooltip.is_empty(),
+                    "Hover text",
+                    c.tooltip.clone(),
+                    Message::PropTooltipChanged,
+                ));
+                items.push(self.prop_field(
+                    "Tag",
+                    !c.tag.is_empty(),
+                    "Your data",
+                    c.tag.clone(),
+                    Message::PropTagChanged,
+                ));
                 let text_label = match c.kind {
                     ControlKind::SearchBox => "Placeholder",
                     ControlKind::Frame => "Title",
@@ -26141,6 +26279,88 @@ impl App {
                         },
                     ));
                 }
+                items.push(
+                    widget::text("Border")
+                        .font(self.bold_if(!c.border.is_none()))
+                        .into(),
+                );
+                items.push(
+                    widget::row(
+                        BorderStyle::ALL
+                            .iter()
+                            .map(|border| {
+                                let border = *border;
+                                widget::button::standard(border.label())
+                                    .on_press(Message::PropBorderPicked(border))
+                                    .class(if c.border == border {
+                                        cosmic::theme::Button::Suggested
+                                    } else {
+                                        cosmic::theme::Button::Standard
+                                    })
+                                    .into()
+                            })
+                            .collect::<Vec<Element<'_, Message>>>(),
+                    )
+                    .spacing(4)
+                    .into(),
+                );
+                if c.kind.is_container() {
+                    items.push(
+                        widget::text("Arrangement")
+                            .font(self.bold_if(!c.arrangement.is_none()))
+                            .into(),
+                    );
+                    items.push(
+                        widget::row(
+                            Arrangement::ALL
+                                .iter()
+                                .map(|arrangement| {
+                                    let arrangement = *arrangement;
+                                    widget::button::standard(arrangement.label())
+                                        .on_press(Message::PropArrangementPicked(arrangement))
+                                        .class(if c.arrangement == arrangement {
+                                            cosmic::theme::Button::Suggested
+                                        } else {
+                                            cosmic::theme::Button::Standard
+                                        })
+                                        .into()
+                                })
+                                .collect::<Vec<Element<'_, Message>>>(),
+                        )
+                        .spacing(4)
+                        .into(),
+                    );
+                    if !c.arrangement.is_none() {
+                        items.push(self.prop_field(
+                            "Spacing",
+                            c.spacing != 0,
+                            "0",
+                            if c.spacing == 0 {
+                                String::new()
+                            } else {
+                                c.spacing.to_string()
+                            },
+                            Message::PropSpacingChanged,
+                        ));
+                        items.push(self.prop_field(
+                            "Padding",
+                            c.padding != 0,
+                            "0",
+                            if c.padding == 0 {
+                                String::new()
+                            } else {
+                                c.padding.to_string()
+                            },
+                            Message::PropPaddingChanged,
+                        ));
+                        items.push(
+                            widget::text(
+                                "Children flow in order; the designer reflows them and generated COSMIC code emits the row/column. GTK/Qt keep absolute positions in Stage 1 (warned on Generate).",
+                            )
+                            .into(),
+                        );
+                    }
+                }
                 items.push(self.caps_head("Behaviour"));
                 items.push(
                     widget::row(vec![
@@ -26164,6 +26384,20 @@ impl App {
                 // single line ("Label · Label1 · double-click …")
                 // was ~600px of unwrapped text in a 260px panel,
                 // so its tail was cut off.
+                items.push(self.prop_field(
+                    "Shortcut (Button Click, e.g. Ctrl+S)",
+                    !c.shortcut.is_empty(),
+                    "Ctrl+S",
+                    c.shortcut.clone(),
+                    Message::PropShortcutChanged,
+                ));
+                if let Some(form) = &self.form {
+                    for warning in form.property_warnings() {
+                        if warning.starts_with(&c.name) {
+                            items.push(widget::text(format!("⚠ {warning}")).into());
+                        }
+                    }
+                }
                 items.push(widget::text(format!("{} · {}", c.kind.label(), c.id)).into());
                 // Parent selector (Tier 2 containers), in
                 // the existing Properties home: embed the
@@ -31623,6 +31857,55 @@ mod tests {
         assert_eq!((eff.family.as_str(), eff.size), ("DejaVu Serif", 16));
         let mut tree = cosmic::iced::core::widget::Tree::empty();
         build_frame(&mut tree, app.properties_view(260.0));
+        build_frame(&mut tree, app.properties_view(260.0));
+    }
+
+    #[test]
+    fn gambas_property_edits_undo_and_arrangement_reflow() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_active = DesignerActive::Form(0);
+        let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 80.0));
+        let _ = app.update(Message::PropTooltipChanged("Save it".into()));
+        let _ = app.update(Message::PropTagChanged("row-7".into()));
+        let _ = app.update(Message::PropShortcutChanged("Ctrl+S".into()));
+        let _ = app.update(Message::PropBorderPicked(BorderStyle::Raised));
+        let c = app.selected_control().unwrap();
+        assert_eq!(c.tooltip, "Save it");
+        assert_eq!(c.tag, "row-7");
+        assert_eq!(c.shortcut, "Ctrl+S");
+        assert_eq!(c.border, BorderStyle::Raised);
+        // Border is one discrete undo step.
+        let _ = app.update(Message::FormUndo);
+        assert_eq!(app.selected_control().unwrap().border, BorderStyle::None);
+        assert_eq!(app.selected_control().unwrap().tooltip, "Save it");
+        let _ = app.update(Message::FormRedo);
+        assert_eq!(app.selected_control().unwrap().border, BorderStyle::Raised);
+        // Properties panel builds with the new fields.
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.properties_view(260.0));
+        build_frame(&mut tree, app.properties_view(260.0));
+        // Arrangement pick reflows embedded children.
+        let panel_id = {
+            let form = app.form.as_mut().unwrap();
+            let panel = form.add_control(ControlKind::Panel, 20, 200).id.clone();
+            let child = form.add_control(ControlKind::Label, 400, 400).id.clone();
+            form.embed(&child, &panel, 0).unwrap();
+            form.control_mut(&panel).unwrap().w = 300;
+            form.control_mut(&panel).unwrap().h = 150;
+            panel
+        };
+        app.set_selection(Some(panel_id));
+        let _ = app.update(Message::PropArrangementPicked(Arrangement::Horizontal));
+        let _ = app.update(Message::PropPaddingChanged("8".into()));
+        let form = app.form.as_ref().unwrap();
+        let child = form
+            .controls
+            .iter()
+            .find(|c| c.kind == ControlKind::Label)
+            .unwrap();
+        assert_eq!((child.x, child.y), (28, 208), "padding reflow");
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
         build_frame(&mut tree, app.properties_view(260.0));
     }
 

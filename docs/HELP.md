@@ -59,7 +59,10 @@ This is the full help. It is the source for the online wiki page
 - **Double-click a control** to open its event handler: the code file
   opens and the handler stub is inserted if missing, cursor on the stub.
 - **Properties** (right): with a control selected, edit Name, Text,
-  geometry, colours (with swatches and a picker), font, visibility,
+  geometry, colours (with swatches and a picker), font, ToolTip, Tag,
+  Border (None/Plain/Sunken/Raised), Shortcut (a Button's Click, e.g.
+  Ctrl+S), container Arrangement (Horizontal/Vertical + Spacing/Padding,
+  children reflow), visibility,
   enabled state and control-specific values. With nothing selected it
   edits the form itself (title, size, background, font). Changed-from-
   default labels are bold. The panel also lists the form's events and

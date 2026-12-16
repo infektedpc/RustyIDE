@@ -553,6 +553,75 @@ impl ControlKind {
     }
 }
 
+/// Gambas `Border` property (property additions,
+/// 2026-12-16): the frame drawn around a control.
+/// `None` is the default every older form loads with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BorderStyle {
+    #[default]
+    None,
+    Plain,
+    Sunken,
+    Raised,
+}
+
+impl BorderStyle {
+    pub const ALL: [BorderStyle; 4] = [
+        BorderStyle::None,
+        BorderStyle::Plain,
+        BorderStyle::Sunken,
+        BorderStyle::Raised,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BorderStyle::None => "None",
+            BorderStyle::Plain => "Plain",
+            BorderStyle::Sunken => "Sunken",
+            BorderStyle::Raised => "Raised",
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        matches!(self, BorderStyle::None)
+    }
+}
+
+/// Gambas container `Arrangement` (property additions,
+/// 2026-12-16): children of a Panel/Frame flow in a row
+/// or column with the container's Spacing/Padding instead
+/// of sitting at absolute offsets. `None` (default, every
+/// older form) keeps absolute positioning. Tabs keeps
+/// per-page absolute children — arrangement there is
+/// warned about, not faked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Arrangement {
+    #[default]
+    None,
+    Horizontal,
+    Vertical,
+}
+
+impl Arrangement {
+    pub const ALL: [Arrangement; 3] = [
+        Arrangement::None,
+        Arrangement::Horizontal,
+        Arrangement::Vertical,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Arrangement::None => "None",
+            Arrangement::Horizontal => "Horizontal",
+            Arrangement::Vertical => "Vertical",
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        matches!(self, Arrangement::None)
+    }
+}
+
 /// One control placed on a form.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Control {
@@ -677,6 +746,28 @@ pub struct Control {
     /// re-save without churn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_index: Option<u32>,
+    /// Gambas uniform properties (property additions,
+    /// 2026-12-16): hover tooltip text, free-form Tag
+    /// user data, Border frame, keyboard Shortcut
+    /// (authored text like menus, e.g. `Ctrl+S`; fires
+    /// a Button's Click), and container Arrangement
+    /// with Spacing/Padding. All `serde(default)` +
+    /// skip-when-default so older `.form.json` files
+    /// load and re-save without churn.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tooltip: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "BorderStyle::is_none")]
+    pub border: BorderStyle,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shortcut: String,
+    #[serde(default, skip_serializing_if = "Arrangement::is_none")]
+    pub arrangement: Arrangement,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub spacing: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub padding: u32,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -790,6 +881,13 @@ impl Control {
             filter: String::new(),
             interval_ms: if kind == ControlKind::Timer { 1000 } else { 0 },
             tab_index: None,
+            tooltip: String::new(),
+            tag: String::new(),
+            border: BorderStyle::None,
+            shortcut: String::new(),
+            arrangement: Arrangement::None,
+            spacing: 0,
+            padding: 0,
         }
     }
 
@@ -828,6 +926,13 @@ impl Control {
     /// default event (a click), e.g. `Button1_Click`.
     pub fn default_event_name(&self) -> String {
         format!("{}_Click", self.name)
+    }
+
+    /// The parsed Shortcut property, `None` when blank
+    /// or invalid (invalid is warned, never silent —
+    /// see [`Form::property_warnings`]).
+    pub fn parsed_shortcut(&self) -> Option<Shortcut> {
+        parse_shortcut(&self.shortcut).ok().flatten()
     }
 }
 
@@ -2544,6 +2649,137 @@ impl Form {
         warnings
     }
 
+    /// Warnings for the Gambas uniform properties
+    /// (ToolTip/Tag/Border/Shortcut/Arrangement): an
+    /// invalid or duplicated shortcut, a shortcut that
+    /// cannot fire (only a Button's Click dispatches),
+    /// arrangement where it cannot apply. Visible in
+    /// Properties and embedded in generated code —
+    /// never silent.
+    pub fn property_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let mut claimed: Vec<(Shortcut, String)> = Vec::new();
+        for menu in &self.menus {
+            fn claim(items: &[MenuItem], claimed: &mut Vec<(Shortcut, String)>) {
+                for item in items {
+                    if item.enabled {
+                        if let Some(shortcut) = item.parsed_shortcut() {
+                            claimed.push((shortcut, format!("menu '{}'", item.label)));
+                        }
+                    }
+                    claim(&item.children, claimed);
+                }
+            }
+            claim(&menu.items, &mut claimed);
+        }
+        for c in &self.controls {
+            if !c.shortcut.trim().is_empty() {
+                match parse_shortcut(&c.shortcut) {
+                    Err(error) => warnings.push(format!(
+                        "{} Shortcut '{}' is invalid ({error}) — it will not fire",
+                        c.name, c.shortcut
+                    )),
+                    Ok(Some(shortcut)) => {
+                        if c.kind != ControlKind::Button {
+                            warnings.push(format!(
+                                "{} Shortcut '{}' will not fire — only a Button's Click can be shortcut-fired; use a menu shortcut for other actions",
+                                c.name, c.shortcut
+                            ));
+                        } else if !c.enabled {
+                            warnings.push(format!(
+                                "{} Shortcut '{}' will not fire while the button is disabled",
+                                c.name, c.shortcut
+                            ));
+                        } else if let Some((_, owner)) =
+                            claimed.iter().find(|(taken, _)| *taken == shortcut)
+                        {
+                            warnings.push(format!(
+                                "{} Shortcut '{}' duplicates {owner} — the first claim wins, this one will not fire",
+                                c.name, c.shortcut
+                            ));
+                        } else {
+                            claimed.push((shortcut, c.name.clone()));
+                        }
+                    }
+                    Ok(None) => {}
+                }
+            }
+            if !c.arrangement.is_none() {
+                if c.kind == ControlKind::Tabs {
+                    warnings.push(format!(
+                        "{} Arrangement {} is ignored — Tabs children stay absolute per page",
+                        c.name,
+                        c.arrangement.label()
+                    ));
+                } else if !c.kind.is_container() {
+                    warnings.push(format!(
+                        "{} Arrangement {} is ignored — only Panel/Frame arrange their children",
+                        c.name,
+                        c.arrangement.label()
+                    ));
+                }
+            } else if (c.spacing > 0 || c.padding > 0) && c.kind.is_container() {
+                warnings.push(format!(
+                    "{} Spacing/Padding have no effect while Arrangement is None",
+                    c.name
+                ));
+            }
+            if c.kind.is_non_visual() && !c.tooltip.trim().is_empty() {
+                warnings.push(format!(
+                    "{} ToolTip will not show — a Timer has no visible widget",
+                    c.name
+                ));
+            }
+        }
+        warnings
+    }
+
+    /// Reflow a Panel/Frame's children per its
+    /// Arrangement (Gambas behaviour): children keep
+    /// their sizes and z-order, laid out from the
+    /// container's top-left + Padding, separated by
+    /// Spacing. No-op for Arrangement::None / Tabs /
+    /// non-containers. Returns true when it moved
+    /// anything. The designer calls this when
+    /// Arrangement/Spacing/Padding changes so the
+    /// canvas matches the generated row/column.
+    pub fn apply_arrangement(&mut self, container_id: &str) -> bool {
+        let Some(container) = self.control(container_id).cloned() else {
+            return false;
+        };
+        if container.arrangement.is_none()
+            || !matches!(container.kind, ControlKind::Panel | ControlKind::Frame)
+        {
+            return false;
+        }
+        let child_ids: Vec<String> = self
+            .controls
+            .iter()
+            .filter(|c| c.parent.as_deref() == Some(container_id))
+            .map(|c| c.id.clone())
+            .collect();
+        let pad = container.padding as i32;
+        let spacing = container.spacing as i32;
+        let (mut cursor_x, mut cursor_y) = (container.x + pad, container.y + pad);
+        let mut moved = false;
+        for id in child_ids {
+            let Some(child) = self.control_mut(&id) else {
+                continue;
+            };
+            if child.x != cursor_x || child.y != cursor_y {
+                child.x = cursor_x;
+                child.y = cursor_y;
+                moved = true;
+            }
+            match container.arrangement {
+                Arrangement::Horizontal => cursor_x += child.w as i32 + spacing,
+                Arrangement::Vertical => cursor_y += child.h as i32 + spacing,
+                Arrangement::None => {}
+            }
+        }
+        moved
+    }
+
     /// Validate the whole form: unique names, controls in bounds.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
@@ -3788,5 +4024,105 @@ mod tests {
         let mut g = f.clone();
         g.bring_to_front(&text);
         assert_eq!(g.tab_order(), f.tab_order());
+    }
+
+    #[test]
+    fn gambas_properties_round_trip_old_json_and_duplicate() {
+        // Old form (no new keys) loads with defaults and
+        // re-saves without the new keys (no churn).
+        let old = r##"{"name":"FMain","width":640,"height":480,"controls":[
+            {"id":"c1","kind":"Button","name":"Button1","text":"Go","x":1,"y":2,
+             "w":120,"h":36,"visible":true,"enabled":true,"bg":"#3E88FF","fg":"#FFFFFF"}
+        ],"next_id":2}"##;
+        let loaded = Form::from_json(old).unwrap();
+        let c = &loaded.controls[0];
+        assert_eq!(c.tooltip, "");
+        assert_eq!(c.tag, "");
+        assert_eq!(c.border, BorderStyle::None);
+        assert_eq!(c.shortcut, "");
+        assert_eq!(c.arrangement, Arrangement::None);
+        assert_eq!((c.spacing, c.padding), (0, 0));
+        let json = loaded.to_json().unwrap();
+        for key in [
+            "tooltip",
+            "tag",
+            "border",
+            "shortcut",
+            "arrangement",
+            "spacing",
+            "padding",
+        ] {
+            assert!(!json.contains(key), "{key} churned old file: {json}");
+        }
+        // Authored values round-trip; duplicate/paste carry them.
+        let mut f = Form::new("FMain", 640, 480);
+        let id = f.add_control(ControlKind::Button, 10, 10).id.clone();
+        {
+            let c = f.control_mut(&id).unwrap();
+            c.tooltip = "Save it".into();
+            c.tag = "row-7".into();
+            c.border = BorderStyle::Sunken;
+            c.shortcut = "Ctrl+S".into();
+        }
+        let back = Form::from_json(&f.to_json().unwrap()).unwrap();
+        assert_eq!(back.controls[0].tooltip, "Save it");
+        assert_eq!(back.controls[0].tag, "row-7");
+        assert_eq!(back.controls[0].border, BorderStyle::Sunken);
+        assert_eq!(back.controls[0].shortcut, "Ctrl+S");
+        let copy = f.duplicate_control(&id).unwrap();
+        let copy = f.control(&copy).unwrap();
+        assert_eq!(copy.tooltip, "Save it");
+        assert_eq!(copy.tag, "row-7");
+        assert_eq!(copy.border, BorderStyle::Sunken);
+        assert_eq!(copy.shortcut, "Ctrl+S");
+        let pasted = f.paste_controls(&[f.controls[0].clone()]);
+        assert_eq!(f.control(&pasted[0]).unwrap().tag, "row-7");
+    }
+
+    #[test]
+    fn property_warnings_and_arrangement_reflow() {
+        let mut f = Form::new("FMain", 640, 480);
+        let panel = f.add_control(ControlKind::Panel, 20, 20).id.clone();
+        let a = f.add_control(ControlKind::Button, 200, 200).id.clone();
+        let b = f.add_control(ControlKind::Label, 300, 300).id.clone();
+        f.embed(&a, &panel, 0).unwrap();
+        f.embed(&b, &panel, 0).unwrap();
+        {
+            let p = f.control_mut(&panel).unwrap();
+            p.arrangement = Arrangement::Vertical;
+            p.spacing = 6;
+            p.padding = 10;
+            p.w = 300;
+            p.h = 300;
+        }
+        assert!(f.apply_arrangement(&panel));
+        let (ax, ay, ah) = {
+            let c = f.control(&a).unwrap();
+            (c.x, c.y, c.h as i32)
+        };
+        assert_eq!((ax, ay), (30, 30), "padding inset");
+        let bc = f.control(&b).unwrap();
+        assert_eq!((bc.x, bc.y), (30, 30 + ah + 6), "spacing flow");
+        assert!(!f.apply_arrangement(&panel), "already flowed");
+        // Warnings: invalid, non-Button, duplicate, Tabs arrangement.
+        f.control_mut(&a).unwrap().shortcut = "Ctrl+S".into();
+        let other = f.add_control(ControlKind::Button, 10, 400).id.clone();
+        f.control_mut(&other).unwrap().shortcut = "Ctrl+S".into();
+        f.control_mut(&b).unwrap().shortcut = "Banana+Q".into();
+        let warnings = f.property_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("duplicates")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("invalid")),
+            "{warnings:?}"
+        );
+        f.control_mut(&b).unwrap().shortcut = "Ctrl+L".into();
+        let warnings = f.property_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("only a Button")),
+            "{warnings:?}"
+        );
     }
 }
