@@ -125,3 +125,15 @@ corner. Reads at 16px as "dark tile, purple dot".
   colours — user colours are user data.
 - Don't move designer layout for identity; identity is
   paint, not placement.
+
+## Type
+
+- **Tok Mono** is the identity monospace (Erin,
+  2026-12-16): dotted zero, 1/l/I/| all unlike,
+  rn ≠ m, designed to read in photos of a screen.
+  Spec: `docs/TOK-FONT.md`; specimen:
+  `docs/assets/tok-mono.svg`; data:
+  `crates/rustide-core/src/tok_font.rs`. Not a TTF
+  yet — stroke data + tested bitmap rasterizer.
+- Wordmark and badge samples set in Tok Mono when a
+  rasterizer is at hand; otherwise any monospace.

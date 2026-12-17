@@ -34,6 +34,7 @@ pub mod setup;
 pub mod tasks;
 pub mod theme;
 pub mod tok;
+pub mod tok_font;
 pub mod toolkit;
 pub mod ui_schema;
 
