@@ -55,6 +55,19 @@ pub enum ControlKind {
     ValueBox,
     MaskBox,
     TimeBox,
+    // Gap controls batch 3 (Erin: keep trucking,
+    // 2026-12-16): WebView flagship + file/chooser/
+    // expander/icon/label/button-box controls.
+    WebView,
+    FileView,
+    DirView,
+    FontChooser,
+    ColorChooser,
+    Expander,
+    IconView,
+    URLLabel,
+    LCDLabel,
+    ButtonBox,
 }
 
 impl ControlKind {
@@ -102,6 +115,16 @@ impl ControlKind {
             ControlKind::ValueBox => (160, 36),
             ControlKind::MaskBox => (200, 36),
             ControlKind::TimeBox => (140, 36),
+            ControlKind::WebView => (420, 300),
+            ControlKind::FileView => (320, 220),
+            ControlKind::DirView => (280, 220),
+            ControlKind::FontChooser => (240, 36),
+            ControlKind::ColorChooser => (240, 36),
+            ControlKind::Expander => (300, 160),
+            ControlKind::IconView => (340, 220),
+            ControlKind::URLLabel => (240, 24),
+            ControlKind::LCDLabel => (180, 40),
+            ControlKind::ButtonBox => (320, 44),
         }
     }
 
@@ -148,6 +171,14 @@ impl ControlKind {
             ControlKind::ValueBox => "",
             ControlKind::MaskBox => "",
             ControlKind::TimeBox => "12:00",
+            ControlKind::WebView => "",
+            ControlKind::FileView | ControlKind::DirView | ControlKind::IconView => "",
+            ControlKind::FontChooser => "Sans 12",
+            ControlKind::ColorChooser => "Colour",
+            ControlKind::Expander => "Details",
+            ControlKind::URLLabel => "Visit website",
+            ControlKind::LCDLabel => "12:00:00",
+            ControlKind::ButtonBox => "",
         }
     }
 
@@ -163,7 +194,7 @@ impl ControlKind {
 
     /// Every toolbox kind, in toolbox order (grouped by
     /// [`ControlKind::category`]).
-    pub const ALL: [ControlKind; 40] = [
+    pub const ALL: [ControlKind; 50] = [
         ControlKind::Button,
         ControlKind::Label,
         ControlKind::TextBox,
@@ -175,6 +206,8 @@ impl ControlKind {
         ControlKind::MaskBox,
         ControlKind::TimeBox,
         ControlKind::FileChooser,
+        ControlKind::FontChooser,
+        ControlKind::ColorChooser,
         ControlKind::CheckBox,
         ControlKind::Toggler,
         ControlKind::RadioGroup,
@@ -189,6 +222,8 @@ impl ControlKind {
         ControlKind::Image,
         ControlKind::Divider,
         ControlKind::DrawingArea,
+        ControlKind::URLLabel,
+        ControlKind::LCDLabel,
         ControlKind::Panel,
         ControlKind::Frame,
         ControlKind::ScrollArea,
@@ -197,6 +232,8 @@ impl ControlKind {
         ControlKind::Splitter,
         ControlKind::Spring,
         ControlKind::Tabs,
+        ControlKind::Expander,
+        ControlKind::ButtonBox,
         ControlKind::MenuButton,
         ControlKind::Toolbar,
         ControlKind::StatusBar,
@@ -204,6 +241,10 @@ impl ControlKind {
         ControlKind::GridView,
         ControlKind::TreeView,
         ControlKind::ListView,
+        ControlKind::WebView,
+        ControlKind::FileView,
+        ControlKind::DirView,
+        ControlKind::IconView,
     ];
 
     /// The most-common controls shown on the designer side
@@ -243,6 +284,8 @@ impl ControlKind {
                 ControlKind::Spinner,
                 ControlKind::ProgressBar,
                 ControlKind::DrawingArea,
+                ControlKind::URLLabel,
+                ControlKind::LCDLabel,
             ],
         ),
         (
@@ -261,6 +304,8 @@ impl ControlKind {
                 ControlKind::ValueBox,
                 ControlKind::MaskBox,
                 ControlKind::TimeBox,
+                ControlKind::FontChooser,
+                ControlKind::ColorChooser,
             ],
         ),
         (
@@ -284,6 +329,8 @@ impl ControlKind {
                 ControlKind::VBox,
                 ControlKind::Splitter,
                 ControlKind::Spring,
+                ControlKind::Expander,
+                ControlKind::ButtonBox,
             ],
         ),
         (
@@ -300,6 +347,10 @@ impl ControlKind {
                 ControlKind::GridView,
                 ControlKind::TreeView,
                 ControlKind::ListView,
+                ControlKind::WebView,
+                ControlKind::FileView,
+                ControlKind::DirView,
+                ControlKind::IconView,
             ],
         ),
         ("Non-visual", &[ControlKind::Timer]),
@@ -350,6 +401,16 @@ impl ControlKind {
             ControlKind::ValueBox => "Formatted numeric entry with range",
             ControlKind::MaskBox => "Text entry constrained by an input mask",
             ControlKind::TimeBox => "Time entry HH:MM with steppers",
+            ControlKind::WebView => "Embedded web page (Pluto flagship, URL property)",
+            ControlKind::FileView => "File list for a folder, pick a file",
+            ControlKind::DirView => "Folder tree, pick a directory",
+            ControlKind::FontChooser => "Button that picks a font family and size",
+            ControlKind::ColorChooser => "Colour picker with swatch and hex value",
+            ControlKind::Expander => "Collapsible captioned container",
+            ControlKind::IconView => "Grid of icons with labels, pick one",
+            ControlKind::URLLabel => "Clickable link label that opens a URL",
+            ControlKind::LCDLabel => "Seven-segment style numeric readout",
+            ControlKind::ButtonBox => "Row of dialog buttons (OK, Cancel, Apply)",
         }
     }
 
@@ -415,7 +476,16 @@ impl ControlKind {
                 "Bars & Menus"
             }
             ControlKind::Timer => "Non-visual",
-            ControlKind::GridView | ControlKind::TreeView | ControlKind::ListView => "Data & views",
+            ControlKind::GridView
+            | ControlKind::TreeView
+            | ControlKind::ListView
+            | ControlKind::WebView
+            | ControlKind::FileView
+            | ControlKind::DirView
+            | ControlKind::IconView => "Data & views",
+            ControlKind::FontChooser | ControlKind::ColorChooser => "Input",
+            ControlKind::Expander | ControlKind::ButtonBox => "Containers",
+            ControlKind::URLLabel | ControlKind::LCDLabel => "Display",
         }
     }
 
@@ -463,6 +533,16 @@ impl ControlKind {
             ControlKind::ValueBox => "#.00",
             ControlKind::MaskBox => "▦-▦",
             ControlKind::TimeBox => "◷:",
+            ControlKind::WebView => "◎▭",
+            ControlKind::FileView => "▤☰",
+            ControlKind::DirView => "▸▢",
+            ControlKind::FontChooser => "Aa",
+            ControlKind::ColorChooser => "◑",
+            ControlKind::Expander => "▾▢",
+            ControlKind::IconView => "▦▦",
+            ControlKind::URLLabel => "↗",
+            ControlKind::LCDLabel => "88:88",
+            ControlKind::ButtonBox => "▭▭",
         }
     }
 
@@ -479,6 +559,22 @@ impl ControlKind {
             ControlKind::Tabs => vec!["First".into(), "Second".into()],
             ControlKind::MenuButton => vec!["One".into(), "Two".into(), "Three".into()],
             ControlKind::Toolbar => vec!["New".into(), "Open".into(), "Save".into()],
+            ControlKind::FileView => vec![
+                "readme.txt".into(),
+                "notes.md".into(),
+                "photo.png".into(),
+                "main.rs".into(),
+            ],
+            ControlKind::DirView => vec!["Documents".into(), "Pictures".into(), "Projects".into()],
+            ControlKind::IconView => vec![
+                "Home".into(),
+                "Files".into(),
+                "Settings".into(),
+                "Help".into(),
+            ],
+            ControlKind::ButtonBox => {
+                vec!["OK".into(), "Cancel".into(), "Apply".into()]
+            }
             _ => Vec::new(),
         }
     }
@@ -494,6 +590,10 @@ impl ControlKind {
                 | ControlKind::Tabs
                 | ControlKind::MenuButton
                 | ControlKind::Toolbar
+                | ControlKind::FileView
+                | ControlKind::DirView
+                | ControlKind::IconView
+                | ControlKind::ButtonBox
         )
     }
 
@@ -593,6 +693,15 @@ impl ControlKind {
                 | ControlKind::ValueBox
                 | ControlKind::MaskBox
                 | ControlKind::TimeBox
+                | ControlKind::WebView
+                | ControlKind::FileView
+                | ControlKind::DirView
+                | ControlKind::FontChooser
+                | ControlKind::ColorChooser
+                | ControlKind::Expander
+                | ControlKind::IconView
+                | ControlKind::URLLabel
+                | ControlKind::ButtonBox
         )
     }
 
@@ -610,6 +719,7 @@ impl ControlKind {
                 | ControlKind::HBox
                 | ControlKind::VBox
                 | ControlKind::Splitter
+                | ControlKind::Expander
         )
     }
 
@@ -648,6 +758,9 @@ impl ControlKind {
                 | ControlKind::TreeView
                 | ControlKind::ListView
                 | ControlKind::ComboBox
+                | ControlKind::FileView
+                | ControlKind::DirView
+                | ControlKind::IconView
         )
     }
 
@@ -668,6 +781,8 @@ impl ControlKind {
                 | ControlKind::DrawingArea
                 | ControlKind::Spring
                 | ControlKind::Timer
+                | ControlKind::WebView
+                | ControlKind::IconView
         )
     }
 
@@ -714,6 +829,16 @@ impl ControlKind {
             ControlKind::ValueBox => "ValueBox",
             ControlKind::MaskBox => "MaskBox",
             ControlKind::TimeBox => "TimeBox",
+            ControlKind::WebView => "WebView",
+            ControlKind::FileView => "FileView",
+            ControlKind::DirView => "DirView",
+            ControlKind::FontChooser => "FontChooser",
+            ControlKind::ColorChooser => "ColorChooser",
+            ControlKind::Expander => "Expander",
+            ControlKind::IconView => "IconView",
+            ControlKind::URLLabel => "URLLabel",
+            ControlKind::LCDLabel => "LCDLabel",
+            ControlKind::ButtonBox => "ButtonBox",
         }
     }
 
@@ -760,6 +885,15 @@ impl ControlKind {
             ControlKind::ValueBox | ControlKind::MaskBox | ControlKind::TimeBox => {
                 &["Change", "Activate", "GotFocus", "LostFocus"]
             }
+            ControlKind::WebView => &["Load", "Click", "TitleChange"],
+            ControlKind::FileView | ControlKind::DirView | ControlKind::IconView => {
+                &["Select", "Activate", "Click"]
+            }
+            ControlKind::FontChooser | ControlKind::ColorChooser => &["Change", "Click"],
+            ControlKind::Expander => &["Toggle", "Click"],
+            ControlKind::URLLabel => &["Click", "MouseEnter", "MouseLeave"],
+            ControlKind::LCDLabel => &["Click"],
+            ControlKind::ButtonBox => &["Click", "MouseEnter", "MouseLeave"],
         }
     }
 }
@@ -1118,6 +1252,14 @@ pub struct Control {
     pub ratio: f64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub split_vertical: bool,
+    /// Gap controls batch 3 (2026-12-16): WebView page
+    /// URL and URLLabel link target. FileView/DirView
+    /// reuse `path` (folder) + items, FontChooser reuses
+    /// font_family/font_size + text, ColorChooser reuses
+    /// `color`, Expander reuses `checked` (expanded) and
+    /// is a container, IconView/ButtonBox reuse items.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
 }
 
 fn default_ratio() -> f64 {
@@ -1223,17 +1365,28 @@ impl Control {
             max: 100.0,
             step: 1.0,
             selected: 0,
-            checked: false,
-            path: String::new(),
+            checked: kind == ControlKind::Expander,
+            path: match kind {
+                ControlKind::FileView | ControlKind::DirView => ".".to_string(),
+                _ => String::new(),
+            },
             locked: false,
             parent: None,
             tab_page: 0,
-            font_family: String::new(),
-            font_size: 0,
+            font_family: if kind == ControlKind::FontChooser {
+                "Sans".to_string()
+            } else {
+                String::new()
+            },
+            font_size: if kind == ControlKind::FontChooser {
+                12
+            } else {
+                0
+            },
             font_bold: false,
             font_italic: false,
             placeholder: kind.default_placeholder().to_string(),
-            color: if kind == ControlKind::ColorButton {
+            color: if matches!(kind, ControlKind::ColorButton | ControlKind::ColorChooser) {
                 "#3E88FF".to_string()
             } else {
                 String::new()
@@ -1273,6 +1426,11 @@ impl Control {
             },
             ratio: 0.5,
             split_vertical: false,
+            url: match kind {
+                ControlKind::WebView => "https://example.com".to_string(),
+                ControlKind::URLLabel => "https://example.com".to_string(),
+                _ => String::new(),
+            },
         }
     }
 
@@ -1345,7 +1503,14 @@ pub fn default_bg(kind: ControlKind) -> String {
         | ControlKind::HBox
         | ControlKind::VBox
         | ControlKind::Splitter
-        | ControlKind::Spring => "#2E2E2E".to_string(),
+        | ControlKind::Spring
+        | ControlKind::WebView
+        | ControlKind::FileView
+        | ControlKind::DirView
+        | ControlKind::Expander
+        | ControlKind::IconView
+        | ControlKind::ButtonBox => "#2E2E2E".to_string(),
+        ControlKind::LCDLabel => "#161616".to_string(),
         ControlKind::Slider | ControlKind::ProgressBar => "#A1C0EB".to_string(),
         _ => "#4A4A4A".to_string(),
     }
@@ -3407,6 +3572,45 @@ impl Form {
                     c.name
                 ));
             }
+            if matches!(c.kind, ControlKind::WebView | ControlKind::URLLabel) {
+                let url = c.url.trim();
+                if url.is_empty() {
+                    warnings.push(format!(
+                        "{} has no URL — set Properties > URL or it opens nothing",
+                        c.name
+                    ));
+                } else if !(url.starts_with("https://")
+                    || url.starts_with("http://")
+                    || url.starts_with("about:"))
+                {
+                    warnings.push(format!(
+                        "{} URL '{}' has no http(s) scheme — generated code keeps it and warns",
+                        c.name, c.url
+                    ));
+                }
+            }
+            if matches!(
+                c.kind,
+                ControlKind::FileView
+                    | ControlKind::DirView
+                    | ControlKind::IconView
+                    | ControlKind::ButtonBox
+            ) && c.items.is_empty()
+            {
+                warnings.push(format!(
+                    "{} has no items — add them in Properties > Items or it draws empty",
+                    c.name
+                ));
+            }
+            if c.kind == ControlKind::ColorChooser
+                && !c.color.is_empty()
+                && parse_hex_color(&c.color).is_none()
+            {
+                warnings.push(format!(
+                    "{} colour '{}' is not #RRGGBB — generated code falls back and warns",
+                    c.name, c.color
+                ));
+            }
             if c.kind.is_non_visual() && !c.tooltip.trim().is_empty() {
                 warnings.push(format!(
                     "{} ToolTip will not show — a Timer has no visible widget",
@@ -3880,8 +4084,8 @@ mod tests {
                 .collect()
         };
         // Empty / blank query: everything, groups intact.
-        assert_eq!(flat("").len(), 40);
-        assert_eq!(flat("   ").len(), 40);
+        assert_eq!(flat("").len(), 50);
+        assert_eq!(flat("   ").len(), 50);
         assert_eq!(ControlKind::all_tools_filtered("").len(), 7);
         // Label match, case-insensitive.
         assert_eq!(flat("timer"), [ControlKind::Timer]);
@@ -3906,7 +4110,7 @@ mod tests {
         let containers = ControlKind::all_tools_filtered("containers");
         assert_eq!(containers.len(), 1);
         assert_eq!(containers[0].0, "Containers");
-        assert_eq!(containers[0].1.len(), 8);
+        assert_eq!(containers[0].1.len(), 10);
         // No match at all: no groups (window shows its
         // "no tools match" line instead of bare headings).
         assert!(ControlKind::all_tools_filtered("zzzz").is_empty());
@@ -3921,8 +4125,8 @@ mod tests {
     }
 
     #[test]
-    fn toolbox_has_all_forty_kinds_grouped() {
-        assert_eq!(ControlKind::ALL.len(), 40);
+    fn toolbox_has_all_fifty_kinds_grouped() {
+        assert_eq!(ControlKind::ALL.len(), 50);
         let mut seen = std::collections::HashSet::new();
         for kind in ControlKind::ALL {
             assert!(seen.insert(kind.label()), "duplicate {}", kind.label());
@@ -4024,7 +4228,7 @@ mod tests {
         }
         let json = form.to_json().unwrap();
         let back = Form::from_json(&json).unwrap();
-        assert_eq!(back.controls.len(), 40);
+        assert_eq!(back.controls.len(), 50);
         for (a, b) in form.controls.iter().zip(&back.controls) {
             assert_eq!(a.kind, b.kind);
             assert_eq!(a.placeholder, b.placeholder);
@@ -5046,5 +5250,69 @@ mod tests {
             warnings.iter().any(|w| w.contains("does not match mask")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn gap_batch3_kinds_defaults_warnings_round_trip() {
+        assert_eq!(ControlKind::ALL.len(), 50);
+        let mut f = Form::new("FMain", 800, 600);
+        for kind in [
+            ControlKind::WebView,
+            ControlKind::FileView,
+            ControlKind::DirView,
+            ControlKind::FontChooser,
+            ControlKind::ColorChooser,
+            ControlKind::Expander,
+            ControlKind::IconView,
+            ControlKind::URLLabel,
+            ControlKind::LCDLabel,
+            ControlKind::ButtonBox,
+        ] {
+            f.add_control(kind, 10, 10);
+        }
+        let web = f
+            .controls
+            .iter()
+            .find(|c| c.kind == ControlKind::WebView)
+            .unwrap();
+        assert_eq!(web.url, "https://example.com");
+        assert!(
+            f.controls
+                .iter()
+                .find(|c| c.kind == ControlKind::Expander)
+                .unwrap()
+                .checked
+        );
+        assert!(ControlKind::Expander.is_container());
+        let json = serde_json::to_string(&f).unwrap();
+        let back: Form = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.controls.len(), 10);
+        // Old form without url field loads.
+        let old = json.replace(",\"url\":\"https://example.com\"", "");
+        let back_old: Form = serde_json::from_str(&old).unwrap();
+        assert!(back_old
+            .controls
+            .iter()
+            .all(|c| c.url.is_empty() || c.kind == ControlKind::URLLabel));
+        // Warnings: bad url + empty items.
+        let id = f.controls[0].id.clone();
+        f.control_mut(&id).unwrap().url = "example".into();
+        let fid = f.controls[1].id.clone();
+        f.control_mut(&fid).unwrap().items.clear();
+        let warnings = f.property_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("no http(s) scheme")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("has no items")),
+            "{warnings:?}"
+        );
+        // Groups cover all exactly once.
+        let grouped: Vec<_> = ControlKind::ALL_TOOLS_GROUPS
+            .iter()
+            .flat_map(|(_, k)| k.iter().copied())
+            .collect();
+        assert_eq!(grouped.len(), 50);
     }
 }

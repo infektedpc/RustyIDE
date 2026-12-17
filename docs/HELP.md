@@ -61,11 +61,12 @@ This is the full help. It is the source for the online wiki page
   closes the window; Esc or Close closes it without arming.
 - **Toolkit is automatic** (Gambas-style): the badge in the designer
   title bar shows the project GUI toolkit — a GTK project's form is a
-  GTK form and its Toolbox/All Tools show just GTK tools (36 of 40;
-  FileChooser/MenuButton/MaskBox/TimeBox have no GTK mapping yet),
-  Qt shows 39 (DateBox unmapped), COSMIC all 40, TOK-UI 30
+  GTK form and its Toolbox/All Tools show just GTK tools (45 of 50;
+  FileChooser/MenuButton/MaskBox/TimeBox/WebView have no GTK mapping yet),
+  Qt shows 48 (DateBox/WebView unmapped), COSMIC all 50, TOK-UI 37
   (TextArea, Dropdown, PasswordBox, SpinBox, DateBox, ColorButton,
-  FileChooser, DrawingArea, Splitter and MaskBox have no tok-ui
+  FileChooser, DrawingArea, Splitter, MaskBox, WebView, FontChooser
+  and ColorChooser have no tok-ui
   primitive yet; the side panel shows ten common tools).
   tok-ui is flow layout, so generated rows group controls by
   designed y and exact canvas positions are approximated — the
@@ -101,13 +102,21 @@ This is the full help. It is the source for the online wiki page
   control hierarchy, and the menu editor for form menus.
 - **Generate program → src/bin** writes a standalone program for the
   form. Run (below) regenerates what it needs automatically.
-- Containers (Panel/Frame/Tabs/HBox/VBox/Splitter) really contain:
+- Containers (Panel/Frame/Tabs/HBox/VBox/Splitter/Expander) really contain:
   drop a control onto one to embed it; drag it out to un-embed.
   HBox/VBox flow children in a row/column (Spacing/Padding, Spring
   absorbs leftover space); Splitter has two panes (drop side picks
   the pane, Ratio + Vertical split in Properties).
 - **Drawing & layout** (All Tools): DrawingArea (paint surface, Bg
   colour, Draw event on click), HBox, VBox, Splitter, Spring.
+- **Web & files** (All Tools, gap batch 3): WebView (URL property;
+  Pluto embed seam on COSMIC — address bar + Load handler, warned in
+  generated code until Pluto's web view embeds; GTK/Qt/tok-ui
+  placeholder-warn), FileView/DirView (folder path + authored items),
+  IconView (icon grid), FontChooser, ColorChooser, Expander
+  (collapsible container, Expanded toggle), URLLabel (caption + URL),
+  LCDLabel (seven-segment readout), ButtonBox (dialog buttons,
+  first is default).
 - **Editable inputs**: ComboBox (type freely or pick a completion
   item), ValueBox (formatted number, Format like `#,##0.00`),
   MaskBox (Mask like `###-##-####`; # digit, A letter, * any),

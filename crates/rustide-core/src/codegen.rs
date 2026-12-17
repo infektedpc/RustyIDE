@@ -124,6 +124,38 @@ fn handler_signature(control: &Control) -> (&'static str, String) {
                 format!("{name} item {{}} clicked")
             ),
         ),
+        // Gap batch 3: WebView Load carries the URL,
+        // file/icon views the selected index, choosers
+        // the picked value as text, Expander the new
+        // expanded state, ButtonBox the button index.
+        // URLLabel / LCDLabel Click are no-arg (the
+        // `_` arm below).
+        ControlKind::WebView => (
+            "value: &str",
+            format!("println!({:?}, value);", format!("{name} loaded: {{}}")),
+        ),
+        ControlKind::FileView | ControlKind::DirView | ControlKind::IconView => (
+            "selected: usize",
+            format!(
+                "println!({:?}, selected);",
+                format!("{name} selected: {{}}")
+            ),
+        ),
+        ControlKind::FontChooser | ControlKind::ColorChooser => (
+            "value: &str",
+            format!("println!({:?}, value);", format!("{name} changed: {{}}")),
+        ),
+        ControlKind::Expander => (
+            "checked: bool",
+            format!("println!({:?}, checked);", format!("{name} expanded: {{}}")),
+        ),
+        ControlKind::ButtonBox => (
+            "selected: usize",
+            format!(
+                "println!({:?}, selected);",
+                format!("{name} button {{}} clicked")
+            ),
+        ),
         ControlKind::Timer => ("", format!("println!({:?});", format!("{name} timer"))),
         ControlKind::DrawingArea => ("", format!("println!({:?});", format!("{name} draw"))),
         ControlKind::Splitter => (
@@ -175,6 +207,12 @@ fn default_event_label(kind: ControlKind) -> &'static str {
         | ControlKind::VBox
         | ControlKind::Spring
         | ControlKind::Frame => "clicked",
+        ControlKind::WebView => "loaded",
+        ControlKind::FileView | ControlKind::DirView | ControlKind::IconView => "selection changed",
+        ControlKind::FontChooser | ControlKind::ColorChooser => "changed",
+        ControlKind::Expander => "toggled",
+        ControlKind::URLLabel | ControlKind::LCDLabel => "clicked",
+        ControlKind::ButtonBox => "item clicked",
     }
 }
 
@@ -533,7 +571,14 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
             | ControlKind::ComboBox
             | ControlKind::ValueBox
             | ControlKind::MaskBox
-            | ControlKind::TimeBox => {
+            | ControlKind::TimeBox
+            | ControlKind::WebView
+            | ControlKind::FileView
+            | ControlKind::DirView
+            | ControlKind::FontChooser
+            | ControlKind::ColorChooser
+            | ControlKind::Expander
+            | ControlKind::IconView => {
                 Some(unique_ident(snake_ident(&control.name), &mut sets.fields))
             }
             _ => None,
@@ -566,18 +611,38 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
             | ControlKind::ComboBox
             | ControlKind::ValueBox
             | ControlKind::MaskBox
-            | ControlKind::TimeBox => Some(unique_ident(
+            | ControlKind::TimeBox
+            | ControlKind::WebView
+            | ControlKind::FileView
+            | ControlKind::DirView
+            | ControlKind::FontChooser
+            | ControlKind::ColorChooser
+            | ControlKind::Expander
+            | ControlKind::IconView
+            | ControlKind::URLLabel
+            | ControlKind::LCDLabel
+            | ControlKind::ButtonBox => Some(unique_ident(
                 format!(
                     "{}{}",
                     pascal_ident(&control.name),
                     match control.kind {
-                        ControlKind::Button | ControlKind::MenuButton | ControlKind::Toolbar =>
-                            "Click",
-                        ControlKind::CheckBox | ControlKind::Toggler => "Toggle",
+                        ControlKind::Button
+                        | ControlKind::MenuButton
+                        | ControlKind::Toolbar
+                        | ControlKind::URLLabel
+                        | ControlKind::LCDLabel
+                        | ControlKind::ButtonBox => "Click",
+                        ControlKind::CheckBox | ControlKind::Toggler | ControlKind::Expander =>
+                            "Toggle",
                         ControlKind::Timer => "Timer",
-                        ControlKind::GridView | ControlKind::TreeView | ControlKind::ListView =>
-                            "Select",
+                        ControlKind::GridView
+                        | ControlKind::TreeView
+                        | ControlKind::ListView
+                        | ControlKind::FileView
+                        | ControlKind::DirView
+                        | ControlKind::IconView => "Select",
                         ControlKind::DrawingArea => "Draw",
+                        ControlKind::WebView => "Load",
                         _ => "Change",
                     }
                 ),
@@ -645,6 +710,20 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
                         "false".to_string(),
                     ));
                 }
+                ControlKind::ColorChooser => {
+                    // Same real libcosmic picker model as
+                    // ColorButton, beside the hex String
+                    // field the Change handler receives.
+                    let color = color_expr(&control.color)
+                        .unwrap_or_else(|| color_expr("#3E88FF").unwrap());
+                    extra_fields.push((
+                        unique_ident(format!("{field}_picker"), &mut sets.fields),
+                        "cosmic::widget::color_picker::ColorPickerModel".to_string(),
+                        format!(
+                            "cosmic::widget::color_picker::ColorPickerModel::new(\"Hex\", \"RGB\", Some({color}), Some({color}))"
+                        ),
+                    ));
+                }
                 ControlKind::GridView => {
                     let cell = match control.selected_index() {
                         Some(row) if control.selection_mode != SelectionMode::None => {
@@ -679,6 +758,8 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
                 .or_else(|| variant.strip_suffix("Click"))
                 .or_else(|| variant.strip_suffix("Select"))
                 .or_else(|| variant.strip_suffix("Draw"))
+                .or_else(|| variant.strip_suffix("Load"))
+                .or_else(|| variant.strip_suffix("Toggle"))
                 .unwrap_or(variant)
                 .to_string();
             let mut extra = |suffix: &str, payload: &str, sets: &mut GenSets| {
@@ -702,6 +783,20 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
                 ControlKind::FileChooser => extra("Click", "", sets),
                 ControlKind::TreeView => extra("Toggle", "(usize)", sets),
                 ControlKind::TimeBox => extra("Step", "(i32)", sets),
+                // Address entry typing; the main Load
+                // variant is the Go press carrying the URL.
+                ControlKind::WebView => extra("Address", "(String)", sets),
+                // Picker updates + hex entry typing; the
+                // main Change variant is the Apply press
+                // (and the picker-apply path) carrying hex.
+                ControlKind::ColorChooser => {
+                    extra(
+                        "Picker",
+                        "(cosmic::widget::color_picker::ColorPickerUpdate)",
+                        sets,
+                    );
+                    extra("Hex", "(String)", sets);
+                }
                 _ => {}
             }
         }
@@ -915,6 +1010,14 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
         .any(|g| g.control.kind == ControlKind::DrawingArea);
     let has_mask_boxes = gen.iter().any(|g| g.control.kind == ControlKind::MaskBox);
     let has_time_boxes = gen.iter().any(|g| g.control.kind == ControlKind::TimeBox);
+    let has_color_choosers = gen
+        .iter()
+        .any(|g| g.control.kind == ControlKind::ColorChooser);
+    // WebView Go and URLLabel Click open externally
+    // (xdg-open, the Online Help pattern) — helper below.
+    let has_open_url = gen
+        .iter()
+        .any(|g| matches!(g.control.kind, ControlKind::WebView | ControlKind::URLLabel));
     let timers: Vec<&GenControl<'_>> = gen
         .iter()
         .filter(|g| g.control.kind == ControlKind::Timer && g.control.enabled)
@@ -1007,7 +1110,26 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
     for warning in form.property_warnings() {
         out.push_str(&format!("// WARNING: {warning}\n"));
     }
-    if !form.property_warnings().is_empty() {
+    // WebView honesty, in the generated source where the
+    // reader cannot miss it: this is the Pluto embed
+    // seam, not a real embedded browser. The panel shows
+    // the address; Go opens it externally and fires Load.
+    let mut seam_warnings = false;
+    for g in gen
+        .iter()
+        .filter(|g| g.control.kind == ControlKind::WebView)
+    {
+        seam_warnings = true;
+        out.push_str(&format!(
+            "// WARNING: WebView `{}` is a Pluto embed seam — embedded\n\
+             // browsing is not available in the generated program yet.\n\
+             // The panel is a placeholder: Go opens the URL in the\n\
+             // system browser (xdg-open) and fires the Load handler.\n\
+             // It does not render the page inside this window.\n",
+            g.control.name
+        ));
+    }
+    if seam_warnings || !form.property_warnings().is_empty() {
         out.push('\n');
     }
     let entry = match mode {
@@ -1035,8 +1157,12 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                 | ControlKind::ComboBox
                 | ControlKind::MaskBox
                 | ControlKind::TimeBox
-                | ControlKind::PasswordBox => "String",
-                ControlKind::CheckBox | ControlKind::Toggler => "bool",
+                | ControlKind::PasswordBox
+                | ControlKind::WebView
+                | ControlKind::FontChooser
+                | ControlKind::ColorChooser => "String",
+                ControlKind::CheckBox | ControlKind::Toggler | ControlKind::Expander => "bool",
+                ControlKind::FileView | ControlKind::DirView | ControlKind::IconView => "usize",
                 ControlKind::Dropdown | ControlKind::RadioGroup | ControlKind::ListBox => {
                     "Option<usize>"
                 }
@@ -1076,8 +1202,11 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                 | ControlKind::ComboBox
                 | ControlKind::MaskBox
                 | ControlKind::TimeBox
-                | ControlKind::PasswordBox => "(String)",
-                ControlKind::CheckBox | ControlKind::Toggler => "(bool)",
+                | ControlKind::PasswordBox
+                | ControlKind::WebView
+                | ControlKind::FontChooser
+                | ControlKind::ColorChooser => "(String)",
+                ControlKind::CheckBox | ControlKind::Toggler | ControlKind::Expander => "(bool)",
                 ControlKind::Slider => "(f32)",
                 ControlKind::SpinBox | ControlKind::ValueBox | ControlKind::Splitter => "(f64)",
                 ControlKind::Dropdown
@@ -1085,7 +1214,11 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                 | ControlKind::ListBox
                 | ControlKind::Tabs
                 | ControlKind::MenuButton
-                | ControlKind::Toolbar => "(usize)",
+                | ControlKind::Toolbar
+                | ControlKind::FileView
+                | ControlKind::DirView
+                | ControlKind::IconView
+                | ControlKind::ButtonBox => "(usize)",
                 ControlKind::TextArea => "(cosmic::widget::text_editor::Action)",
                 ControlKind::ColorButton => "(cosmic::widget::color_picker::ColorPickerUpdate)",
                 ControlKind::FileChooser => "(Option<String>)",
@@ -1215,6 +1348,33 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                     format!("{:?}.to_string()", c.text)
                 }
                 ControlKind::FileChooser => format!("{:?}.to_string()", c.path),
+                ControlKind::WebView => format!("{:?}.to_string()", c.url),
+                ControlKind::FontChooser => {
+                    // Authored caption wins; else family +
+                    // size ("Sans 12"), else the default.
+                    let font = if !c.text.trim().is_empty() {
+                        c.text.clone()
+                    } else if !c.font_family.trim().is_empty() {
+                        if c.font_size > 0 {
+                            format!("{} {}", c.font_family.trim(), c.font_size)
+                        } else {
+                            c.font_family.trim().to_string()
+                        }
+                    } else {
+                        "Sans 12".to_string()
+                    };
+                    format!("{font:?}.to_string()")
+                }
+                ControlKind::ColorChooser => {
+                    // Invalid hex falls back (property
+                    // warning says so), never broken code.
+                    let color = if parse_hex_color(&c.color).is_some() {
+                        c.color.clone()
+                    } else {
+                        "#3E88FF".to_string()
+                    };
+                    format!("{color:?}.to_string()")
+                }
                 ControlKind::TextArea => format!(
                     "cosmic::widget::text_editor::Content::with_text({:?})",
                     c.text
@@ -1229,8 +1389,11 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                 // SearchBox text is the placeholder, not the
                 // value; a password never starts authored.
                 ControlKind::SearchBox | ControlKind::PasswordBox => "String::new()".to_string(),
-                ControlKind::CheckBox | ControlKind::Toggler => {
+                ControlKind::CheckBox | ControlKind::Toggler | ControlKind::Expander => {
                     if c.checked { "true" } else { "false" }.to_string()
+                }
+                ControlKind::FileView | ControlKind::DirView | ControlKind::IconView => {
+                    format!("{}", c.selected_index().unwrap_or(0))
                 }
                 ControlKind::Dropdown | ControlKind::RadioGroup | ControlKind::ListBox => {
                     match c.selected_index() {
@@ -1386,6 +1549,113 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
             ControlKind::Button | ControlKind::Timer | ControlKind::DrawingArea => {
                 (format!("{handler}();"), false)
             }
+            ControlKind::LCDLabel => {
+                if enabled {
+                    (format!("{handler}();"), false)
+                } else {
+                    (String::new(), false)
+                }
+            }
+            ControlKind::URLLabel => {
+                if enabled {
+                    (
+                        format!("open_url({:?}); {handler}();", g.control.url),
+                        false,
+                    )
+                } else {
+                    (String::new(), false)
+                }
+            }
+            ControlKind::WebView => {
+                if enabled {
+                    (
+                        format!(
+                            "/* Pluto embed seam: no embedded page yet — Go opens \
+                             externally (xdg-open) and fires Load. */ \
+                             self.{field} = value; open_url(&self.{field}); \
+                             {handler}(&self.{field});"
+                        ),
+                        false,
+                    )
+                } else {
+                    (String::new(), false)
+                }
+            }
+            ControlKind::FontChooser => {
+                if enabled {
+                    // No native font picker in libcosmic
+                    // yet (Stage 2): clicking cycles a
+                    // preset list, authored font first,
+                    // and Change fires with the new value.
+                    let initial = if !g.control.text.trim().is_empty() {
+                        g.control.text.clone()
+                    } else if !g.control.font_family.trim().is_empty() {
+                        if g.control.font_size > 0 {
+                            format!("{} {}", g.control.font_family.trim(), g.control.font_size)
+                        } else {
+                            g.control.font_family.trim().to_string()
+                        }
+                    } else {
+                        "Sans 12".to_string()
+                    };
+                    let mut presets: Vec<String> = vec![initial];
+                    for preset in [
+                        "Sans 12",
+                        "Serif 12",
+                        "Monospace 12",
+                        "Sans 16",
+                        "Serif 16",
+                        "Monospace 16",
+                    ] {
+                        if !presets.iter().any(|p| p == preset) {
+                            presets.push(preset.to_string());
+                        }
+                    }
+                    let arms = presets
+                        .iter()
+                        .enumerate()
+                        .map(|(i, preset)| {
+                            format!("{preset:?} => {:?}", presets[(i + 1) % presets.len()])
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    (
+                        format!(
+                            "/* NOTE: no native font picker yet (Stage 2) — click cycles presets. */ \
+                             self.{field} = match value.as_str() {{ {arms}, _ => {:?} }}.to_string(); \
+                             {handler}(&self.{field});",
+                            presets[0]
+                        ),
+                        false,
+                    )
+                } else {
+                    (String::new(), false)
+                }
+            }
+            ControlKind::ColorChooser => {
+                if enabled {
+                    let picker = &g.extra_fields[0].0;
+                    (
+                        format!(
+                            "self.{field} = value; \
+                             self.{picker} = cosmic::widget::color_picker::ColorPickerModel::new(\
+                             \"Hex\", \"RGB\", Some(hex_color(&self.{field})), \
+                             Some(hex_color(&self.{field}))); \
+                             {handler}(&self.{field});"
+                        ),
+                        false,
+                    )
+                } else {
+                    (String::new(), false)
+                }
+            }
+            ControlKind::FileView | ControlKind::DirView | ControlKind::IconView => {
+                if enabled {
+                    (format!("self.{field} = value; {handler}(value);"), false)
+                } else {
+                    (String::new(), false)
+                }
+            }
             ControlKind::TextBox
             | ControlKind::SearchBox
             | ControlKind::DateBox
@@ -1420,7 +1690,8 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
             | ControlKind::SpinBox
             | ControlKind::ValueBox
             | ControlKind::Splitter
-            | ControlKind::Tabs => {
+            | ControlKind::Tabs
+            | ControlKind::Expander => {
                 if enabled {
                     (format!("self.{field} = value; {handler}(value);"), false)
                 } else {
@@ -1475,7 +1746,7 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                     (String::new(), false)
                 }
             }
-            ControlKind::MenuButton | ControlKind::Toolbar => {
+            ControlKind::MenuButton | ControlKind::Toolbar | ControlKind::ButtonBox => {
                 if enabled {
                     (format!("{handler}(value);"), false)
                 } else {
@@ -1533,7 +1804,11 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
         };
         let pattern = if matches!(
             g.control.kind,
-            ControlKind::Button | ControlKind::Timer | ControlKind::DrawingArea
+            ControlKind::Button
+                | ControlKind::Timer
+                | ControlKind::DrawingArea
+                | ControlKind::URLLabel
+                | ControlKind::LCDLabel
         ) {
             format!("Message::{variant}")
         } else {
@@ -1638,12 +1913,65 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                     };
                     return_arm_file_chooser(variant, &title, &filter, &g.control.name)
                 }
+                // Address typing only updates the field;
+                // Load fires on Go, not per keystroke.
+                ControlKind::WebView => {
+                    if enabled {
+                        format!("self.{field} = value;")
+                    } else {
+                        String::new()
+                    }
+                }
+                ControlKind::ColorChooser if name.ends_with("Picker") => {
+                    // Same picker-apply path as
+                    // ColorButton, plus the hex field
+                    // stays in sync for the Change handler.
+                    let picker = &g.extra_fields[0].0;
+                    if enabled {
+                        format!(
+                            "let applied = matches!(value, \
+                             cosmic::widget::color_picker::ColorPickerUpdate::AppliedColor \
+                             | cosmic::widget::color_picker::ColorPickerUpdate::ActionFinished); \
+                             let task = self.{picker}.update(value); \
+                             if applied {{ if let Some(color) = self.{picker}.get_applied_color() {{ \
+                             self.{field} = format!(\"#{{:02X}}{{:02X}}{{:02X}}\", \
+                             (color.r * 255.0).round() as u8, \
+                             (color.g * 255.0).round() as u8, \
+                             (color.b * 255.0).round() as u8); \
+                             {handler}(&self.{field}); }} }} \
+                             task.map(cosmic::Action::App)"
+                        )
+                    } else {
+                        String::new()
+                    }
+                }
+                // Hex typing only updates the field;
+                // Change fires on Apply / picker-apply,
+                // not per keystroke.
+                ControlKind::ColorChooser => {
+                    if enabled {
+                        format!("self.{field} = value;")
+                    } else {
+                        String::new()
+                    }
+                }
                 _ => String::new(),
             };
-            // FileChooser press returns its future task
-            // directly; every other extra arm is Task::none.
+            // FileChooser press and ColorChooser picker
+            // return their task directly; every other
+            // extra arm is Task::none. A disabled
+            // ColorChooser picker body is empty, so it
+            // falls through to Task::none below.
             let extra_arm = if g.control.kind == ControlKind::FileChooser {
                 extra_body
+            } else if g.control.kind == ControlKind::ColorChooser
+                && name.ends_with("Picker")
+                && !extra_body.is_empty()
+            {
+                // Statements ending in the picker task:
+                // brace them (FileChooser's body is one
+                // future expression, this is not).
+                format!("{{ {extra_body} }}")
             } else if extra_body.is_empty() {
                 "Task::none()".to_string()
             } else {
@@ -1732,6 +2060,47 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
              })();\n    \
              let total = (parsed.unwrap_or(720) + minutes).rem_euclid(1440);\n    \
              format!(\"{:02}:{:02}\", total / 60, total % 60)\n\
+             }\n",
+        );
+    }
+    if has_open_url {
+        // Online Help pattern: xdg-open, result printed
+        // either way — a failed open is never silent.
+        // Only http(s) opens externally; anything else is
+        // refused out loud (property_warnings flags it
+        // in the designer too).
+        out.push_str(
+            "\n/// Open a URL in the system browser (WebView Go /\n\
+             /// URLLabel Click). Embedded browsing is the Pluto\n\
+             /// seam, not available yet — this is the honest\n\
+             /// external path, and failures print the URL.\n\
+             fn open_url(url: &str) {\n    \
+             if !(url.starts_with(\"https://\") || url.starts_with(\"http://\")) {\n        \
+             eprintln!(\"not opening {url:?}: only http(s) URLs open externally\");\n        \
+             return;\n    \
+             }\n    \
+             if let Err(err) = std::process::Command::new(\"xdg-open\").arg(url).spawn() {\n        \
+             eprintln!(\"could not run xdg-open ({err}); open this URL yourself: {url}\");\n    \
+             }\n\
+             }\n",
+        );
+    }
+    if has_color_choosers {
+        out.push_str(
+            "\n/// `#RRGGBB` to a colour; anything unparseable is\n\
+             /// the default blue (the designer warns about it).\n\
+             fn hex_color(text: &str) -> cosmic::iced::Color {\n    \
+             let hex = text.trim().strip_prefix('#').unwrap_or(\"\");\n    \
+             if hex.len() == 6 {\n        \
+             if let Ok(v) = u32::from_str_radix(hex, 16) {\n            \
+             return cosmic::iced::Color::from_rgb(\n                \
+             ((v >> 16) & 0xff) as f32 / 255.0,\n                \
+             ((v >> 8) & 0xff) as f32 / 255.0,\n                \
+             (v & 0xff) as f32 / 255.0,\n            \
+             );\n        \
+             }\n    \
+             }\n    \
+             cosmic::iced::Color::from_rgb(0.2431, 0.5333, 1.0)\n\
              }\n",
         );
     }
@@ -2297,6 +2666,14 @@ fn font_emits(kind: ControlKind) -> bool {
             | ControlKind::GridView
             | ControlKind::TreeView
             | ControlKind::ListView
+            | ControlKind::WebView
+            | ControlKind::FileView
+            | ControlKind::DirView
+            | ControlKind::FontChooser
+            | ControlKind::ColorChooser
+            | ControlKind::Expander
+            | ControlKind::URLLabel
+            | ControlKind::LCDLabel
     )
 }
 
@@ -2354,6 +2731,25 @@ fn extra_variant<'a>(g: &'a GenControl<'_>, suffix: &str) -> &'a str {
         .find(|(name, _)| name.ends_with(suffix))
         .map(|(name, _)| name.as_str())
         .unwrap_or_default()
+}
+
+/// `.class(Button::Custom { .. })` painting no button
+/// background in any state (URLLabel / LCDLabel /
+/// Expander header / FontChooser), so the content —
+/// link text, LCD readout, header caption — is the
+/// visible widget and the button is just the click.
+fn transparent_button_class(fg: &str) -> String {
+    let style = format!(
+        "cosmic::widget::button::Style {{ background: None, text_color: Some({fg}), border_radius: 4.0.into(), ..Default::default() }}"
+    );
+    format!(
+        "\n                    .class(cosmic::theme::Button::Custom {{\n                        \
+         active: Box::new(|_, _| {style}),\n                        \
+         hovered: Box::new(|_, _| {style}),\n                        \
+         pressed: Box::new(|_, _| {style}),\n                        \
+         disabled: Box::new(|_| {style}),\n                    \
+         }})"
+    )
 }
 
 /// `.size(..).font(..)` suffix for a `text_editor`, whose
@@ -3262,6 +3658,404 @@ fn gen_widget_expr(
                 c.placeholder
             )
         }
+        ControlKind::WebView => {
+            // Pluto embed seam, honestly labelled in the
+            // generated source and on the panel itself:
+            // address entry + Go (opens externally, fires
+            // Load) over a placeholder surface. No page
+            // renders inside this window yet.
+            let address = extra_variant(g, "Address");
+            let input = if c.enabled {
+                format!("\n                                .on_input(Message::{address})")
+            } else {
+                String::new()
+            };
+            let press = if c.enabled {
+                format!(
+                    "\n                                .on_press(Message::{variant}(self.{field}.clone()))"
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "/* WARNING: {} WebView is a Pluto embed seam — embedded browsing \
+                 is not available in the generated program yet; Go opens the URL \
+                 in the system browser and fires Load. This panel does not render \
+                 the page. */ widget::column(vec![\n                        \
+                 widget::row(vec![\n                            \
+                 widget::text_input(\"https://…\", &self.{field}){input}\n                                \
+                 .width(Length::Fill)\n                                \
+                 .into(),\n                            \
+                 widget::button::standard(\"Go\"){press}.into(),\n                        \
+                 ])\n                        \
+                 .spacing(4)\n                        \
+                 .into(),\n                        \
+                 widget::container(\n                            \
+                 widget::column(vec![\n                                \
+                 widget::text(\"◎ WebView — Pluto embed seam\"){suffix}.into(),\n                                \
+                 widget::text(\"Embedded browsing is not available in the generated program yet. Go opens the URL in your system browser and fires the Load handler; the page does not render inside this window.\").into(),\n                                \
+                 widget::text(self.{field}.clone()).into(),\n                            \
+                 ])\n                            \
+                 .spacing(6),\n                        )\n                        \
+                 .padding(12)\n                        \
+                 .width(Length::Fill)\n                        \
+                 .height(Length::Fill)\n                        \
+                 .class(cosmic::theme::Container::custom(|_| cosmic::iced::widget::container::Style {{ background: Some(cosmic::iced::Background::Color(cosmic::iced::Color::from_rgb(0.1176, 0.1176, 0.1176))), text_color: Some(cosmic::iced::Color::WHITE), ..Default::default() }}))\n                        \
+                 .into(),\n                    \
+                 ])\n                    \
+                 .spacing(4)\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)",
+                c.name,
+                suffix = text_style_suffix(form, c)
+            )
+        }
+        ControlKind::FileView | ControlKind::DirView => {
+            // Authored items are the listing (the folder
+            // in `path` is the header); a live directory
+            // read is the handler's job, stated in the
+            // generated comment — never faked as a scan.
+            let (glyph, empty) = if c.kind == ControlKind::FileView {
+                ("▤", "(no files)")
+            } else {
+                ("▢", "(no folders)")
+            };
+            let rows = c
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let press = if c.enabled {
+                        format!(
+                            "\n                                .on_press(Message::{variant}({i}))"
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "if self.{field} == {i} {{ widget::button::standard({:?}) }} else {{ widget::button::text({:?}) }}{press}\n                                \
+                         .width(Length::Fill)\n                                \
+                         .into()",
+                        format!("{glyph} {item}"),
+                        format!("{glyph} {item}")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",\n                            ");
+            let body = if rows.is_empty() {
+                format!("widget::text({empty:?}).into()")
+            } else {
+                format!(
+                    "widget::scrollable(\n                            \
+                     widget::column(vec![{rows}])\n                                \
+                     .spacing(2)\n                                \
+                     .width(Length::Fill),\n                        \
+                     )\n                        \
+                     .width(Length::Fill)\n                        \
+                     .height(Length::Fill)\n                        \
+                     .into()"
+                )
+            };
+            format!(
+                "/* NOTE: {} items are the authored listing for {:?}; the generated \
+                 program does not scan the folder — refresh the items in code if \
+                 the folder changes. */ widget::column(vec![\n                        \
+                 widget::text({:?}){suffix}.into(),\n                        \
+                 {body},\n                    \
+                 ])\n                    \
+                 .spacing(4)\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)",
+                c.name,
+                c.path,
+                c.path,
+                suffix = text_style_suffix(form, c)
+            )
+        }
+        ControlKind::FontChooser => {
+            // Button showing the current font (authored
+            // font previews in the caption); click cycles
+            // presets in update() — no native picker yet.
+            let press = if c.enabled {
+                format!(
+                    "\n                    .on_press(Message::{variant}(self.{field}.clone()))"
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "/* NOTE: {} has no native font picker yet (Stage 2) — clicking \
+                 cycles preset fonts and fires Change with the new value. */ \
+                 widget::button::custom(widget::text(format!(\"Aa {{}}\", self.{field})){suffix}){transparent}{press}\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)",
+                c.name,
+                suffix = text_style_suffix(form, c),
+                transparent = transparent_button_class("cosmic::iced::Color::WHITE")
+            )
+        }
+        ControlKind::ColorChooser => {
+            // Real libcosmic picker (the ColorButton
+            // pattern) + hex entry; Change fires on
+            // picker-apply or the Apply press, not per
+            // hex keystroke.
+            let picker = &g.extra_fields[0].0;
+            let picker_variant = extra_variant(g, "Picker");
+            let hex = extra_variant(g, "Hex");
+            let suffix = text_style_suffix(form, c);
+            if c.enabled {
+                format!(
+                    "if self.{picker}.get_is_active() {{\n                        \
+                     Element::from(\n                            \
+                     widget::popover(\n                                \
+                     widget::row(vec![\n                                    \
+                     self.{picker}.picker_button(Message::{picker_variant}, None).into(),\n                                    \
+                     widget::text({text}){suffix}.into(),\n                                    \
+                     widget::text_input(\"#RRGGBB\", &self.{field})\n                                        \
+                     .on_input(Message::{hex})\n                                        \
+                     .width(Length::Fill)\n                                        \
+                     .into(),\n                                    \
+                     widget::button::standard(\"Apply\")\n                                        \
+                     .on_press(Message::{variant}(self.{field}.clone()))\n                                        \
+                     .into(),\n                                \
+                     ])\n                                \
+                     .spacing(6)\n                                \
+                     .align_y(cosmic::iced::Alignment::Center),\n                            \
+                     )\n                            \
+                     .popup(\n                                \
+                     self.{picker}\n                                    \
+                     .builder(Message::{picker_variant})\n                                    \
+                     .build(\"Recent colours\", \"Copy\", \"Copied\"),\n                            \
+                     )\n                            \
+                     .on_close(Message::{picker_variant}(\n                                \
+                     cosmic::widget::color_picker::ColorPickerUpdate::Cancel,\n                            \
+                     ))\n                            \
+                     .position(widget::popover::Position::Bottom),\n                        \
+                     )\n                    \
+                     }} else {{\n                        \
+                     Element::from(\n                            \
+                     widget::row(vec![\n                                \
+                     self.{picker}.picker_button(Message::{picker_variant}, None).into(),\n                                \
+                     widget::text({text}){suffix}.into(),\n                                \
+                     widget::text_input(\"#RRGGBB\", &self.{field})\n                                    \
+                     .on_input(Message::{hex})\n                                    \
+                     .width(Length::Fill)\n                                    \
+                     .into(),\n                                \
+                     widget::button::standard(\"Apply\")\n                                    \
+                     .on_press(Message::{variant}(self.{field}.clone()))\n                                    \
+                     .into(),\n                            \
+                     ])\n                            \
+                     .spacing(6)\n                            \
+                     .align_y(cosmic::iced::Alignment::Center),\n                        \
+                     )\n                    \
+                     }}"
+                )
+            } else {
+                format!(
+                    "widget::row(vec![\n                        \
+                     widget::color_picker::color_button(\n                            \
+                     None,\n                            \
+                     self.{picker}.get_applied_color(),\n                            \
+                     Length::Fixed(32.0),\n                        \
+                     )\n                        \
+                     .into(),\n                        \
+                     widget::text({text}){suffix}.into(),\n                        \
+                     widget::text_input(\"#RRGGBB\", &self.{field})\n                            \
+                     .width(Length::Fill)\n                            \
+                     .into(),\n                    \
+                     ])\n                    \
+                     .spacing(6)\n                    \
+                     .align_y(cosmic::iced::Alignment::Center)"
+                )
+            }
+        }
+        ControlKind::Expander => {
+            // Header toggle over the container surface;
+            // children layer in the stack below only
+            // while expanded (see the container handling
+            // after this match, Tabs-style conditional).
+            let press = if c.enabled {
+                format!("\n                    .on_press(Message::{variant}(!self.{field}))")
+            } else {
+                String::new()
+            };
+            format!(
+                "/* NOTE: {} children show only while expanded and keep their \
+                 designed offsets — place them below the header in the designer; \
+                 the expander rect does not shrink when collapsed. */ \
+                 widget::column(vec![\n                        \
+                 widget::button::custom(widget::text(format!(\"{{}} {{}}\", if self.{field} {{ \"▾\" }} else {{ \"▸\" }}, {text})){suffix}){transparent}{press}\n                            \
+                 .width(Length::Fill)\n                            \
+                 .into(),\n                        \
+                 widget::divider::horizontal::default().into(),\n                        \
+                 widget::container(widget::text(\"\"))\n                            \
+                 .width(Length::Fill)\n                            \
+                 .height(Length::Fill)\n                            \
+                 .into(),\n                    \
+                 ])\n                    \
+                 .spacing(2)\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)",
+                c.name,
+                suffix = text_style_suffix(form, c),
+                transparent = transparent_button_class("cosmic::iced::Color::WHITE")
+            )
+        }
+        ControlKind::IconView => {
+            // Grid of icon buttons, four across (the
+            // authored items; glyph + label per cell).
+            if c.items.is_empty() {
+                "widget::container(widget::text(\"(no icons)\"))\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)"
+                    .to_string()
+            } else {
+                let rows = c
+                    .items
+                    .chunks(4)
+                    .enumerate()
+                    .map(|(row, chunk)| {
+                        let cells = chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(col, item)| {
+                                let i = row * 4 + col;
+                                let press = if c.enabled {
+                                    format!(
+                                        "\n                                        .on_press(Message::{variant}({i}))"
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                format!(
+                                    "if self.{field} == {i} {{ widget::button::standard({:?}) }} else {{ widget::button::text({:?}) }}{press}\n                                        \
+                                     .width(Length::Fill)\n                                        \
+                                     .into()",
+                                    format!("▦ {item}"),
+                                    format!("▦ {item}")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",\n                                    ");
+                        format!(
+                            "widget::row(vec![{cells}])\n                                \
+                             .spacing(4)\n                                \
+                             .into()"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",\n                            ");
+                format!(
+                    "widget::scrollable(\n                        \
+                     widget::column(vec![{rows}])\n                            \
+                     .spacing(4)\n                            \
+                     .width(Length::Fill),\n                    \
+                     )\n                    \
+                     .width(Length::Fill)\n                    \
+                     .height(Length::Fill)"
+                )
+            }
+        }
+        ControlKind::URLLabel => {
+            // Link-styled button; Click opens the URL
+            // externally (xdg-open, Online Help pattern)
+            // and fires the handler — see update().
+            let label = if c.text.trim().is_empty() {
+                c.url.clone()
+            } else {
+                c.text.clone()
+            };
+            let press = if c.enabled {
+                format!("\n                    .on_press(Message::{variant})")
+            } else {
+                String::new()
+            };
+            format!(
+                "widget::button::custom(widget::text({:?})\n                        \
+                 .class(cosmic::theme::Text::Color(cosmic::iced::Color::from_rgb(0.2431, 0.5333, 1.0))){suffix}){transparent}{press}\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)",
+                format!("{label} ↗"),
+                suffix = text_style_suffix(form, c),
+                transparent = transparent_button_class(
+                    "cosmic::iced::Color::from_rgb(0.2431, 0.5333, 1.0)"
+                )
+            )
+        }
+        ControlKind::LCDLabel => {
+            // Seven-segment-style readout: monospace,
+            // sized to the designed height, green on a
+            // dark container; the whole readout clicks.
+            let size = (c.h as f32 * 0.55).clamp(14.0, 48.0);
+            let press = if c.enabled {
+                format!("\n                    .on_press(Message::{variant})")
+            } else {
+                String::new()
+            };
+            format!(
+                "widget::button::custom(\n                        \
+                 widget::container(\n                            \
+                 widget::text({text})\n                                \
+                 .size({size:?})\n                                \
+                 .font(cosmic::iced::Font {{ family: cosmic::iced::font::Family::Monospace, ..cosmic::font::default() }})\n                                \
+                 .class(cosmic::theme::Text::Color(cosmic::iced::Color::from_rgb(0.4863, 0.9882, 0.5647))){suffix},\n                        \
+                 )\n                        \
+                 .padding([2, 8])\n                        \
+                 .width(Length::Fill)\n                        \
+                 .height(Length::Fill)\n                        \
+                 .class(cosmic::theme::Container::custom(|_| cosmic::iced::widget::container::Style {{ background: Some(cosmic::iced::Background::Color(cosmic::iced::Color::from_rgb(0.0863, 0.0863, 0.0863))), text_color: Some(cosmic::iced::Color::from_rgb(0.4863, 0.9882, 0.5647)), border: cosmic::iced::Border {{ color: cosmic::iced::Color::from_rgb(0.2, 0.2, 0.2), width: 1.0, radius: 4.0.into() }}, ..Default::default() }})),\n                    \
+                 ){transparent}{press}\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)",
+                suffix = text_style_suffix(form, c),
+                transparent = transparent_button_class(
+                    "cosmic::iced::Color::from_rgb(0.4863, 0.9882, 0.5647)"
+                )
+            )
+        }
+        ControlKind::ButtonBox => {
+            // Dialog button row, pushed to the end like
+            // a dialog footer; Click carries the index
+            // (the Toolbar pattern).
+            if c.items.is_empty() {
+                "widget::container(widget::text(\"(no buttons)\"))\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)"
+                    .to_string()
+            } else {
+                let buttons = c
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let press = if c.enabled {
+                            format!(
+                                "\n                            .on_press(Message::{variant}({i}))"
+                            )
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "widget::button::standard({item:?}){press}\n                            \
+                             .into()"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",\n                        ");
+                format!(
+                    "widget::row(vec![\n                        \
+                     widget::container(widget::text(\"\"))\n                            \
+                     .width(Length::Fill)\n                            \
+                     .into(),\n                        \
+                     {buttons},\n                    \
+                     ])\n                    \
+                     .spacing(6)\n                    \
+                     .align_y(cosmic::iced::Alignment::Center)\n                    \
+                     .width(Length::Fill)\n                    \
+                     .height(Length::Fill)"
+                )
+            }
+        }
     };
     let child_indices: Vec<usize> = children
         .get(&c.id)
@@ -3314,6 +4108,29 @@ fn gen_widget_expr(
             let layer = gen_child_layer(form, gen, children, child, emitted, c);
             pushes.push_str(&format!(
                 "                    if self.{field} == {page} {{ layers.push(\n{layer}                    ); }}\n"
+            ));
+        }
+        wrap_tooltip(
+            c,
+            format!(
+                "{{\n                    \
+                 let mut layers: Vec<Element<'_, Message>> = vec![{base}                    ];\n\
+                 {pushes}                    \
+                 stack(layers).width(Length::Fill).height(Length::Fill)\n                \
+                 }}"
+            ),
+        )
+    } else if c.kind == ControlKind::Expander {
+        // Children show only while expanded: build the
+        // stack conditionally on the toggle state, the
+        // same shape as Tabs page children. Arrangement
+        // flow is not applied here — children keep their
+        // designed offsets under the header.
+        let mut pushes = String::new();
+        for child in child_indices {
+            let layer = gen_child_layer(form, gen, children, child, emitted, c);
+            pushes.push_str(&format!(
+                "                    if self.{field} {{ layers.push(\n{layer}                    ); }}\n"
             ));
         }
         wrap_tooltip(
@@ -4265,6 +5082,49 @@ mod tests {
         let embedded_toolbar = form.add_control(ControlKind::Toolbar, 360, 430).id.clone();
         form.embed(&embedded_menu, &bar_panel, 0).unwrap();
         form.embed(&embedded_toolbar, &bar_panel, 0).unwrap();
+        // Gap batch 3: all ten kinds, an Expander child,
+        // and disabled copies of the stateful ones — the
+        // seam panel, picker popover, conditional stack
+        // and transparent-button classes must compile
+        // against the pinned libcosmic, not just parse.
+        let mut expander = String::new();
+        for (i, kind) in [
+            ControlKind::WebView,
+            ControlKind::FileView,
+            ControlKind::DirView,
+            ControlKind::FontChooser,
+            ControlKind::ColorChooser,
+            ControlKind::Expander,
+            ControlKind::IconView,
+            ControlKind::URLLabel,
+            ControlKind::LCDLabel,
+            ControlKind::ButtonBox,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = form
+                .add_control(*kind, 10 + (i as i32 % 3) * 210, 600 + (i as i32 / 3) * 60)
+                .id
+                .clone();
+            if *kind == ControlKind::Expander {
+                expander = id;
+            }
+        }
+        let expander_child = form.add_control(ControlKind::Button, 30, 730).id.clone();
+        form.embed(&expander_child, &expander, 0).unwrap();
+        for kind in [
+            ControlKind::WebView,
+            ControlKind::FontChooser,
+            ControlKind::ColorChooser,
+            ControlKind::Expander,
+            ControlKind::URLLabel,
+            ControlKind::LCDLabel,
+            ControlKind::ButtonBox,
+        ] {
+            let id = form.add_control(kind, 10, 900).id.clone();
+            form.control_mut(&id).unwrap().enabled = false;
+        }
         let program = form_to_rust_code(&form);
 
         let leaf = |id: &str, kind: WidgetKind| WidgetNode {
@@ -5829,5 +6689,145 @@ mod ui_codegen_tests {
             stubs.contains(&"combo_box1_change".to_string()),
             "{stubs:?}"
         );
+    }
+
+    #[test]
+    fn gap_batch3_cosmic_codegen() {
+        let mut form = Form::new("FMain", 1200, 800);
+        let mut expander = String::new();
+        for kind in [
+            ControlKind::WebView,
+            ControlKind::FileView,
+            ControlKind::DirView,
+            ControlKind::FontChooser,
+            ControlKind::ColorChooser,
+            ControlKind::Expander,
+            ControlKind::IconView,
+            ControlKind::URLLabel,
+            ControlKind::LCDLabel,
+            ControlKind::ButtonBox,
+        ] {
+            let id = form.add_control(kind, 10, 10).id.clone();
+            if kind == ControlKind::Expander {
+                expander = id;
+            }
+        }
+        // A child inside the Expander: emitted only
+        // while expanded (Tabs-style conditional stack).
+        let child = form.add_control(ControlKind::Button, 30, 60).id.clone();
+        form.embed(&child, &expander, 0).unwrap();
+        let code = form_to_rust_code(&form);
+        if let Err(err) = syn::parse_str::<syn::File>(&code) {
+            panic!("generated code does not parse: {err}\n{code}");
+        }
+        syn::parse_str::<syn::File>(&form_to_ui_module(&form)).expect("generated UI module parses");
+        for needle in [
+            // Handler signatures (default events).
+            "fn web_view1_load(value: &str)",
+            "fn file_view1_select(selected: usize)",
+            "fn dir_view1_select(selected: usize)",
+            "fn font_chooser1_change(value: &str)",
+            "fn color_chooser1_change(value: &str)",
+            "fn expander1_toggle(checked: bool)",
+            "fn icon_view1_select(selected: usize)",
+            "fn u_r_l_label1_click()",
+            "fn l_c_d_label1_click()",
+            "fn button_box1_click(selected: usize)",
+            // State fields + message variants.
+            "web_view1: String",
+            "file_view1: usize",
+            "expander1: bool",
+            "color_chooser1_picker: cosmic::widget::color_picker::ColorPickerModel",
+            "WebView1Load(String)",
+            "WebView1Address(String)",
+            "ColorChooser1Picker(cosmic::widget::color_picker::ColorPickerUpdate)",
+            "ColorChooser1Hex(String)",
+            "Expander1Toggle(bool)",
+            "ButtonBox1Click(usize)",
+            // WebView seam honesty + external open.
+            "Pluto embed seam",
+            "does not render the page",
+            "fn open_url(url: &str)",
+            "xdg-open",
+            "https://example.com",
+            // Chooser / view wiring.
+            "picker_button(Message::ColorChooser1Picker, None)",
+            "no native font picker yet (Stage 2)",
+            "readme.txt",
+            "Documents",
+            "▦ Home",
+            "Visit website ↗",
+            "12:00:00",
+            "\"OK\"",
+            // Expander child conditional on expanded.
+            "if self.expander1 { layers.push(",
+            "fn button1_click()",
+        ] {
+            assert!(code.contains(needle), "missing {needle}:\n{code}");
+        }
+        // Double-click stub shares the typed signature.
+        let web = form
+            .controls
+            .iter()
+            .find(|c| c.kind == ControlKind::WebView)
+            .unwrap();
+        assert!(
+            event_stub(web).contains("fn web_view1_load(value: &str)"),
+            "{}",
+            event_stub(web)
+        );
+        // UI-module stubs ride along for Run to insert.
+        let stubs: Vec<String> = form_handler_stubs(&form)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        for name in [
+            "web_view1_load",
+            "file_view1_select",
+            "font_chooser1_change",
+            "color_chooser1_change",
+            "expander1_toggle",
+            "button_box1_click",
+        ] {
+            assert!(stubs.contains(&name.to_string()), "{stubs:?}");
+        }
+        // Empty items + bad URL/colour: warned in the
+        // generated source, placeholders shown, still parses.
+        let mut bare = Form::new("FMain", 900, 600);
+        for kind in [
+            ControlKind::WebView,
+            ControlKind::FileView,
+            ControlKind::DirView,
+            ControlKind::IconView,
+            ControlKind::ButtonBox,
+            ControlKind::ColorChooser,
+        ] {
+            bare.add_control(kind, 10, 10);
+        }
+        for control in &mut bare.controls {
+            control.items.clear();
+            if control.kind == ControlKind::WebView {
+                control.url = "example.com".into();
+            }
+            if control.kind == ControlKind::ColorChooser {
+                control.color = "blue".into();
+                control.enabled = false;
+            }
+        }
+        let code = form_to_rust_code(&bare);
+        syn::parse_str::<syn::File>(&code).expect("bare program parses");
+        for needle in [
+            "// WARNING:",
+            // Bad-URL warning text from property_warnings.
+            "no http(s) scheme",
+            "(no files)",
+            "(no folders)",
+            "(no icons)",
+            "(no buttons)",
+            // Disabled ColorChooser: plain swatch path.
+            "widget::color_picker::color_button(",
+        ] {
+            assert!(code.contains(needle), "missing {needle}:\n{code}");
+        }
     }
 }

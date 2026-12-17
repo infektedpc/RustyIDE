@@ -2220,6 +2220,8 @@ pub enum Message {
     PropFormatChanged(String),
     PropRatioChanged(String),
     PropSplitVerticalToggled(bool),
+    // Gap batch 3: WebView / URLLabel URL.
+    PropUrlChanged(String),
     PropSwatchColor(String),
     // Tier 1 stage 3: Fg + colour swatches, form
     // properties (nothing selected), Events list.
@@ -3945,6 +3947,416 @@ fn paint_form_control(
                     color,
                     alignment::Horizontal::Left,
                 );
+            }
+        }
+        // Gap controls batch 3 (2026-12-16) Gambas-look
+        // paint, identity colours: softer purple active,
+        // greyed outline non-active.
+        ControlKind::WebView => {
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            // Address bar strip + Pluto seam note: the
+            // designer shows where the page will live,
+            // honestly labelled until Pluto embeds.
+            canvas_fill_rect(
+                frame,
+                x + 2.0,
+                y + 2.0,
+                (w - 4.0).max(0.0),
+                24.0,
+                hex_color(palette.hover),
+            );
+            canvas_bevel(
+                frame,
+                x + 2.0,
+                y + 2.0,
+                (w - 4.0).max(0.0),
+                24.0,
+                true,
+                palette,
+            );
+            if show_text {
+                canvas_text_font(
+                    frame,
+                    font,
+                    format!("◎ {}", c.url),
+                    x + 8.0,
+                    y + 14.0,
+                    small_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+                canvas_text_font(
+                    frame,
+                    font,
+                    "● Pluto WebView".to_string(),
+                    x + w / 2.0,
+                    y + h / 2.0 - text_size,
+                    text_size,
+                    hex_color("#CF7DFF"),
+                    alignment::Horizontal::Center,
+                );
+                canvas_text_font(
+                    frame,
+                    font,
+                    "embed seam — page renders at runtime".to_string(),
+                    x + w / 2.0,
+                    y + h / 2.0 + text_size,
+                    small_size,
+                    muted,
+                    alignment::Horizontal::Center,
+                );
+            }
+        }
+        ControlKind::FileView | ControlKind::DirView => {
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_fill_rect(
+                frame,
+                x + 2.0,
+                y + 2.0,
+                (w - 4.0).max(0.0),
+                20.0,
+                hex_color(palette.hover),
+            );
+            if show_text {
+                let glyph = if c.kind == ControlKind::DirView {
+                    "▸"
+                } else {
+                    "▤"
+                };
+                canvas_text_font(
+                    frame,
+                    font,
+                    format!("{glyph} {}", c.path),
+                    x + 8.0,
+                    y + 12.0,
+                    small_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+                for (i, item) in c.items.iter().enumerate() {
+                    let ry = y + 24.0 + i as f32 * 20.0;
+                    if ry + 16.0 > y + h {
+                        break;
+                    }
+                    if c.selected == i as i32 {
+                        canvas_fill_rect(
+                            frame,
+                            x + 4.0,
+                            ry,
+                            (w - 8.0).max(0.0),
+                            18.0,
+                            hex_color("#CF7DFF"),
+                        );
+                    }
+                    let color = if c.selected == i as i32 {
+                        hex_color("#161616")
+                    } else {
+                        fg
+                    };
+                    let icon = if c.kind == ControlKind::DirView {
+                        "▢"
+                    } else {
+                        "▤"
+                    };
+                    canvas_text_font(
+                        frame,
+                        font,
+                        format!("{icon} {item}"),
+                        x + 10.0,
+                        ry + 9.0,
+                        small_size,
+                        color,
+                        alignment::Horizontal::Left,
+                    );
+                }
+                if c.items.is_empty() {
+                    canvas_text_font(
+                        frame,
+                        font,
+                        "(no items)".to_string(),
+                        x + 10.0,
+                        y + 36.0,
+                        small_size,
+                        muted,
+                        alignment::Horizontal::Left,
+                    );
+                }
+            }
+        }
+        ControlKind::FontChooser => {
+            frame.fill(&rect, Fill::from(hex_color(palette.hover)));
+            canvas_bevel(frame, x, y, w, h, true, palette);
+            canvas_mini_button(
+                frame,
+                font,
+                "Aa",
+                x,
+                y,
+                w,
+                h,
+                scale,
+                palette,
+                hex_color("#CF7DFF"),
+            );
+            if show_text {
+                let label = if c.text.is_empty() {
+                    format!("{} {}", c.font_family, c.font_size)
+                } else {
+                    c.text.clone()
+                };
+                canvas_text_font(
+                    frame,
+                    font,
+                    label,
+                    x + 8.0,
+                    y + h / 2.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::ColorChooser => {
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_mini_button(frame, font, "◑", x, y, w, h, scale, palette, fg);
+            let swatch = (h - 10.0).clamp(8.0, 28.0).min(w);
+            canvas_fill_rect(
+                frame,
+                x + 6.0,
+                y + (h - swatch) / 2.0,
+                swatch,
+                swatch,
+                hex_color(&c.color),
+            );
+            canvas_bevel(
+                frame,
+                x + 6.0,
+                y + (h - swatch) / 2.0,
+                swatch,
+                swatch,
+                false,
+                palette,
+            );
+            if show_text {
+                canvas_text_font(
+                    frame,
+                    font,
+                    c.color.clone(),
+                    x + swatch + 14.0,
+                    y + h / 2.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::Expander => {
+            frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_fill_rect(
+                frame,
+                x + 2.0,
+                y + 2.0,
+                (w - 4.0).max(0.0),
+                24.0,
+                hex_color(palette.hover),
+            );
+            canvas_bevel(
+                frame,
+                x + 2.0,
+                y + 2.0,
+                (w - 4.0).max(0.0),
+                24.0,
+                true,
+                palette,
+            );
+            if show_text {
+                let arrow = if c.checked { "▾" } else { "▸" };
+                canvas_text_font(
+                    frame,
+                    font,
+                    format!("{arrow} {}", c.text),
+                    x + 8.0,
+                    y + 14.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+                if !c.checked {
+                    canvas_text_font(
+                        frame,
+                        font,
+                        "(collapsed)".to_string(),
+                        x + w / 2.0,
+                        y + h / 2.0 + 12.0,
+                        small_size,
+                        muted,
+                        alignment::Horizontal::Center,
+                    );
+                }
+            }
+        }
+        ControlKind::IconView => {
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            if show_text {
+                let cols = ((w / 76.0) as usize).max(1);
+                for (i, item) in c.items.iter().enumerate() {
+                    let cx = x + 8.0 + (i % cols) as f32 * 76.0;
+                    let cy = y + 8.0 + (i / cols) as f32 * 64.0;
+                    if cy + 56.0 > y + h {
+                        break;
+                    }
+                    if c.selected == i as i32 {
+                        canvas_fill_rect(frame, cx, cy, 68.0, 56.0, hex_color("#CF7DFF"));
+                    } else {
+                        canvas_stroke_rect(frame, cx, cy, 68.0, 56.0, hex_color("#5A5A5A"), 1.0);
+                    }
+                    let color = if c.selected == i as i32 {
+                        hex_color("#161616")
+                    } else {
+                        fg
+                    };
+                    canvas_text_font(
+                        frame,
+                        font,
+                        "▣".to_string(),
+                        cx + 34.0,
+                        cy + 20.0,
+                        text_size,
+                        color,
+                        alignment::Horizontal::Center,
+                    );
+                    canvas_text_font(
+                        frame,
+                        font,
+                        item.clone(),
+                        cx + 34.0,
+                        cy + 42.0,
+                        small_size,
+                        color,
+                        alignment::Horizontal::Center,
+                    );
+                }
+                if c.items.is_empty() {
+                    canvas_text_font(
+                        frame,
+                        font,
+                        "(no icons)".to_string(),
+                        x + 10.0,
+                        y + 20.0,
+                        small_size,
+                        muted,
+                        alignment::Horizontal::Left,
+                    );
+                }
+            }
+        }
+        ControlKind::URLLabel => {
+            if show_text {
+                let label = if c.text.is_empty() {
+                    c.url.clone()
+                } else {
+                    c.text.clone()
+                };
+                canvas_text_font(
+                    frame,
+                    font,
+                    format!("↗ {label}"),
+                    x + 4.0,
+                    y + h / 2.0,
+                    text_size,
+                    hex_color("#A1C0EB"),
+                    alignment::Horizontal::Left,
+                );
+                canvas_line(
+                    frame,
+                    x + 4.0,
+                    y + h / 2.0 + text_size * 0.7,
+                    x + w - 4.0,
+                    y + h / 2.0 + text_size * 0.7,
+                    hex_color("#A1C0EB"),
+                    1.0,
+                );
+            }
+        }
+        ControlKind::LCDLabel => {
+            frame.fill(&rect, Fill::from(hex_color("#161616")));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            if show_text {
+                canvas_text_font(
+                    frame,
+                    font,
+                    c.text.clone(),
+                    x + w / 2.0,
+                    y + h / 2.0,
+                    (text_size * 1.4).min(h * 0.7),
+                    hex_color("#CF7DFF"),
+                    alignment::Horizontal::Center,
+                );
+            }
+        }
+        ControlKind::ButtonBox => {
+            frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            if c.items.is_empty() {
+                if show_text {
+                    canvas_text_font(
+                        frame,
+                        font,
+                        "(no buttons)".to_string(),
+                        x + 8.0,
+                        y + h / 2.0,
+                        small_size,
+                        muted,
+                        alignment::Horizontal::Left,
+                    );
+                }
+            } else {
+                let seg_w = w / c.items.len() as f32;
+                for (i, item) in c.items.iter().enumerate() {
+                    let sx = x + i as f32 * seg_w;
+                    // First button = default action, softer
+                    // purple; the rest greyed outline.
+                    let fill = if i == 0 {
+                        hex_color("#CF7DFF")
+                    } else {
+                        hex_color(palette.hover)
+                    };
+                    canvas_fill_rect(
+                        frame,
+                        sx + 4.0,
+                        y + 5.0,
+                        (seg_w - 8.0).max(0.0),
+                        (h - 10.0).max(0.0),
+                        fill,
+                    );
+                    canvas_bevel(
+                        frame,
+                        sx + 4.0,
+                        y + 5.0,
+                        (seg_w - 8.0).max(0.0),
+                        (h - 10.0).max(0.0),
+                        true,
+                        palette,
+                    );
+                    if show_text {
+                        let color = if i == 0 { hex_color("#161616") } else { fg };
+                        canvas_text_font(
+                            frame,
+                            font,
+                            item.clone(),
+                            sx + seg_w / 2.0,
+                            y + h / 2.0,
+                            small_size,
+                            color,
+                            alignment::Horizontal::Center,
+                        );
+                    }
+                }
             }
         }
         ControlKind::Button => {
@@ -14839,6 +15251,7 @@ impl Application for App {
             | Message::PropFormatChanged(_)
             | Message::PropRatioChanged(_)
             | Message::PropSplitVerticalToggled(_)
+            | Message::PropUrlChanged(_)
             | Message::PropSwatchColor(_)
             | Message::PropFgChanged(_)
             | Message::PropSwatchBg(_)
@@ -18717,6 +19130,16 @@ impl Application for App {
                         None
                     }
                 });
+                Task::none()
+            }
+            Message::PropUrlChanged(v) => {
+                if self.selected_control.is_some() {
+                    self.prop_edit_begin("url");
+                }
+                if let Some(c) = self.selected_control_mut() {
+                    c.url = v;
+                    self.form_dirty = true;
+                }
                 Task::none()
             }
             Message::PropPlaceholderChanged(v) => {
@@ -27673,6 +28096,53 @@ impl App {
                         "Paint surface: Bg is the surface colour. Generated COSMIC/GTK/Qt paint the frame and fire Draw on click; tok-ui has no paint primitive yet (warned).",
                     ).into());
                 }
+                if matches!(c.kind, ControlKind::WebView | ControlKind::URLLabel) {
+                    items.push(self.prop_field(
+                        "URL",
+                        c.url != defaults.url,
+                        "https://example.com",
+                        c.url.clone(),
+                        Message::PropUrlChanged,
+                    ));
+                    items.push(widget::text(if c.kind == ControlKind::WebView {
+                        "Pluto flagship: COSMIC generates the embed seam (address bar + Load handler, warned in code) until Pluto's web view embeds; GTK/Qt/tok-ui have no WebView mapping yet and placeholder-warn."
+                    } else {
+                        "Text is the link caption; URL is the target. Generated COSMIC/GTK/Qt open it as a link; tok-ui shows a label (warned)."
+                    }).into());
+                }
+                if matches!(c.kind, ControlKind::FileView | ControlKind::DirView) {
+                    items.push(self.prop_field(
+                        "Folder path",
+                        c.path != defaults.path,
+                        ".",
+                        c.path.clone(),
+                        Message::PropPathChanged,
+                    ));
+                    items.push(widget::text(
+                        "Items below are the authored entries shown at design time; Select receives the index, re-click fires Activate in generated code where wired.",
+                    ).into());
+                }
+                if c.kind == ControlKind::FontChooser {
+                    items.push(widget::text(
+                        "Text is the button caption; Font family/size below are the starting font. GTK/Qt generate native font dialogs; COSMIC/tok-ui limits are warned on Generate.",
+                    ).into());
+                }
+                if c.kind == ControlKind::IconView {
+                    items.push(
+                        widget::text("Items are icon labels in a grid; Select receives the index.")
+                            .into(),
+                    );
+                }
+                if c.kind == ControlKind::ButtonBox {
+                    items.push(widget::text(
+                        "Items are the dialog buttons left to right; first is the default (softer purple). Click receives the index.",
+                    ).into());
+                }
+                if c.kind == ControlKind::LCDLabel {
+                    items.push(widget::text(
+                        "Seven-segment style readout: Text is shown large in softer purple on near-black.",
+                    ).into());
+                }
                 if c.kind == ControlKind::Spring {
                     items.push(widget::text(
                         "Spacer: inside an HBox/VBox (or arranged Panel/Frame) it absorbs the leftover space and pushes siblings apart.",
@@ -27709,12 +28179,19 @@ impl App {
                         Message::PropSelectedChanged,
                     ));
                 }
-                if matches!(c.kind, ControlKind::CheckBox | ControlKind::Toggler) {
+                if matches!(
+                    c.kind,
+                    ControlKind::CheckBox | ControlKind::Toggler | ControlKind::Expander
+                ) {
                     items.push(
                         widget::row(vec![
-                            widget::text("Checked")
-                                .font(self.bold_if(c.checked != defaults.checked))
-                                .into(),
+                            widget::text(if c.kind == ControlKind::Expander {
+                                "Expanded"
+                            } else {
+                                "Checked"
+                            })
+                            .font(self.bold_if(c.checked != defaults.checked))
+                            .into(),
                             widget::checkbox(c.checked)
                                 .on_toggle(Message::PropCheckedToggled)
                                 .into(),
@@ -27787,7 +28264,7 @@ impl App {
                     items.push(self.prop_field(label, changed, "0", value, msg));
                 }
                 items.push(self.caps_head("Appearance"));
-                if c.kind == ControlKind::ColorButton {
+                if matches!(c.kind, ControlKind::ColorButton | ControlKind::ColorChooser) {
                     items.extend(self.colour_editor(
                         ColourField::ControlColor,
                         "Colour #",
@@ -30287,7 +30764,7 @@ mod tests {
         ));
         assert_eq!(app.designer_toolkit(), Toolkit::Gtk);
         assert_eq!(app.designer_toolkit().badge_label(), "GTK");
-        assert_eq!(app.designer_toolkit().supported_kinds().len(), 36);
+        assert_eq!(app.designer_toolkit().supported_kinds().len(), 45);
         // Toggle default off, fresh open resets it.
         assert!(!app.all_tools_show_unsupported);
         let _ = app.update(Message::OpenAllTools);
@@ -30327,7 +30804,7 @@ mod tests {
         let _ = app.update(Message::ProjectToolkitSelected(Toolkit::Qt));
         app.project_properties_save();
         assert_eq!(app.designer_toolkit(), Toolkit::Qt);
-        assert_eq!(app.designer_toolkit().supported_kinds().len(), 39);
+        assert_eq!(app.designer_toolkit().supported_kinds().len(), 48);
         // DateBox unsupported on Qt: armed tool disarmed.
         assert_eq!(app.toolbox_pending, None);
         assert!(logged(&app, "GUI toolkit switched GTK -> Qt"));
@@ -34753,6 +35230,46 @@ mod tests {
         assert_eq!(app.selected_control().unwrap().ratio, 0.95);
         let _ = app.update(Message::PropSplitVerticalToggled(true));
         assert!(app.selected_control().unwrap().split_vertical);
+        build_frame(&mut tree, app.properties_view(260.0));
+    }
+
+    #[test]
+    fn gap_batch3_property_edits_and_panel_builds() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 1000, 700));
+        app.designer_active = DesignerActive::Form(0);
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        for kind in [
+            ControlKind::WebView,
+            ControlKind::FileView,
+            ControlKind::DirView,
+            ControlKind::FontChooser,
+            ControlKind::ColorChooser,
+            ControlKind::Expander,
+            ControlKind::IconView,
+            ControlKind::URLLabel,
+            ControlKind::LCDLabel,
+            ControlKind::ButtonBox,
+        ] {
+            let _ = app.update(Message::CanvasPlace(kind, 100.0, 80.0));
+            build_frame(&mut tree, app.properties_view(260.0));
+        }
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 10);
+        let web_id = app
+            .form
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .find(|c| c.kind == ControlKind::WebView)
+            .unwrap()
+            .id
+            .clone();
+        app.set_selection(Some(web_id));
+        let _ = app.update(Message::PropUrlChanged("https://example.org".into()));
+        assert_eq!(app.selected_control().unwrap().url, "https://example.org");
+        let _ = app.update(Message::FormUndo);
+        assert_eq!(app.selected_control().unwrap().url, "https://example.com");
         build_frame(&mut tree, app.properties_view(260.0));
     }
 }
