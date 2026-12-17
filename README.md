@@ -1,6 +1,6 @@
 # RustyIDE
 
-A Gambas-style **visual Rust IDE**, written in Rust with [libcosmic](https://github.com/pop-os/libcosmic) (Wayland + X11, forced client-side decorations). v1. Opens as two windows: the main window and the form designer in its own separate window — no docked designer, no redock/pop-in; closing the designer leaves the IDE running and the Designer button / Design rail icon / View > Open Designer relaunches it (Erin, 2026-12-15, Pluto colours). Tabs in both windows are only as wide as their text + icon and never stretch to fill their bar.
+A Gambas-style **visual Rust IDE**, written in Rust with [libcosmic](https://github.com/pop-os/libcosmic) (Wayland + X11, forced client-side decorations). v1. One window (Erin, 2026-12-17, Gambas shape): Explorer narrow left, typed tabs across the top — `FMain.form` designer pane (integrated toolbox categories+search+two-across grid, canvas, Properties), `FMain.class` code pane full width with toolbox/Properties hidden; handlers live in `src/f_main.rs` (old projects: `src/main.rs` presents as .class). Tabs content-sized, Firefox overflow, blue outline selected.
 
 Gambas is a visual BASIC IDE: a project browser, a form designer with a
 toolbox and properties panel, a code editor, and a bottom panel with console,

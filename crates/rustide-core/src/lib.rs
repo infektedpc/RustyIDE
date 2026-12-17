@@ -13,6 +13,7 @@ pub mod db;
 pub mod explorer;
 pub mod flex_preview;
 pub mod form;
+pub mod form_class;
 pub mod git;
 pub mod highlight;
 pub mod history;

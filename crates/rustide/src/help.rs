@@ -49,17 +49,17 @@ pub struct HelpSection {
 /// manual is online (see module docs).
 pub const KEY_POINTS: &[HelpSection] = &[
     HelpSection {
-        title: "Two windows",
+        title: "One window",
         points: &[
-            "Main window: Explorer + code. Designer: its own separate window — no dock, no redock.",
-            "Closed the designer? Designer button (header), Design rail icon, or View > Open Designer relaunches/raises it.",
+            "One window: Explorer left, typed tabs across the top — FMain.form designer pane, FMain.class code pane.",
+            "Designer button / Design rail / View > Open Designer opens the .form tab. Under code, toolbox + properties hide.",
             "Tabs are only as wide as their text; + sits right after the last tab.",
         ],
     },
     HelpSection {
         title: "Designer",
         points: &[
-            "Toolbox left (twelve most common, two across): click a control, then click the canvas to place it. All Tools… opens the project toolkit's controls, grouped + searchable.",
+            "Toolbox left in designer pane: categories + search + two-across grid, grouped, hover for description. Click a control, then click canvas.",
             "Toolkit is automatic from the project (badge in designer title bar): GTK = just GTK tools (45), Qt = 48, COSMIC = all 50, TOK-UI = 37 (tok-ui primitives; WebView/FontChooser/ColorChooser among those with none yet). Show unsupported reveals greyed kinds with reasons. Switch in Project Properties.",
             "Drag to move, handles to resize; snap to grid + controls with alignment guides. Ctrl-click multi-selects, arrows nudge.",
             "Double-click a control to jump to its event handler in code (stub inserted if missing).",

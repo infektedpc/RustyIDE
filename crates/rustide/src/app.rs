@@ -73,6 +73,7 @@ use rustide_core::form::{
     visible_tree_rows, Arrangement, BorderStyle, Control, ControlKind, DropOutcome, EffectiveFont,
     Form, SelectionMode,
 };
+use rustide_core::form_class;
 use rustide_core::git::{
     self, BlameLine, Branch, CommitInfo, DiffFile, DiffLineKind, FileStat, GitError, GitSnapshot,
     GitStatus, Remote, StashEntry,
@@ -656,6 +657,27 @@ type TabOverflow = (bool, bool, fn(i32) -> Message);
 pub enum DesignerActive {
     Form(usize),
     Flex,
+}
+
+/// One typed tab in the single window (Erin, 2026-12-17,
+/// Gambas shape): `.form` designer pane, `.class` code pane,
+/// plain file, Flex. Toolbox+Properties show only for
+/// Form/Flex; code/file tabs get the full width.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceTab {
+    Form(PathBuf),
+    Class(PathBuf),
+    File(PathBuf),
+    Flex,
+}
+
+impl WorkspaceTab {
+    pub fn is_designer(&self) -> bool {
+        matches!(self, WorkspaceTab::Form(_) | WorkspaceTab::Flex)
+    }
+    pub fn toolbox_visible(&self) -> bool {
+        self.is_designer()
+    }
 }
 
 /// What the designer "+" menu creates (Erin, 2026-12-13):
@@ -1613,6 +1635,7 @@ fn valid_form_stem(stem: &str) -> bool {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // legacy window messages kept reusable
 pub enum Message {
     Poll,
     IcedEvent(window::Id, Box<cosmic::iced::Event>),
@@ -1870,6 +1893,8 @@ pub enum Message {
     // closing it never quits the IDE. Picking a tool arms
     // placement in the designer and closes this window.
     OpenAllTools,
+    ToolboxCategorySelected(Option<String>),
+    OpenFormClass(PathBuf),
     AllToolsWindowOpened(window::Id),
     AllToolsSearchChanged(String),
     /// Show unsupported (greyed, not placeable) tools too.
@@ -5886,6 +5911,8 @@ pub struct App {
     /// just the project toolkit's tools, Erin 2026-12-16).
     all_tools_show_unsupported: bool,
     designer_form_tabs: Vec<PathBuf>,
+    active_tab: WorkspaceTab,
+    toolbox_category: Option<String>,
     designer_active: DesignerActive,
     /// The designer "+" add menu (New window form / New
     /// dialog form) is open. One bool, whichever host shows
@@ -9172,6 +9199,94 @@ impl App {
     fn show_code_pane(&mut self) {
         self.sidebar = Sidebar::Explorer;
         self.designer_focused = false;
+        if self.active_tab.is_designer() {
+            if let Some(path) = self.editor_path.clone() {
+                self.active_tab = self.tab_for_code_path(&path);
+            }
+        }
+    }
+
+    fn tab_for_code_path(&self, path: &std::path::Path) -> WorkspaceTab {
+        let is_class = self.project.as_ref().is_some_and(|project| {
+            form_class::is_class_path(&project.path, &self.designer_form_tabs, path)
+        });
+        if is_class {
+            WorkspaceTab::Class(path.to_path_buf())
+        } else {
+            WorkspaceTab::File(path.to_path_buf())
+        }
+    }
+
+    fn show_designer_pane(&mut self) {
+        self.sidebar = Sidebar::Explorer;
+        self.explorer_collapsed = false;
+        self.designer_focused = true;
+        match self.designer_active {
+            DesignerActive::Form(i) => {
+                if let Some(path) = self.designer_form_tabs.get(i).cloned() {
+                    self.active_tab = WorkspaceTab::Form(path);
+                }
+            }
+            DesignerActive::Flex => self.active_tab = WorkspaceTab::Flex,
+        }
+    }
+
+    /// Open/raise the FMain.form tab (Designer button).
+    fn open_designer_tab(&mut self) {
+        if let Some(path) = self
+            .form_path
+            .clone()
+            .or_else(|| self.designer_form_tabs.first().cloned())
+        {
+            self.load_form(&path);
+            if !self.active_tab.is_designer() {
+                // Form file unreadable: still show designer
+                // pane (load_form logged why).
+                if let Some(i) = self.designer_form_tabs.iter().position(|p| p == &path) {
+                    self.designer_active = DesignerActive::Form(i);
+                }
+                self.active_tab = WorkspaceTab::Form(path);
+                self.designer_focused = true;
+                self.sidebar = Sidebar::Explorer;
+            }
+        } else {
+            self.designer_active = DesignerActive::Flex;
+            self.show_designer_pane();
+        }
+    }
+
+    /// Open a form's `.class` pane, creating/wiring the class
+    /// file for new-shape projects; old projects open main.rs.
+    fn open_form_class(&mut self, form_path: &std::path::Path) {
+        let Some(project) = self.project.clone() else {
+            self.log("No project open — .class handlers live in the project.");
+            self.show_code_pane();
+            return;
+        };
+        // TokUi handlers are tok-js, not a Rust class file.
+        if project.kind == ProjectKind::TokUi {
+            let js = project.path.join("fmain.js");
+            if js.exists() {
+                self.load_code_file(&js);
+                self.show_code_pane();
+            } else {
+                self.log("No fmain.js yet — Generate creates tok-js handlers.");
+            }
+            return;
+        }
+        match form_class::ensure_class_file(&project.path, form_path) {
+            Ok((class, notes)) => {
+                for note in notes {
+                    self.log(note);
+                }
+                self.refresh_tree();
+                self.load_code_file(&class);
+                self.active_tab = WorkspaceTab::Class(class);
+                self.sidebar = Sidebar::Explorer;
+                self.designer_focused = false;
+            }
+            Err(e) => self.log(e),
+        }
     }
 
     /// Tab fit budgets (Erin, 2026-12-15): estimated room
@@ -9244,6 +9359,7 @@ impl App {
     /// must never quit the IDE (the main window keeps the
     /// default, which exits on close); it can be relaunched
     /// from the main window (Erin, 2026-12-15).
+    #[allow(dead_code)] // reusable if windows return; one-window since 2026-12-17
     fn designer_window_settings() -> window::Settings {
         window::Settings {
             size: Size::new(1100.0, 750.0),
@@ -9262,15 +9378,11 @@ impl App {
     /// an accidental close reopens with the same form/state,
     /// which lives in `self`, not in the window.
     fn ensure_designer_window(&mut self) -> Task<Message> {
-        if let Some(id) = self.designer_window {
-            self.designer_focused = true;
-            return window::gain_focus(id);
-        }
+        // One window (Erin, 2026-12-17): Designer button
+        // opens/raises the .form tab; no separate window.
         self.designer_add_menu_open = false;
-        let (id, spawn) = window::open(Self::designer_window_settings());
-        self.designer_window = Some(id);
-        self.designer_focused = true;
-        spawn.map(|id| cosmic::Action::App(Message::DesignerWindowOpened(id)))
+        self.open_designer_tab();
+        Task::none()
     }
 
     /// The designer window was closed (title-bar × or WM
@@ -9281,10 +9393,6 @@ impl App {
         self.designer_window = None;
         self.designer_focused = false;
         self.designer_add_menu_open = false;
-        self.log(
-            "Designer closed. Relaunch it with the Designer button, \
-             the Design rail icon, or View > Open Designer.",
-        );
     }
 
     /// Settings for the All Tools window: big enough for
@@ -9292,6 +9400,7 @@ impl App {
     /// (no tabs to put in a title bar, unlike the designer).
     /// `exit_on_close_request` false like the designer:
     /// closing All Tools must never quit the IDE.
+    #[allow(dead_code)] // reusable if windows return; one-window since 2026-12-17
     fn all_tools_window_settings() -> window::Settings {
         window::Settings {
             size: Size::new(760.0, 640.0),
@@ -9307,14 +9416,10 @@ impl App {
     /// full grouped list shows; raising keeps the filter
     /// the user was typing. The search box takes focus.
     fn ensure_all_tools_window(&mut self) -> Task<Message> {
-        if let Some(id) = self.all_tools_window {
-            return window::gain_focus(id);
-        }
-        self.all_tools_search.clear();
-        self.all_tools_show_unsupported = false;
-        let (id, spawn) = window::open(Self::all_tools_window_settings());
-        self.all_tools_window = Some(id);
-        spawn.map(|id| cosmic::Action::App(Message::AllToolsWindowOpened(id)))
+        // Integrated toolbox: show the designer pane and
+        // focus its search; no All Tools window.
+        self.open_designer_tab();
+        cosmic::iced::widget::operation::focus(WidgetId::new(ALL_TOOLS_SEARCH_ID))
     }
 
     /// The All Tools window was closed (its Close button,
@@ -9415,9 +9520,18 @@ impl App {
         match form.to_json() {
             Ok(json) => match fs::write(&path, json) {
                 Ok(()) => {
+                    // Form+class pair: create/wire class file,
+                    // open its tab beside the form, show form.
+                    if let Ok((class, notes)) = form_class::ensure_class_file(&project.path, &path)
+                    {
+                        for note in notes {
+                            self.log(note);
+                        }
+                        if !self.open_files.contains(&class) {
+                            self.open_files.push(class);
+                        }
+                    }
                     self.refresh_tree();
-                    // Load into the designer window — creating
-                    // a form never docks the designer.
                     self.load_form(&path);
                     self.log(format!("Created form {}", path.display()));
                 }
@@ -9471,6 +9585,8 @@ impl App {
         if !self.open_files.contains(&path) {
             self.open_files.push(path.clone());
         }
+        self.active_tab = WorkspaceTab::File(path.to_path_buf());
+        self.designer_focused = false;
         // Tell rust-analyzer about the new buffer, if it is
         // running, so completions/diagnostics cover it without
         // a restart. (An unsaved file has no disk copy, so the
@@ -9586,6 +9702,8 @@ impl App {
         self.file_texts.clear();
         self.designer_form_tabs.clear();
         self.designer_active = DesignerActive::Flex;
+        self.active_tab = WorkspaceTab::Flex;
+        self.toolbox_category = None;
         // Stage A: Flex opens on a real project .form.ron
         // (main_form preferred), sample only when none exists.
         self.flex_preview = false;
@@ -9600,15 +9718,6 @@ impl App {
         self.form_path = None;
         self.form_dirty = false;
         self.clear_selection();
-        // Open the first form, if any.
-        let form_file = self
-            .tree
-            .iter()
-            .find(|p| p.extension().map(|e| e == "json").unwrap_or(false))
-            .cloned();
-        if let Some(f) = form_file {
-            self.load_form(&f);
-        }
         // Open src/main.rs (or lib.rs) in the code editor.
         let code = [
             path.join("src").join("main.rs"),
@@ -9621,6 +9730,15 @@ impl App {
         } else {
             self.editor = EditorContent::new();
             self.editor_path = None;
+        }
+        // Open the first form last so FMain.form is the startup pane; main.rs/FMain.class tab stays beside it.
+        let form_file = self
+            .tree
+            .iter()
+            .find(|p| p.extension().map(|e| e == "json").unwrap_or(false))
+            .cloned();
+        if let Some(f) = form_file {
+            self.load_form(&f);
         }
         self.rescan_tasks();
         self.log(format!("Opened project {}", path.display()));
@@ -9676,6 +9794,9 @@ impl App {
                         .position(|p| p == path)
                         .unwrap_or(0);
                     self.designer_active = DesignerActive::Form(idx);
+                    self.active_tab = WorkspaceTab::Form(path.clone());
+                    self.designer_focused = true;
+                    self.sidebar = Sidebar::Explorer;
                     self.designer_tab_scroll = scroll_to_tab(
                         self.designer_tab_scroll,
                         &self.designer_tab_widths(),
@@ -9694,6 +9815,8 @@ impl App {
         // Already the active tab: nothing to swap (jump callers
         // move the cursor themselves afterwards).
         if self.editor_path.as_ref() == Some(path) {
+            self.active_tab = self.tab_for_code_path(path);
+            self.designer_focused = false;
             return;
         }
         // Keep the newly active tab reachable in the title
@@ -9718,6 +9841,8 @@ impl App {
             self.editor = EditorContent::with_text(&text);
             self.editor_path = Some(path.clone());
             self.editor_dirty = dirty;
+            self.active_tab = self.tab_for_code_path(path);
+            self.designer_focused = false;
             self.rescan_tasks();
             self.recompute_outline();
             self.log(format!("Opened {}", path.display()));
@@ -9731,6 +9856,8 @@ impl App {
                 if !self.open_files.contains(path) {
                     self.open_files.push(path.clone());
                 }
+                self.active_tab = self.tab_for_code_path(path);
+                self.designer_focused = false;
                 self.rescan_tasks();
                 self.recompute_outline();
                 self.log(format!("Opened {}", path.display()));
@@ -10512,8 +10639,9 @@ impl App {
         // window (separate window, Erin 2026-12-15), routed
         // by window id — typing in the main window can never
         // delete a control or undo a form edit.
-        let in_designer = Some(id) == self.designer_window;
-        let in_all_tools = Some(id) == self.all_tools_window;
+        let _ = id;
+        let in_designer = self.active_tab.is_designer() && !self.whole_centre_active();
+        let in_all_tools = false;
         let dialog_open = self.show_settings_dialog
             || self.show_new_dialog
             || self.show_quit_dialog
@@ -10556,9 +10684,10 @@ impl App {
             // Designer header button / Design rail icon.
             keyboard::Key::Named(keyboard::key::Named::F12) if !dialog_open => {
                 if in_designer {
-                    self.show_code_pane();
-                    if let Some(main_id) = self.core.main_window_id() {
-                        return window::gain_focus(main_id);
+                    if let Some(form) = self.form_path.clone() {
+                        self.open_form_class(&form);
+                    } else {
+                        self.show_code_pane();
                     }
                 } else if self.code_pane_visible() && self.editor_path.is_some() {
                     return self.update(Message::LspDefinition);
@@ -12282,7 +12411,21 @@ impl App {
         project_path: &std::path::Path,
         form: &Form,
     ) -> bool {
-        let main_path = project_path.join("src").join("main.rs");
+        let form_path = project_path
+            .join("forms")
+            .join(format!("{}.form.json", form.name));
+        let main_path = match form_class::ensure_class_file(project_path, &form_path) {
+            Ok((class, notes)) => {
+                for note in notes {
+                    self.log(note);
+                }
+                class
+            }
+            Err(e) => {
+                self.log(e);
+                return false;
+            }
+        };
         let mut text = match std::fs::read_to_string(&main_path) {
             Ok(t) => t,
             Err(e) => {
@@ -12300,7 +12443,7 @@ impl App {
                 text = updated;
                 changed = true;
                 self.log(format!(
-                    "Added event stub {fn_name}() to src/main.rs (new control or menu item in the form)."
+                    "Added event stub {fn_name}() to .class file (new control or menu item in the form)."
                 ));
             }
         }
@@ -13622,21 +13765,39 @@ impl App {
             self.log("No project open — handler stubs live in the project's src/main.rs.");
             return;
         };
-        let main_path = project.main_rs_path();
+        // Stub lives in the form's .class file (created +
+        // wired for new shape; old projects: main.rs).
+        let form_path = self
+            .form_path
+            .clone()
+            .unwrap_or_else(|| project.path.join("forms/FMain.form.json"));
+        let main_path = match form_class::ensure_class_file(&project.path, &form_path) {
+            Ok((class, notes)) => {
+                for note in notes {
+                    self.log(note);
+                }
+                class
+            }
+            Err(e) => {
+                self.log(e);
+                return;
+            }
+        };
         if self.editor_path.as_deref() != Some(main_path.as_path()) {
             if main_path.exists() {
                 self.load_code_file(&main_path);
             } else {
-                self.log("No src/main.rs to put the event stub in.");
+                self.log("No .class file to put the event stub in.");
                 return;
             }
         }
+        self.active_tab = WorkspaceTab::Class(main_path.clone());
         let (text, inserted) =
             codegen::insert_stub_if_missing(&self.editor.text(), &stub, &fn_name);
         if inserted {
             self.editor = EditorContent::with_text(&text);
             self.editor_dirty = true;
-            self.log(format!("Added event stub {fn_name}() to src/main.rs"));
+            self.log(format!("Added event stub {fn_name}() to .class file"));
         }
         self.show_code_pane();
         // Move the cursor to the stub.
@@ -13657,13 +13818,27 @@ impl App {
     fn handler_exists(&self, fn_name: &str) -> bool {
         let needle = format!("fn {fn_name}(");
         if let Some(project) = &self.project {
-            let main_path = project.main_rs_path();
-            if self.editor_path.as_deref() == Some(main_path.as_path()) {
-                return self.editor.text().contains(&needle);
+            let form_path = self
+                .form_path
+                .clone()
+                .unwrap_or_else(|| project.path.join("forms/FMain.form.json"));
+            for candidate in [
+                form_class::class_path(&project.path, &form_path),
+                project.main_rs_path(),
+            ] {
+                if self.editor_path.as_deref() == Some(candidate.as_path()) {
+                    if self.editor.text().contains(&needle) {
+                        return true;
+                    }
+                    continue;
+                }
+                if let Ok(text) = fs::read_to_string(&candidate) {
+                    if text.contains(&needle) {
+                        return true;
+                    }
+                }
             }
-            if let Ok(text) = fs::read_to_string(&main_path) {
-                return text.contains(&needle);
-            }
+            return false;
         }
         self.editor.text().contains(&needle)
     }
@@ -14888,6 +15063,8 @@ impl Application for App {
             main_window_width: 1280.0,
             designer_window_width: 1100.0,
             designer_form_tabs: Vec::new(),
+            active_tab: WorkspaceTab::Flex,
+            toolbox_category: None,
             designer_active: DesignerActive::Flex,
             designer_add_menu_open: false,
             file_add_menu_open: false,
@@ -15110,7 +15287,7 @@ impl Application for App {
         // designer always launches. Closing it later leaves
         // the IDE running; Designer button / Design rail /
         // View > Open Designer relaunches it.
-        let designer_task = app.ensure_designer_window();
+        let designer_task = Task::none(); // one window: FMain.form pane at startup
         let tasks = vec![
             {
                 set_font_choice(app.settings.font_choice);
@@ -15173,7 +15350,7 @@ impl Application for App {
         // (Erin, 2026-12-15 — no redock): pressed (standard)
         // while that window is open, plain text while it is
         // closed, same pressed language as the code tabs.
-        let designer_showing = self.designer_window.is_some();
+        let designer_showing = self.active_tab.is_designer();
         let mut items: Vec<Element<'_, Message>> = Self::header_end_items()
             .into_iter()
             .map(|(label, message)| {
@@ -16520,7 +16697,7 @@ impl Application for App {
                     // (relaunching it if it was closed — never
                     // docking it into the main window).
                     self.load_form(&path);
-                    self.ensure_designer_window()
+                    Task::none()
                 } else {
                     self.load_code_file(&path);
                     self.show_code_pane();
@@ -16735,6 +16912,7 @@ impl Application for App {
                     }
                     DesignerActive::Flex => {
                         self.designer_active = DesignerActive::Flex;
+                        self.active_tab = WorkspaceTab::Flex;
                         let idx = self.designer_form_tabs.len();
                         self.designer_tab_scroll = scroll_to_tab(
                             self.designer_tab_scroll,
@@ -16810,6 +16988,14 @@ impl Application for App {
             // search, pick-to-arm, close. Never duplicates,
             // never quits the IDE.
             Message::OpenAllTools => self.ensure_all_tools_window(),
+            Message::ToolboxCategorySelected(category) => {
+                self.toolbox_category = category;
+                Task::none()
+            }
+            Message::OpenFormClass(form_path) => {
+                self.open_form_class(&form_path);
+                Task::none()
+            }
             Message::AllToolsWindowOpened(id) => {
                 if self.all_tools_window == Some(id) {
                     // Title + search focus once the window
@@ -16863,22 +17049,13 @@ impl Application for App {
                     "Placing {} — click the form canvas to place it, or drag a rectangle to size it. Esc disarms.",
                     kind.label()
                 ));
-                let close = match self.all_tools_window {
-                    Some(id) => {
-                        self.all_tools_closed();
-                        window::close(id)
-                    }
-                    None => Task::none(),
-                };
-                Task::batch(vec![close, self.ensure_designer_window()])
+                self.show_designer_pane();
+                Task::none()
             }
-            Message::AllToolsCloseRequested => match self.all_tools_window {
-                Some(id) => {
-                    self.all_tools_closed();
-                    window::close(id)
-                }
-                None => Task::none(),
-            },
+            Message::AllToolsCloseRequested => {
+                self.all_tools_closed();
+                Task::none()
+            }
             Message::FileTabSelected(path) => {
                 // Code tabs live in the main title bar: picking
                 // one brings the code pane forward (the
@@ -20302,7 +20479,7 @@ impl Application for App {
             rail_button(
                 "design",
                 Message::OpenDesigner,
-                self.designer_window.is_some(),
+                self.active_tab.is_designer(),
                 None,
             ),
             // Same Run/Stop toggle as the header button: play
@@ -20411,8 +20588,12 @@ impl Application for App {
         if !self.explorer_collapsed {
             row_items.push(self.explorer_view());
         }
-        let centre_items: Vec<Element<'_, Message>> =
-            vec![self.code_tabs_strip(), self.code_view()];
+        let centre_body: Element<'_, Message> = if self.active_tab.toolbox_visible() {
+            self.designer_pane_view()
+        } else {
+            self.code_view()
+        };
+        let centre_items: Vec<Element<'_, Message>> = vec![self.code_tabs_strip(), centre_body];
         let centre = widget::column(centre_items)
             .spacing(0)
             .padding(0)
@@ -20460,14 +20641,10 @@ impl Application for App {
     /// does not apply here, so without the container the window
     /// would render transparent (same trap as rv64-emu-gui's
     /// display window).
-    fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
-        if Some(id) == self.designer_window {
-            self.designer_view()
-        } else if Some(id) == self.all_tools_window {
-            self.all_tools_view()
-        } else {
-            widget::text("Unknown window").into()
-        }
+    fn view_window(&self, _id: window::Id) -> Element<'_, Self::Message> {
+        // One window (Erin, 2026-12-17): no designer/All
+        // Tools windows are ever spawned.
+        widget::text("Unknown window").into()
     }
 }
 
@@ -21001,6 +21178,78 @@ impl App {
                 .width(Length::Fill)
                 .into(),
             );
+        }
+        // Paired .form/.class entries (Erin, 2026-12-17):
+        // FMain.form opens designer pane, FMain.class code.
+        let form_paths: Vec<PathBuf> = self
+            .tree
+            .iter()
+            .filter(|p| form_class::is_form_path(p))
+            .cloned()
+            .collect();
+        if !form_paths.is_empty() {
+            items.push(
+                widget::container(self.caps_head("Forms"))
+                    .padding([8, 12, 2, 12])
+                    .width(Length::Fill)
+                    .into(),
+            );
+            for form_path in &form_paths {
+                for (label, glyph, message, active) in [
+                    (
+                        form_class::form_label(form_path),
+                        "▦",
+                        Message::TreeFileClicked(form_path.clone()),
+                        self.active_tab == WorkspaceTab::Form(form_path.clone()),
+                    ),
+                    (
+                        form_class::class_label(form_path),
+                        "</>",
+                        Message::OpenFormClass(form_path.clone()),
+                        matches!(&self.active_tab, WorkspaceTab::Class(_))
+                            && self.project.as_ref().is_some_and(|project| {
+                                self.editor_path.as_ref().is_some_and(|editor| {
+                                    form_class::resolve_class_path(&project.path, form_path)
+                                        == *editor
+                                        || form_class::class_path(&project.path, form_path)
+                                            == *editor
+                                })
+                            }),
+                    ),
+                ] {
+                    items.push(
+                        widget::container(
+                            widget::button::custom(
+                                widget::row(vec![
+                                    widget::text(glyph)
+                                        .size(11)
+                                        .class(cosmic::theme::Text::Color(hex_color(
+                                            palette.accent_text,
+                                        )))
+                                        .into(),
+                                    widget::text(label).size(13).into(),
+                                ])
+                                .spacing(8)
+                                .align_y(cosmic::iced::Alignment::Center),
+                            )
+                            .class(cosmic::theme::Button::Text)
+                            .padding([4, 8])
+                            .on_press(message)
+                            .width(Length::Fill),
+                        )
+                        .padding([0, 4, 0, 12])
+                        .width(Length::Fill)
+                        .class(cosmic::theme::Container::custom(move |_theme| {
+                            if active {
+                                tint_style(palette, palette.accent, 0.16, 8.0)
+                            } else {
+                                cosmic::iced::widget::container::Style::default()
+                            }
+                        }))
+                        .into(),
+                    );
+                }
+            }
         }
         // The recursive tree.
         let rows = explorer::flatten_visible(
@@ -25238,47 +25487,91 @@ impl App {
     /// (Settings toggle), not as its own row. The Explorer
     /// always lists every file too.
     fn code_tabs_strip(&self) -> Element<'_, Message> {
+        // Unified typed tabs (Erin, 2026-12-17): FMain.form,
+        // FMain.class, Flex, plain files — content-sized,
+        // Firefox overflow, blue outline selected (pill_tab).
         let palette = self.palette();
-        let active_idx = self
-            .editor_path
-            .as_ref()
-            .and_then(|active| self.open_files.iter().position(|p| p == active));
-        let _ = active_idx;
-        let widths = self.main_tab_widths();
-        // Budget minus "+" (and the arrows when overflowing).
+        struct Entry {
+            label: String,
+            glyph: &'static str,
+            active: bool,
+            dirty: bool,
+            message: Message,
+            close: Option<PathBuf>,
+        }
+        let mut entries: Vec<Entry> = Vec::new();
+        for (i, path) in self.designer_form_tabs.iter().enumerate() {
+            entries.push(Entry {
+                label: form_class::form_label(path),
+                glyph: "▦",
+                active: self.active_tab == WorkspaceTab::Form(path.clone()),
+                dirty: self.form_dirty && self.form_path.as_ref() == Some(path),
+                message: Message::DesignerTabSelected(DesignerActive::Form(i)),
+                close: None,
+            });
+        }
+        entries.push(Entry {
+            label: "Flex".to_string(),
+            glyph: "▦",
+            active: self.active_tab == WorkspaceTab::Flex,
+            dirty: self.flex_codegen_dirty,
+            message: Message::DesignerTabSelected(DesignerActive::Flex),
+            close: None,
+        });
+        for path in &self.open_files {
+            let is_editor = Some(path) == self.editor_path.as_ref();
+            let dirty = if is_editor {
+                self.editor_dirty
+            } else {
+                self.file_texts.get(path).map(|(_, d)| *d).unwrap_or(false)
+            };
+            let label = form_class::code_tab_label(
+                self.project.as_ref().map(|p| p.path.as_path()),
+                &self.designer_form_tabs,
+                path,
+            );
+            let glyph = if label.ends_with(".class") { "</>" } else { "" };
+            entries.push(Entry {
+                active: !self.active_tab.is_designer() && is_editor,
+                label,
+                glyph,
+                dirty,
+                message: Message::FileTabSelected(path.clone()),
+                close: Some(path.clone()),
+            });
+        }
+        let widths: Vec<f32> = entries
+            .iter()
+            .map(|e| {
+                est_tab_width(
+                    truncate_middle(&e.label, 20).chars().count(),
+                    e.glyph.len(),
+                    e.close.is_some(),
+                )
+            })
+            .collect();
         let budget = self.main_tab_budget() - 40.0;
         let overflow = widths.iter().sum::<f32>() > budget;
         let tab_budget = if overflow { budget - 56.0 } else { budget };
         let (start, end, can_left, can_right) =
             tab_window(&widths, tab_budget, self.main_tab_scroll);
         let mut tabs: Vec<Element<'_, Message>> = Vec::new();
-        for i in start..end {
-            let path = &self.open_files[i];
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            let active = Some(path) == self.editor_path.as_ref();
-            let dirty = if active {
-                self.editor_dirty
-            } else {
-                self.file_texts.get(path).map(|(_, d)| *d).unwrap_or(false)
-            };
-            let ext = path
-                .extension()
-                .map(|e| e.to_string_lossy().into_owned())
-                .unwrap_or_default();
+        for entry in entries.into_iter().skip(start).take(end - start) {
             let mut tab_items: Vec<Element<'_, Message>> = Vec::new();
-            if !ext.is_empty() {
+            if !entry.glyph.is_empty() {
                 tab_items.push(
-                    widget::text(ext)
+                    widget::text(entry.glyph)
                         .size(11)
                         .class(cosmic::theme::Text::Color(hex_color(palette.accent_text)))
                         .into(),
                 );
             }
-            tab_items.push(widget::text(truncate_middle(&name, 20)).size(13).into());
-            if dirty {
+            tab_items.push(
+                widget::text(truncate_middle(&entry.label, 20))
+                    .size(13)
+                    .into(),
+            );
+            if entry.dirty {
                 tab_items.push(
                     widget::text("●")
                         .size(9)
@@ -25286,10 +25579,10 @@ impl App {
                         .into(),
                 );
             }
-            let close = if active {
+            let close = if entry.active {
                 None
             } else {
-                Some(
+                entry.close.map(|path| {
                     widget::button::custom(
                         widget::text("×")
                             .size(12)
@@ -25297,23 +25590,29 @@ impl App {
                     )
                     .class(cosmic::theme::Button::Text)
                     .padding([2, 5])
-                    .on_press(Message::FileTabClosed(path.clone()))
-                    .into(),
-                )
+                    .on_press(Message::FileTabClosed(path))
+                    .into()
+                })
             };
-            tabs.push(self.pill_tab(
-                tab_items,
-                active,
-                Message::FileTabSelected(path.clone()),
-                close,
-            ));
+            tabs.push(self.pill_tab(tab_items, entry.active, entry.message, close));
         }
+        // "+" creates a form+class pair or a code file.
         let add = self.add_menu(
             "file-add-menu",
             self.file_add_menu_open,
             Message::ToggleFileAddMenu,
             Message::CloseFileAddMenu,
             vec![
+                (
+                    "▦",
+                    "New window form + class",
+                    Message::DesignerNewForm(NewFormKind::Window),
+                ),
+                (
+                    "▭",
+                    "New dialog form + class",
+                    Message::DesignerNewForm(NewFormKind::Dialog),
+                ),
                 (
                     "rs",
                     "New Rust file",
@@ -25335,12 +25634,15 @@ impl App {
                 Message::MainTabScroll as fn(i32) -> Message,
             )),
         );
-        // Spacer + breadcrumb slots always present (empty
-        // label when breadcrumbs are off): toggling the
-        // setting must not change the strip's tree shape
-        // (stateless-state diff trap, 2026-12-13 lesson).
-        let breadcrumb = if self.settings.show_breadcrumbs {
+        let breadcrumb = if self.settings.show_breadcrumbs && !self.active_tab.is_designer() {
             truncate_middle(&self.breadcrumb_label(), 48)
+        } else if self.active_tab.is_designer() {
+            let toolkit = self.designer_toolkit();
+            if toolkit.identity_accent().is_some() {
+                format!("● {}", toolkit.badge_label())
+            } else {
+                toolkit.badge_label().to_string()
+            }
         } else {
             String::new()
         };
@@ -25676,6 +25978,7 @@ impl App {
     /// dialog form menu. The same pill style as the main
     /// window's code tabs. Clicking a form tab loads that
     /// form (canvas, Properties, count and sync follow).
+    #[allow(dead_code)] // reusable if windows return; one-window since 2026-12-17
     fn designer_tab_bar(&self) -> Element<'_, Message> {
         let palette = self.palette();
         let glyph = |palette: ThemePalette| {
@@ -25760,6 +26063,7 @@ impl App {
     /// in button. Dragging the row moves the window,
     /// double-click toggles maximise. The WM/taskbar title
     /// stays "RustyIDE — Designer" (`DesignerWindowOpened`).
+    #[allow(dead_code)] // reusable if windows return; one-window since 2026-12-17
     fn designer_header(&self) -> Element<'_, Message> {
         let palette = self.palette();
         // Toolkit badge (Erin, 2026-12-16): the form's
@@ -25885,10 +26189,9 @@ impl App {
     /// right, designer status bar. Fixed sides + Fill
     /// centre, same v4 rule as the main window, so maximise
     /// -> un-maximise cannot overlap the panels.
-    fn designer_view(&self) -> Element<'_, Message> {
+    fn designer_pane_view(&self) -> Element<'_, Message> {
         let flex_active = self.designer_active == DesignerActive::Flex;
         let (left_width, right_width) = (SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
-        let tab_row = self.designer_header();
         let body = self.designer_body();
         // Designer status bar: control count + sync state.
         let (count_label, sync_label) = if flex_active {
@@ -26067,8 +26370,7 @@ impl App {
         // rv64-emu-gui's display window). The header is the
         // title bar itself — no in-content tab row, divider
         // or second heading under it (Erin, 2026-12-13).
-        let mut column_items: Vec<Element<'_, Message>> = vec![tab_row];
-        column_items.push(body);
+        let mut column_items: Vec<Element<'_, Message>> = vec![body];
         if self.settings.show_status_bar {
             column_items.push(status.into());
         }
@@ -26187,15 +26489,23 @@ impl App {
     /// Absolute mode only — the flex canvas has no
     /// placement, so it gets the schema picker instead.
     fn toolbox_view(&self, width: f32) -> Element<'_, Message> {
+        // Integrated toolbox (Erin, 2026-12-17, Gambas
+        // approach): categories + search + scrollable
+        // two-across grid in the designer pane; no All
+        // Tools window. Toolkit filter/badge/show-
+        // unsupported kept; hover tooltip = description.
         let palette = self.palette();
         let toolkit = self.designer_toolkit();
-        let common = toolkit.common_kinds();
-        let mut items: Vec<Element<'_, Message>> =
-            vec![widget::container(self.caps_head("Toolbox"))
+        let groups = toolkit::all_tools_for_toolkit(
+            toolkit,
+            &self.all_tools_search,
+            self.all_tools_show_unsupported,
+        );
+        let mut items: Vec<Element<'_, Message>> = vec![
+            widget::container(self.caps_head("Toolbox"))
                 .padding([10, 10, 4, 10])
                 .width(Length::Fill)
-                .into()];
-        items.push(
+                .into(),
             widget::text(format!(
                 "{} tools — just this toolkit's, to lessen the mess.",
                 toolkit.badge_label()
@@ -26203,42 +26513,48 @@ impl App {
             .size(11)
             .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
             .into(),
-        );
-        for (first, second) in toolbox_pairs(&common) {
-            let kinds = [Some(first), second];
-            let mut cells: Vec<Element<'_, Message>> = kinds
-                .iter()
-                .flatten()
-                .map(|kind| {
-                    let label = if self.toolbox_pending == Some(*kind) {
-                        format!("{} {} ✓", kind.glyph(), kind.label())
-                    } else {
-                        format!("{} {}", kind.glyph(), kind.label())
-                    };
-                    widget::button::custom(nowrap_text(label).size(12))
-                        .class(cosmic::theme::Button::Standard)
-                        .padding([5, 6])
-                        .width(Length::FillPortion(1))
-                        .on_press(Message::ToolboxSelected(*kind))
-                        .into()
-                })
-                .collect();
-            if cells.len() == 1 {
-                // Odd last item: keep its column width,
-                // blank space beside it.
-                cells.push(widget::Space::new().width(Length::FillPortion(1)).into());
-            }
-            items.push(widget::row(cells).spacing(4).width(Length::Fill).into());
-        }
-        // Every control, grouped + searchable (Erin,
-        // 2026-12-16). Suggested style so it reads as the
-        // way to the full zoo, not another tool.
-        items.push(
-            widget::button::suggested(format!("All Tools… ({})", toolkit.supported_kinds().len()))
-                .padding([7, 6])
+            widget::text_input("Search tools…", self.all_tools_search.as_str())
+                .id(WidgetId::new(ALL_TOOLS_SEARCH_ID))
+                .on_input(Message::AllToolsSearchChanged)
                 .width(Length::Fill)
-                .on_press(Message::OpenAllTools)
                 .into(),
+        ];
+        // Category chips: All + each group.
+        let mut chips: Vec<Element<'_, Message>> = Vec::new();
+        let chip = |label: String, active: bool, message: Message| -> Element<'_, Message> {
+            widget::button::custom(nowrap_text(label).size(11))
+                .class(if active {
+                    cosmic::theme::Button::Suggested
+                } else {
+                    cosmic::theme::Button::Standard
+                })
+                .padding([3, 7])
+                .on_press(message)
+                .into()
+        };
+        chips.push(chip(
+            "All".to_string(),
+            self.toolbox_category.is_none(),
+            Message::ToolboxCategorySelected(None),
+        ));
+        for (group, _) in &groups {
+            chips.push(chip(
+                group.to_string(),
+                self.toolbox_category.as_deref() == Some(*group),
+                Message::ToolboxCategorySelected(Some(group.to_string())),
+            ));
+        }
+        items.push(widget::row(chips).spacing(4).width(Length::Fill).into());
+        items.push(
+            widget::row(vec![
+                widget::checkbox(self.all_tools_show_unsupported)
+                    .on_toggle(Message::AllToolsShowUnsupportedToggled)
+                    .into(),
+                widget::text("Show unsupported").size(12).into(),
+            ])
+            .spacing(6)
+            .align_y(cosmic::iced::Alignment::Center)
+            .into(),
         );
         if let Some(kind) = self.toolbox_pending {
             items.push(
@@ -26249,6 +26565,82 @@ impl App {
                 .size(12)
                 .into(),
             );
+        }
+        if groups.is_empty() {
+            items.push(
+                widget::text(format!(
+                    "No {} tools match “{}”.",
+                    toolkit.badge_label(),
+                    self.all_tools_search.trim()
+                ))
+                .size(12)
+                .into(),
+            );
+        }
+        for (group, rows) in groups {
+            if self.toolbox_category.as_deref().is_some_and(|c| c != group) {
+                continue;
+            }
+            items.push(
+                widget::container(self.caps_head(group))
+                    .padding([10, 2, 2, 2])
+                    .width(Length::Fill)
+                    .into(),
+            );
+            for pair in rows.chunks(2) {
+                let mut cells: Vec<Element<'_, Message>> = Vec::new();
+                for row in pair {
+                    let kind = row.kind;
+                    if row.supported {
+                        let label = if self.toolbox_pending == Some(kind) {
+                            format!("{} {} ✓", kind.glyph(), kind.label())
+                        } else {
+                            format!("{} {}", kind.glyph(), kind.label())
+                        };
+                        let button = widget::button::custom(nowrap_text(label).size(12))
+                            .class(cosmic::theme::Button::Standard)
+                            .padding([5, 6])
+                            .width(Length::FillPortion(1))
+                            .on_press(Message::ToolboxSelected(kind));
+                        cells.push(
+                            widget::tooltip(
+                                button,
+                                widget::text(kind.description()).size(12),
+                                widget::tooltip::Position::Right,
+                            )
+                            .into(),
+                        );
+                    } else {
+                        let reason = toolkit
+                            .unsupported_reason(kind)
+                            .unwrap_or_else(|| "unsupported".to_string());
+                        cells.push(
+                            widget::tooltip(
+                                widget::container(
+                                    nowrap_text(format!("{} {}", kind.glyph(), kind.label()))
+                                        .size(12)
+                                        .class(cosmic::theme::Text::Color(hex_color(
+                                            palette.muted_text,
+                                        ))),
+                                )
+                                .padding([5, 6])
+                                .width(Length::FillPortion(1)),
+                                widget::text(format!(
+                                    "Not supported by {}: {reason}",
+                                    toolkit.badge_label()
+                                ))
+                                .size(12),
+                                widget::tooltip::Position::Right,
+                            )
+                            .into(),
+                        );
+                    }
+                }
+                if cells.len() == 1 {
+                    cells.push(widget::Space::new().width(Length::FillPortion(1)).into());
+                }
+                items.push(widget::row(cells).spacing(4).width(Length::Fill).into());
+            }
         }
         widget::container(
             widget::scrollable(
@@ -26279,6 +26671,7 @@ impl App {
     /// arming. Paints its own background like the
     /// designer window (the main-window template does not
     /// apply here).
+    #[allow(dead_code)] // reusable if windows return; one-window since 2026-12-17
     fn all_tools_view(&self) -> Element<'_, Message> {
         let palette = self.palette();
         // Toolkit-filtered (Erin, 2026-12-16): just the
@@ -29861,6 +30254,7 @@ fn centred_row<'a>(
     .into()
 }
 
+#[allow(dead_code)]
 fn toolbox_pairs<T: Copy>(items: &[T]) -> Vec<(T, Option<T>)> {
     items
         .chunks(2)
@@ -30461,6 +30855,8 @@ mod tests {
             main_window_width: 1280.0,
             designer_window_width: 1100.0,
             designer_form_tabs: Vec::new(),
+            active_tab: WorkspaceTab::Flex,
+            toolbox_category: None,
             designer_active: DesignerActive::Flex,
             designer_add_menu_open: false,
             file_add_menu_open: false,
@@ -30680,161 +31076,70 @@ mod tests {
 
     #[test]
     fn designer_window_closed_clears_only_matching_id() {
+        // Legacy close messages are no-ops in one window.
         let mut app = test_app();
-        let id = window::Id::unique();
-        app.designer_window = Some(id);
-        app.explorer_collapsed = false;
-        // A close for another window is ignored.
         let _ = app.update(Message::DesignerWindowClosed(window::Id::unique()));
-        assert_eq!(app.designer_window, Some(id));
-        // WM close on the designer window: it stays closed
-        // (never docks into the main window, never quits),
-        // id cleared so it can be relaunched, Explorer state
-        // untouched, code pane still showing in main.
-        let _ = app.update(Message::DesignerWindowClosed(id));
         assert_eq!(app.designer_window, None);
-        assert!(app.code_pane_visible());
-        assert!(!app.explorer_collapsed);
-        // Relaunch from the main window reopens it.
         let _ = app.update(Message::OpenDesigner);
-        assert!(app.designer_window.is_some());
-        assert_ne!(app.designer_window, Some(id));
+        assert!(app.active_tab.is_designer());
+        assert_eq!(app.designer_window, None);
     }
 
     #[test]
     fn window_resize_tracked_per_window_id() {
-        // Two windows: a main-window Resized must never
-        // overwrite designer width and vice versa.
+        // One window: resize updates main width (tab budget).
         let mut app = test_app();
-        let _ = app.ensure_designer_window();
-        let designer = app.designer_window.unwrap();
-        let main = window::Id::unique();
-        let resized = |id, w| {
-            Message::IcedEvent(
-                id,
-                Box::new(cosmic::iced::Event::Window(window::Event::Resized(
-                    Size::new(w, 800.0),
-                ))),
-            )
-        };
-        let _ = app.update(resized(main, 1600.0));
-        assert_eq!(app.main_window_width, 1600.0);
-        assert_eq!(
-            app.designer_window_width, 1100.0,
-            "main resize untouched designer"
-        );
-        let _ = app.update(resized(designer, 1920.0));
-        assert_eq!(app.designer_window_width, 1920.0);
-        assert_eq!(app.main_window_width, 1600.0);
-        // Un-maximise back to opening size.
-        let _ = app.update(resized(designer, 1100.0));
-        assert_eq!(app.designer_window_width, 1100.0);
-        // Opened carries real size too.
         let _ = app.update(Message::IcedEvent(
-            designer,
-            Box::new(cosmic::iced::Event::Window(window::Event::Opened {
-                position: None,
-                size: Size::new(1100.0, 750.0),
-            })),
+            window::Id::unique(),
+            Box::new(cosmic::iced::Event::Window(window::Event::Resized(
+                Size::new(1600.0, 800.0),
+            ))),
         ));
-        assert_eq!(app.designer_window_width, 1100.0);
+        assert_eq!(app.main_window_width, 1600.0);
     }
 
     #[test]
     fn ensure_designer_window_opens_once() {
         let mut app = test_app();
+        let _ = app.ensure_designer_window();
+        assert!(app.active_tab.is_designer());
         assert_eq!(app.designer_window, None);
         assert!(!app.explorer_collapsed);
-        let _ = app.ensure_designer_window();
-        assert!(app.designer_window.is_some());
-        // Opening never touches Explorer state; the main
-        // window shows the code pane meanwhile.
-        assert!(!app.explorer_collapsed);
-        assert!(app.code_pane_visible());
-        // Already open: raise, never a duplicate window.
-        let id = app.designer_window;
-        let _ = app.ensure_designer_window();
-        assert_eq!(app.designer_window, id);
         let _ = app.update(Message::OpenDesigner);
-        assert_eq!(app.designer_window, id);
+        assert!(app.active_tab.is_designer());
     }
 
     #[test]
     fn all_tools_window_open_raise_close_no_duplicates() {
-        // Erin, 2026-12-16: All Tools is a separate window
-        // like the designer — relaunch/raise, no duplicates,
-        // closing never quits (state only here; the window
-        // settings carry exit_on_close_request: false).
+        // Integrated toolbox: OpenAllTools shows designer
+        // pane + search, never spawns a window.
         let mut app = test_app();
-        assert_eq!(app.all_tools_window, None);
         let _ = app.update(Message::OpenAllTools);
-        let id = app.all_tools_window.expect("All Tools window id");
-        // Already open: raise, same id, filter kept.
+        assert_eq!(app.all_tools_window, None);
+        assert!(app.active_tab.is_designer());
         let _ = app.update(Message::AllToolsSearchChanged("timer".to_string()));
         let _ = app.update(Message::OpenAllTools);
-        assert_eq!(app.all_tools_window, Some(id));
         assert_eq!(app.all_tools_search, "timer");
-        // Esc in the All Tools window closes it (routed by
-        // window id), clearing id + search.
-        let _ = app.handle_key(
-            id,
-            keyboard::Key::Named(keyboard::key::Named::Escape),
-            keyboard::Modifiers::default(),
-        );
-        assert_eq!(app.all_tools_window, None);
-        assert!(app.all_tools_search.is_empty());
-        // Reopen fresh: new id, empty search (full list).
-        let _ = app.update(Message::OpenAllTools);
-        let id2 = app.all_tools_window.expect("reopened id");
-        assert_ne!(id2, id);
-        assert!(app.all_tools_search.is_empty());
-        // WM close routed by id; a stale/foreign close is
-        // ignored and never touches the designer.
-        let _ = app.ensure_designer_window();
-        let designer = app.designer_window;
-        let _ = app.update(Message::DesignerWindowClosed(window::Id::unique()));
-        assert_eq!(app.all_tools_window, Some(id2));
-        assert_eq!(app.designer_window, designer);
-        let _ = app.update(Message::DesignerWindowClosed(id2));
-        assert_eq!(app.all_tools_window, None);
-        assert_eq!(app.designer_window, designer);
-        // Close button path, then close again: no-op.
-        let _ = app.update(Message::OpenAllTools);
-        assert!(app.all_tools_window.is_some());
-        let _ = app.update(Message::AllToolsCloseRequested);
-        assert_eq!(app.all_tools_window, None);
         let _ = app.update(Message::AllToolsCloseRequested);
         assert_eq!(app.all_tools_window, None);
     }
 
     #[test]
     fn all_tools_pick_arms_placement_and_closes() {
-        // Erin, 2026-12-16: clicking a tool in All Tools
-        // arms placement in the designer (same pending
-        // state as a side Toolbox click) and closes the
-        // window; the designer is raised/opened.
         let mut app = test_app();
         app.form = Some(Form::new("FMain", 640, 480));
+        app.designer_form_tabs = vec![PathBuf::from("/tmp/forms/FMain.form.json")];
         app.designer_active = DesignerActive::Form(0);
         let _ = app.update(Message::OpenAllTools);
-        assert!(app.all_tools_window.is_some());
-        assert_eq!(app.designer_window, None);
-        // Timer is not on the side panel — the whole point
-        // of All Tools.
+        assert_eq!(app.all_tools_window, None);
         assert!(!ControlKind::COMMON.contains(&ControlKind::Timer));
         let _ = app.update(Message::AllToolsSelected(ControlKind::Timer));
         assert_eq!(app.toolbox_pending, Some(ControlKind::Timer));
-        assert_eq!(app.all_tools_window, None);
-        assert!(app.designer_window.is_some(), "designer raised");
-        assert!(app.form.as_ref().unwrap().controls.is_empty());
+        assert!(app.active_tab.is_designer());
         assert!(logged(&app, "Placing Timer"));
-        // A stale side click must not turn the pick into a
-        // double-click centre insert: last-click cleared.
         assert!(app.toolbox_last_click.is_none());
-        // Esc in the designer still disarms.
-        let designer = app.designer_window.unwrap();
         let _ = app.handle_key(
-            designer,
+            window::Id::unique(),
             keyboard::Key::Named(keyboard::key::Named::Escape),
             keyboard::Modifiers::default(),
         );
@@ -30882,7 +31187,7 @@ mod tests {
         // window stays open.
         let _ = app.update(Message::AllToolsSelected(ControlKind::FileChooser));
         assert_eq!(app.toolbox_pending, None);
-        assert!(app.all_tools_window.is_some());
+        assert_eq!(app.all_tools_window, None);
         assert!(logged(&app, "not placeable in a GTK project"));
         let _ = app.update(Message::AllToolsCloseRequested);
         assert!(!app.all_tools_show_unsupported);
@@ -30920,89 +31225,58 @@ mod tests {
     }
 
     #[test]
-    fn designer_separate_window_close_and_relaunch() {
-        // Erin, 2026-12-15: designer in its own separate
-        // window at launch, NO redock/pop-in. Closing it
-        // leaves the IDE running with the code pane in the
-        // main window; Open Designer relaunches it with the
-        // same form/state. Explorer form clicks open/raise
-        // it too. (init() calls ensure_designer_window at
-        // launch; test_app starts closed so the transitions
-        // are observable.)
-        let dir = std::env::temp_dir().join(format!(
-            "rustide-test-designer-window-{}",
-            std::process::id()
-        ));
+    fn one_window_form_class_panes() {
+        // Erin, 2026-12-17: one window, FMain.form designer
+        // pane (toolbox visible), FMain.class code pane
+        // (toolbox hidden), no separate windows spawned.
+        let dir =
+            std::env::temp_dir().join(format!("rustide-test-one-window-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("forms")).unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let form_path = dir.join("forms").join("FMain.form.json");
         std::fs::write(&form_path, Form::new("FMain", 640, 480).to_json().unwrap()).unwrap();
-        let code_path = dir.join("src").join("main.rs");
-        std::fs::write(&code_path, "fn main() {}\n").unwrap();
-
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "mod f_main;
+pub use f_main::*;
+fn main() {}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/f_main.rs"),
+            "pub fn button1_click() {}
+",
+        )
+        .unwrap();
         let mut app = test_app();
-        // Launch state: main window is the code window.
-        assert!(app.code_pane_visible());
-        assert!(app.editor_visible());
-        assert!(!app.explorer_collapsed);
-        // Open Designer (header/rail/View menu): separate
-        // window, code pane stays in the main window.
-        let _ = app.update(Message::OpenDesigner);
-        let id = app.designer_window.expect("designer window id");
-        assert!(app.code_pane_visible());
-        assert!(!app.explorer_collapsed);
-        // Explorer form click loads the form into the same
-        // window — no duplicate, no dock.
+        app.project = Some(Project::new("demo", ProjectKind::Graphical, dir.clone()));
+        app.tree = vec![form_path.clone()];
+        // Explorer FMain.form -> designer pane + toolbox.
         let _ = app.update(Message::TreeFileClicked(form_path.clone()));
-        assert_eq!(app.form_path.as_ref(), Some(&form_path));
-        assert_eq!(app.designer_window, Some(id));
-        // Title-bar code tab / Explorer code click: main
-        // window code pane, designer window untouched.
-        let _ = app.update(Message::FileTabSelected(code_path.clone()));
-        assert!(app.code_pane_visible());
-        assert_eq!(app.designer_window, Some(id));
-        let _ = app.update(Message::TreeFileClicked(code_path.clone()));
-        assert!(app.code_pane_visible());
-        assert_eq!(app.designer_window, Some(id));
-        // Whole-centre panel covers the main pane; collapsing
-        // it returns the code pane. Designer untouched.
-        let _ = app.update(Message::RailGit);
-        assert!(app.whole_centre_active());
-        assert!(!app.code_pane_visible());
-        let _ = app.update(Message::RailGit);
-        assert!(app.code_pane_visible());
-        assert_eq!(app.designer_window, Some(id));
-        // Files rail expands/collapses only the Explorer
-        // (it was collapsed with the Git panel above).
-        let _ = app.update(Message::RailFiles);
-        assert!(!app.explorer_collapsed);
-        assert_eq!(app.designer_window, Some(id));
-        let _ = app.update(Message::RailFiles);
-        assert!(app.explorer_collapsed);
-        let _ = app.update(Message::RailFiles);
-        assert!(!app.explorer_collapsed);
-        // Close the designer (WM ×): stays closed, IDE keeps
-        // running, form/state retained for relaunch.
-        let _ = app.update(Message::DesignerWindowClosed(id));
+        assert_eq!(app.active_tab, WorkspaceTab::Form(form_path.clone()));
+        assert!(app.active_tab.toolbox_visible());
         assert_eq!(app.designer_window, None);
-        assert!(app.code_pane_visible());
-        assert_eq!(app.form_path.as_ref(), Some(&form_path));
-        // Stale close events are no-ops.
-        let _ = app.update(Message::DesignerWindowClosed(id));
-        assert_eq!(app.designer_window, None);
-        // Relaunch: new window, same form loaded.
+        assert_eq!(app.all_tools_window, None);
+        // Explorer FMain.class -> code pane, toolbox gone.
+        let _ = app.update(Message::OpenFormClass(form_path.clone()));
+        assert_eq!(
+            app.active_tab,
+            WorkspaceTab::Class(dir.join("src/f_main.rs"))
+        );
+        assert!(!app.active_tab.toolbox_visible());
+        assert_eq!(app.editor_path.as_ref(), Some(&dir.join("src/f_main.rs")));
+        // Designer button raises .form tab again.
         let _ = app.update(Message::OpenDesigner);
-        let id2 = app.designer_window.expect("relaunched designer id");
-        assert_ne!(id2, id);
-        assert_eq!(app.form_path.as_ref(), Some(&form_path));
-        assert!(app.form.is_some());
-        // Explorer form click while closed also relaunches.
-        let _ = app.update(Message::DesignerWindowClosed(id2));
-        assert_eq!(app.designer_window, None);
-        let _ = app.update(Message::TreeFileClicked(form_path.clone()));
-        assert!(app.designer_window.is_some());
-        assert_eq!(app.form_path.as_ref(), Some(&form_path));
+        assert_eq!(app.active_tab, WorkspaceTab::Form(form_path.clone()));
+        // All Tools = integrated toolbox search focus, no window.
+        let _ = app.update(Message::OpenAllTools);
+        assert_eq!(app.all_tools_window, None);
+        assert!(app.active_tab.is_designer());
+        // Category filter state.
+        let _ = app.update(Message::ToolboxCategorySelected(Some("Basic".into())));
+        assert_eq!(app.toolbox_category.as_deref(), Some("Basic"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -31011,12 +31285,12 @@ mod tests {
         let mut app = test_app();
         app.form = Some(sample_form());
         app.designer_active = DesignerActive::Form(0);
+        app.active_tab = WorkspaceTab::File(PathBuf::from("/tmp/main.rs"));
         let designer_id = window::Id::unique();
-        app.designer_window = Some(designer_id);
         let button_id = app.form.as_ref().unwrap().controls[0].id.clone();
         app.selected_control = Some(button_id.clone());
         assert!(!app.designer_focused);
-        // Delete from the main window must not touch the form.
+        // Delete in code pane must not touch the form.
         let _ = app.handle_key(
             window::Id::unique(),
             keyboard::Key::Named(keyboard::key::Named::Delete),
@@ -31025,6 +31299,7 @@ mod tests {
         assert_eq!(app.form.as_ref().unwrap().controls.len(), 2);
         // A designer interaction focuses it; Delete in the
         // designer window deletes the selected control.
+        app.active_tab = WorkspaceTab::Form(PathBuf::from("/tmp/forms/FMain.form.json"));
         let _ = app.update(Message::CanvasSelect(Some(button_id)));
         assert!(app.designer_focused);
         let _ = app.handle_key(
@@ -32511,8 +32786,11 @@ mod tests {
         app.form = Some(Form::new("FMain", 640, 480));
         app.designer_active = DesignerActive::Form(0);
         app.designer_focused = true;
+        app.active_tab = WorkspaceTab::Form(PathBuf::from("/tmp/forms/FMain.form.json"));
+        app.designer_form_tabs = vec![PathBuf::from("/tmp/forms/FMain.form.json")];
+        app.form_path = Some(PathBuf::from("/tmp/forms/FMain.form.json"));
+        app.editor_path = Some(PathBuf::from("/tmp/src/f_main.rs"));
         let id = window::Id::unique();
-        app.designer_window = Some(id);
         let none = keyboard::Modifiers::empty();
         let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::F4), none);
         assert!(!app.settings.show_properties);
@@ -32524,17 +32802,15 @@ mod tests {
         // raised, designer stays open); F12 in main with no
         // file open -> back to the designer (raise, same
         // window, never dock/duplicate).
-        assert_eq!(app.designer_window, Some(id));
         let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::F12), none);
         assert!(!app.designer_focused);
-        assert_eq!(app.designer_window, Some(id));
+        app.editor_path = None;
         let _ = app.handle_key(
             window::Id::unique(),
             keyboard::Key::Named(keyboard::key::Named::F12),
             none,
         );
         assert!(app.designer_focused);
-        assert_eq!(app.designer_window, Some(id));
         // Arrow nudge + Ctrl+A + Esc through the key path.
         let _ = app.update(Message::CanvasPlace(ControlKind::Button, 100.0, 80.0));
         app.designer_focused = true;
@@ -33570,8 +33846,8 @@ mod tests {
         // tabs, then the "+" add menu open/closed.
         let mut designer_tree = cosmic::iced::core::widget::Tree::empty();
         for _ in 0..4 {
-            build_frame(&mut designer_tree, app.designer_view());
-            build_frame(&mut designer_tree, app.designer_view());
+            build_frame(&mut designer_tree, app.designer_pane_view());
+            build_frame(&mut designer_tree, app.designer_pane_view());
         }
         app.form = Some(sample_form());
         app.designer_form_tabs = vec![
@@ -33581,42 +33857,37 @@ mod tests {
         ];
         app.designer_active = DesignerActive::Form(0);
         for _ in 0..3 {
-            build_frame(&mut designer_tree, app.designer_view());
-            build_frame(&mut designer_tree, app.designer_view());
+            build_frame(&mut designer_tree, app.designer_pane_view());
+            build_frame(&mut designer_tree, app.designer_pane_view());
         }
         app.designer_add_menu_open = true;
         for _ in 0..4 {
-            build_frame(&mut designer_tree, app.designer_view());
-            build_frame(&mut designer_tree, app.designer_view());
+            build_frame(&mut designer_tree, app.designer_pane_view());
+            build_frame(&mut designer_tree, app.designer_pane_view());
         }
         app.designer_add_menu_open = false;
-        build_frame(&mut designer_tree, app.designer_view());
-        build_frame(&mut designer_tree, app.designer_view());
+        build_frame(&mut designer_tree, app.designer_pane_view());
+        build_frame(&mut designer_tree, app.designer_pane_view());
         // Main-window frames across designer open/close/
         // relaunch on one tree (Erin, 2026-12-15): the main
         // window is always the code window and the editor
         // (named id) must survive every swap.
         app.sidebar = Sidebar::Explorer;
-        app.designer_window = None;
         app.explorer_collapsed = false;
+        app.active_tab = WorkspaceTab::File(PathBuf::from("/tmp/repo/src/main.rs"));
         build_frame(&mut tree, app.view());
         build_frame(&mut tree, app.view());
-        // Open the designer window; main stays code.
+        // Designer pane in the same window, then back to code.
         let _ = app.update(Message::OpenDesigner);
-        assert!(app.designer_window.is_some());
-        assert!(app.code_pane_visible());
-        build_frame(&mut tree, app.view());
-        build_frame(&mut tree, app.view());
-        // Close it; main stays code, nothing docks.
-        let designer_id = app.designer_window.expect("designer id");
-        let _ = app.update(Message::DesignerWindowClosed(designer_id));
+        assert!(app.active_tab.is_designer());
         assert_eq!(app.designer_window, None);
-        assert!(app.code_pane_visible());
         build_frame(&mut tree, app.view());
         build_frame(&mut tree, app.view());
-        // Relaunch it.
+        app.active_tab = WorkspaceTab::File(PathBuf::from("/tmp/repo/src/main.rs"));
+        build_frame(&mut tree, app.view());
+        build_frame(&mut tree, app.view());
         let _ = app.update(Message::OpenDesigner);
-        assert!(app.designer_window.is_some());
+        assert!(app.active_tab.is_designer());
         build_frame(&mut tree, app.view());
         build_frame(&mut tree, app.view());
         // Find bar frames (menu round): open with a query,
@@ -33782,8 +34053,8 @@ mod tests {
         let mut tree = cosmic::iced::core::widget::Tree::empty();
         build_frame(&mut tree, app.properties_view(260.0));
         build_frame(&mut tree, app.properties_view(260.0));
-        build_frame(&mut tree, app.designer_view());
-        build_frame(&mut tree, app.designer_view());
+        build_frame(&mut tree, app.designer_pane_view());
+        build_frame(&mut tree, app.designer_pane_view());
     }
 
     // --- Tier 2 real flat containers ---
@@ -34308,8 +34579,8 @@ mod tests {
         // Ctrl+= / Ctrl+- / Ctrl+0 in the designer window
         // (routed by window id).
         app.designer_focused = true;
+        app.active_tab = WorkspaceTab::Form(PathBuf::from("/tmp/forms/FMain.form.json"));
         let designer_id = window::Id::unique();
-        app.designer_window = Some(designer_id);
         let ctrl = keyboard::Modifiers::CTRL;
         let _ = app.handle_key(designer_id, keyboard::Key::Character("-".into()), ctrl);
         assert_eq!(app.designer_zoom, Some(3.0));
@@ -34318,8 +34589,8 @@ mod tests {
         // Designer view (status zoom controls + rulers/menu
         // canvas data) builds twice without tree trouble.
         let mut tree = cosmic::iced::core::widget::Tree::empty();
-        build_frame(&mut tree, app.designer_view());
-        build_frame(&mut tree, app.designer_view());
+        build_frame(&mut tree, app.designer_pane_view());
+        build_frame(&mut tree, app.designer_pane_view());
     }
 
     #[test]
@@ -34423,8 +34694,8 @@ mod tests {
         let mut tree = cosmic::iced::core::widget::Tree::empty();
         build_frame(&mut tree, app.properties_view(260.0));
         build_frame(&mut tree, app.properties_view(260.0));
-        build_frame(&mut tree, app.designer_view());
-        build_frame(&mut tree, app.designer_view());
+        build_frame(&mut tree, app.designer_pane_view());
+        build_frame(&mut tree, app.designer_pane_view());
     }
 
     #[test]
@@ -34536,8 +34807,8 @@ mod tests {
         // Designer view with the menu open builds twice.
         let _ = app.update(Message::CanvasContextMenu(Some(button), 50.0, 50.0));
         let mut tree = cosmic::iced::core::widget::Tree::empty();
-        build_frame(&mut tree, app.designer_view());
-        build_frame(&mut tree, app.designer_view());
+        build_frame(&mut tree, app.designer_pane_view());
+        build_frame(&mut tree, app.designer_pane_view());
     }
 
     /// A scaffolded Graphical project wired into a test App

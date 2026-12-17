@@ -372,10 +372,10 @@ pub fn main_rs_template(name: &str, kind: ProjectKind) -> String {
             "//! {name} — console application created by RustyIDE.\n\nfn main() {{\n    println!(\"Hello from {name}!\");\n}}\n"
         ),
         ProjectKind::Graphical => format!(
-            "//! {name} — graphical application created by RustyIDE.\n//!\n//! Form FMain is defined in `forms/FMain.form.json` and drawn by\n//! the generated `src/f_main_ui.rs` module (Run regenerates it\n//! from the designer, so do not edit that file). Event handlers\n//! live here: double-click a control in the designer to add its\n//! handler stub to this file.\n\nmod f_main_ui;\n\nfn main() -> cosmic::iced::Result {{\n    f_main_ui::run()\n}}\n\n/// Button1 clicked — the HelloWorld event (FMain.Button1).\nfn button1_click() {{\n    println!(\"Hello!\");\n}}\n"
+            "//! {name} — graphical application created by RustyIDE.\n//!\n//! Form FMain is defined in `forms/FMain.form.json` and drawn by\n//! the generated `src/f_main_ui.rs` module (Run regenerates it\n//! from the designer, so do not edit that file). Event handlers live in\n//! `src/f_main.rs` (FMain.class): double-click a control in the\n//! designer to add its handler stub there.\n\nmod f_main;\npub use f_main::*;\nmod f_main_ui;\n\nfn main() -> cosmic::iced::Result {{\n    f_main_ui::run()\n}}\n"
         ),
         ProjectKind::Database => format!(
-            "//! {name} — database application created by RustyIDE.\n//!\n//! Form FMain is defined in `forms/FMain.form.json` and drawn by\n//! the generated `src/f_main_ui.rs` module (Run regenerates it\n//! from the designer, so do not edit that file). The SQLite\n//! database lives in `src/db.rs`; open the `.db` file it creates\n//! in RustyIDE's Database manager to browse and edit it.\n//! Event handlers live here: double-click a control in the\n//! designer to add its handler stub to this file.\n\nmod db;\nmod f_main_ui;\n\nfn main() -> cosmic::iced::Result {{\n    match db::ensure_database() {{\n        Ok(count) => println!(\"Database ready: {{count}} note(s).\"),\n        Err(e) => eprintln!(\"Database error: {{e}}\"),\n    }}\n    f_main_ui::run()\n}}\n\n/// Button1 clicked — list the notes in the database\n/// (FMain.Button1).\nfn button1_click() {{\n    match db::list_notes() {{\n        Ok(notes) => {{\n            for note in &notes {{\n                println!(\"note: {{note}}\");\n            }}\n            println!(\"{{}} note(s) in the database.\", notes.len());\n        }}\n        Err(e) => eprintln!(\"Database error: {{e}}\"),\n    }}\n}}\n"
+            "//! {name} — database application created by RustyIDE.\n//!\n//! Form FMain is defined in `forms/FMain.form.json` and drawn by\n//! the generated `src/f_main_ui.rs` module (Run regenerates it\n//! from the designer, so do not edit that file). The SQLite\n//! database lives in `src/db.rs`; open the `.db` file it creates\n//! in RustyIDE's Database manager to browse and edit it.\n//! Event handlers live in `src/f_main.rs`\n//! (FMain.class): double-click a control in the designer to add\n//! its handler stub there.\n\nmod db;\nmod f_main;\npub use f_main::*;\nmod f_main_ui;\n\nfn main() -> cosmic::iced::Result {{\n    match db::ensure_database() {{\n        Ok(count) => println!(\"Database ready: {{count}} note(s).\"),\n        Err(e) => eprintln!(\"Database error: {{e}}\"),\n    }}\n    f_main_ui::run()\n}}\n\n/// Button1 clicked — list the notes in the database\n/// (FMain.Button1).\nfn button1_click() {{\n    match db::list_notes() {{\n        Ok(notes) => {{\n            for note in &notes {{\n                println!(\"note: {{note}}\");\n            }}\n            println!(\"{{}} note(s) in the database.\", notes.len());\n        }}\n        Err(e) => eprintln!(\"Database error: {{e}}\"),\n    }}\n}}\n"
         ),
         // GNOME / GTK 4 via gtk4-rs. The form designer
         // generates `src/f_main_ui.rs` (GTK Stage 1); handlers
@@ -385,14 +385,14 @@ pub fn main_rs_template(name: &str, kind: ProjectKind) -> String {
             "//! {name} — GNOME application (GTK 4) created by RustyIDE.\n//!
              //! Form FMain is defined in `forms/FMain.form.json` and drawn by\n\
              //! the generated `src/f_main_ui.rs` module (Run regenerates it\n\
-             //! from the designer, so do not edit that file). Event handlers\n\
-             //! live here: double-click a control in the designer to add its\n\
-             //! handler stub to this file. Build needs the system GTK 4\n\
+             //! from the designer, so do not edit that file). Event handlers live in\n\
+             //! `src/f_main.rs` (FMain.class): double-click a control in the\n\
+             //! designer to add its handler stub there. Build needs the system GTK 4\n\
              //! development libraries (`libgtk-4-dev` on Debian/Ubuntu).\n\n\
+             mod f_main;\n\
+             pub use f_main::*;\n\
              mod f_main_ui;\n\n\
-             fn main() -> gtk4::glib::ExitCode {{\n    f_main_ui::run()\n}}\n\n\
-             /// Button1 clicked — the HelloWorld event (FMain.Button1).\n\
-             fn button1_click() {{\n    println!(\"Hello!\");\n}}\n"
+             fn main() -> gtk4::glib::ExitCode {{\n    f_main_ui::run()\n}}\n"
         ),
         // KDE / Qt 6 via cxx-qt: main.rs boots the QML engine,
         // the window lives in qml/main.qml (registered as a
@@ -428,6 +428,16 @@ pub fn main_rs_template(name: &str, kind: ProjectKind) -> String {
             "// {name} — Tok program (main.tok), created by RustyIDE.\nfn main() !io {{\n  print(\"Hello from {name}!\\n\")\n}}\n"
         ),
     }
+}
+
+/// `src/f_main.rs` (FMain.class) for form projects: user-owned
+/// event handlers, presented as the form's `.class` pane.
+pub fn class_rs_template(name: &str, kind: ProjectKind) -> String {
+    let handler = match kind {
+        ProjectKind::Database => "/// Button1 clicked — list the notes in the database\n/// (FMain.Button1).\npub fn button1_click() {\n    match crate::db::list_notes() {\n        Ok(notes) => {\n            for note in &notes {\n                println!(\"note: {note}\");\n            }\n            println!(\"{} note(s) in the database.\", notes.len());\n        }\n        Err(e) => eprintln!(\"Database error: {e}\"),\n    }\n}\n".to_string(),
+        _ => "/// Button1 clicked — the HelloWorld event (FMain.Button1).\npub fn button1_click() {\n    println!(\"Hello!\");\n}\n".to_string(),
+    };
+    format!("//! FMain.class — event handlers for form FMain of {name}.\n//! Double-click a control in the designer to add its handler here.\n//! The generated `src/f_main_ui.rs` is separate — do not edit it.\n\n{handler}")
 }
 
 /// `build.rs` for a KDE project: registers `qml/main.qml` as
@@ -701,6 +711,15 @@ pub fn scaffold_project_with_options(
                 .map_err(|e| format!("cannot serialise form: {e}"))?,
         )
         .map_err(|e| format!("cannot write FMain.form.json: {e}"))?;
+        // FMain.class: handlers live per-form (KDE handlers are
+        // QML JS, so no Rust class file there).
+        if kind != ProjectKind::Kde {
+            fs::write(
+                dir.join("src").join("f_main.rs"),
+                class_rs_template(name, kind),
+            )
+            .map_err(|e| format!("cannot write f_main.rs: {e}"))?;
+        }
         // The generated UI module main.rs declares, so the fresh
         // project opens its form window on the first `cargo run`
         // without needing the IDE to regenerate anything first.
@@ -889,7 +908,9 @@ mod tests {
         assert_eq!(form.controls[0].text, "Hello");
         assert_eq!(form.controls[0].name, "Button1");
         let main = fs::read_to_string(project.main_rs_path()).unwrap();
-        assert!(main.contains("button1_click"));
+        assert!(main.contains("mod f_main;"), "{main}");
+        let class = fs::read_to_string(project.path.join("src/f_main.rs")).unwrap();
+        assert!(class.contains("pub fn button1_click()"), "{class}");
         // A fresh Graphical project is a GUI app, not a console
         // print: main runs the generated UI module, the module
         // exists and calls the handler in main.rs, and Cargo.toml
@@ -1258,7 +1279,7 @@ mod tests {
         assert!(cargo.contains("gtk4 = \"0.9\""), "{cargo}");
         let main = fs::read_to_string(project.main_rs_path()).unwrap();
         assert!(main.contains("mod f_main_ui;"), "{main}");
-        assert!(main.contains("fn button1_click()"), "{main}");
+        assert!(main.contains("mod f_main;"), "{main}");
         syn::parse_str::<syn::File>(&main).expect("gnome main.rs parses");
         let ui = fs::read_to_string(project.path.join("src").join("f_main_ui.rs")).unwrap();
         assert!(ui.contains("ApplicationWindow::builder()"), "{ui}");

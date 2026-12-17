@@ -11,11 +11,11 @@ This is the full help. It is the source for the online wiki page
 
 ## Getting started
 
-- RustyIDE opens as **two windows**: the main window (Explorer + code)
-  and the form designer in its own separate window. There is no docked
-  designer and no redock/pop-in. Closing the designer leaves the IDE
-  running; the **Designer** header button, the Design rail icon, or
-  **View → Open Designer** relaunches it (or raises it if already open).
+- RustyIDE is **one window** (Erin, 2026-12-17, Gambas shape):
+  Explorer narrow left, typed tabs across the top — `FMain.form`
+  designer pane (toolbox + canvas + Properties), `FMain.class`
+  code pane full width (toolbox/Properties hidden). The **Designer**
+  button / Design rail / **View → Open Designer** opens the .form tab.
 - **File → New Project…** opens the Gambas-style project wizard:
   Graphical (COSMIC, default), KDE (Qt 6), GNOME (GTK 4), Tok
   (tok-ui), Command-line, Database, or Library, with location,
@@ -37,17 +37,15 @@ This is the full help. It is the source for the online wiki page
   the whole project as a recursive tree (`src/` and `forms/` start
   expanded; hidden files and `target/` are not shown) with a text
   filter, New file/folder, and rename/delete in place.
-- Click a `.rs` file to edit it; click a `.form.json` to design it
-  (opens/raises the designer window). The Outline under the Explorer
+- Click a `.rs` file to edit it; click `FMain.form` in Explorer Forms to design it, `FMain.class` for handlers. The Outline under the Explorer
   lists the open file's structs and functions — click one to jump there.
 - **File → Project Properties…** sets the startup form, run arguments,
   environment variables and working directory used by Run.
 
 ## The designer
 
-- Form tabs sit in the designer window's title bar, one per opened
-  form, with **+** immediately after the last tab for a new window or
-  dialog form. Tabs are only as wide as their text + icon.
+- Tabs across the top: .form/.class/Flex/files, **+** after the last
+  tab creates a form+class pair or a code file. Content-sized.
 - **Toolbox** (left, two controls side by side down the side): only
   the twelve most common controls live on the side panel (Button,
   Label, TextBox, TextArea, CheckBox, RadioGroup, Dropdown, ListBox,
