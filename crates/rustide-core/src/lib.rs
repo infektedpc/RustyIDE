@@ -18,6 +18,7 @@ pub mod highlight;
 pub mod history;
 pub mod i18n;
 pub mod icon;
+pub mod identity;
 pub mod layout;
 pub mod mcp;
 pub mod outline;

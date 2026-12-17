@@ -781,6 +781,19 @@ pub fn scaffold_project_with_options(
 /// tok-js handlers (`fmain.js`, stubs inserted, never
 /// overwritten), and a `main.tok` Tok program the editor
 /// builds/runs with tokc.
+/// Sample Tok form in identity colours
+/// (docs/TOK-UI-IDENTITY.md): Pluto surface form,
+/// softer-purple Hello button (active colour), dark text.
+pub fn tok_ui_hello_form() -> Form {
+    let mut form = hello_world_form();
+    form.bg = crate::identity::TOK_UI_DARK.surface.to_string();
+    if let Some(c) = form.controls.first_mut() {
+        c.bg = crate::identity::TOK_UI_PURPLE.to_string();
+        c.fg = crate::identity::TOK_UI_ON_PURPLE.to_string();
+    }
+    form
+}
+
 fn scaffold_tok_ui_project(
     name: &str,
     slug: &str,
@@ -788,7 +801,7 @@ fn scaffold_tok_ui_project(
     options: &ProjectOptions,
 ) -> Result<Project, String> {
     fs::create_dir_all(dir.join("forms")).map_err(|e| format!("cannot create forms/: {e}"))?;
-    let form = hello_world_form();
+    let form = tok_ui_hello_form();
     fs::write(
         dir.join("tokui.toml"),
         format!(

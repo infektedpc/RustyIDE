@@ -80,6 +80,7 @@ use rustide_core::git::{
 use rustide_core::history::{read_property, CommandHistory, EditCommand, PropertyValue};
 use rustide_core::i18n::{self, Catalog};
 use rustide_core::icon::{self, IconImage, Rgba, ICON_SIZES};
+use rustide_core::identity;
 use rustide_core::layout::{
     canvas_to_form, canvas_transform_zoomed, clamp_group_delta, clamp_rect_to, clip_rect_to_bounds,
     context_menu_rect, context_menu_row_at, control_rect, creation_rect, form_rect, lasso_rect,
@@ -2374,6 +2375,9 @@ struct FormCanvasData {
     /// Open context menu snapshot (anchor + built rows),
     /// drawn as a canvas overlay at the cursor.
     context_menu: Option<CanvasContextMenu>,
+    /// Project toolkit: tok-ui forms get the purple
+    /// identity title strip/border (TOK-UI-IDENTITY.md).
+    toolkit: Toolkit,
 }
 
 /// Context-menu snapshot the canvas draws/hit-tests: rows
@@ -4352,12 +4356,34 @@ fn draw_form_canvas(
         let bar_h = (22.0 * scale).max(10.0);
         frame.fill(
             &Path::rectangle(Point::new(fx, fy), Size::new(fw, bar_h)),
-            Fill::from(hex_color(data.palette.canvas_title_background)),
+            Fill::from(hex_color(
+                data.toolkit
+                    .identity_accent()
+                    .unwrap_or(data.palette.canvas_title_background),
+            )),
         );
+        // tok-ui identity: purple dot before the title,
+        // dark title text on purple (never white).
+        let title_x = if data.toolkit.identity_accent().is_some() {
+            frame.fill(
+                &Path::circle(
+                    Point::new(fx + 12.0 * scale, fy + bar_h / 2.0),
+                    (4.0 * scale).max(2.5),
+                ),
+                Fill::from(hex_color(identity::TOK_UI_ON_PURPLE)),
+            );
+            fx + 22.0 * scale
+        } else {
+            fx + 8.0 * scale
+        };
         frame.fill_text(Text {
             content: data.form.display_title().to_string(),
-            position: Point::new(fx + 8.0 * scale, fy + bar_h / 2.0),
-            color: hex_color(data.palette.canvas_title_text),
+            position: Point::new(title_x, fy + bar_h / 2.0),
+            color: hex_color(if data.toolkit.identity_accent().is_some() {
+                identity::TOK_UI_ON_PURPLE
+            } else {
+                data.palette.canvas_title_text
+            }),
             size: (12.0 * scale).max(7.0).into(),
             align_x: alignment::Horizontal::Left.into(),
             align_y: alignment::Vertical::Center,
@@ -4405,7 +4431,11 @@ fn draw_form_canvas(
     frame.stroke(
         &Path::rectangle(Point::new(fx, fy), Size::new(fw, fh)),
         Stroke::default()
-            .with_color(hex_color(data.palette.canvas_border))
+            .with_color(hex_color(
+                data.toolkit
+                    .identity_accent()
+                    .unwrap_or(data.palette.canvas_border),
+            ))
             .with_width(1.0),
     );
     for c in &data.form.controls {
@@ -13587,6 +13617,12 @@ impl App {
     fn wizard_card(&self, kind: ProjectKind) -> Element<'_, Message> {
         let palette = self.palette();
         let selected = self.np_kind == kind;
+        // tok-ui card carries the identity purple.
+        let card_accent = if kind == ProjectKind::TokUi {
+            identity::TOK_UI_PURPLE
+        } else {
+            palette.accent
+        };
         let style = move |bg: Option<Color>, border: &'static str, width: f32| {
             cosmic::widget::button::Style {
                 background: bg.map(cosmic::iced::Background::Color),
@@ -13602,7 +13638,13 @@ impl App {
                 widget::row(vec![
                     widget::text(kind.glyph())
                         .size(20)
-                        .class(cosmic::theme::Text::Color(hex_color(palette.accent_text)))
+                        .class(cosmic::theme::Text::Color(hex_color(
+                            if kind == ProjectKind::TokUi {
+                                identity::TOK_UI_PURPLE
+                            } else {
+                                palette.accent_text
+                            },
+                        )))
                         .into(),
                     widget::text(kind.card_title()).size(16).into(),
                 ])
@@ -13619,31 +13661,27 @@ impl App {
         .class(cosmic::theme::Button::Custom {
             active: Box::new(move |focused, _theme| {
                 if selected {
-                    style(
-                        Some(hex_color_alpha(palette.accent, 0.28)),
-                        palette.accent,
-                        2.0,
-                    )
+                    style(Some(hex_color_alpha(card_accent, 0.28)), card_accent, 2.0)
                 } else if focused {
-                    style(Some(hex_color(palette.background)), palette.accent, 1.0)
+                    style(Some(hex_color(palette.background)), card_accent, 1.0)
                 } else {
                     style(Some(hex_color(palette.background)), palette.border, 1.0)
                 }
             }),
             hovered: Box::new(move |_focused, _theme| {
-                if selected {
-                    style(
-                        Some(hex_color_alpha(palette.accent, 0.38)),
-                        palette.accent,
-                        2.0,
-                    )
+                // Erin state rule: hover is the vibrant
+                // colour; active/selected stays softer;
+                // non-active is a greyed outline.
+                let hover_accent = if kind == ProjectKind::TokUi {
+                    identity::TOK_UI_HOVER_PURPLE
                 } else {
-                    style(Some(hex_color(palette.hover)), palette.border, 1.0)
-                }
+                    identity::TOK_UI_HOVER_BLUE
+                };
+                style(Some(hex_color_alpha(hover_accent, 0.38)), hover_accent, 2.0)
             }),
             pressed: Box::new(move |_focused, _theme| {
                 style(
-                    Some(hex_color_alpha(palette.accent, 0.38)),
+                    Some(hex_color_alpha(card_accent, 0.38)),
                     palette.accent,
                     2.0,
                 )
@@ -24674,6 +24712,7 @@ impl App {
                 pan: self.designer_pan,
                 tab_badges: self.show_tab_badges,
                 context_menu: self.canvas_context_menu(),
+                toolkit: self.designer_toolkit(),
             })
             // Fill centre column between Fixed sides (known-good
             // shape; see designer_body perf backout note).
@@ -24911,13 +24950,33 @@ impl App {
         widget::header_bar()
             .focused(true)
             .start(widget::text::heading("Designer"))
-            .start(
-                widget::container(widget::text(toolkit.badge_label()).size(12))
+            .start({
+                // tok-ui badge carries the identity: purple
+                // fill, dark text, purple dot (wordmark
+                // lockup in miniature). Others neutral.
+                let accent = toolkit.identity_accent();
+                let label = if accent.is_some() {
+                    format!("● {}", toolkit.badge_label())
+                } else {
+                    toolkit.badge_label().to_string()
+                };
+                let mut text = widget::text(label).size(12);
+                if accent.is_some() {
+                    text = text.class(cosmic::theme::Text::Color(hex_color(
+                        identity::TOK_UI_ON_PURPLE,
+                    )));
+                }
+                widget::container(text)
                     .padding([2, 8])
                     .class(cosmic::theme::Container::custom(move |_theme| {
-                        surface_style(palette, palette.surface, 8.0, true)
-                    })),
-            )
+                        surface_style(
+                            palette,
+                            accent.unwrap_or(palette.surface),
+                            identity::TOK_UI_RADIUS,
+                            accent.is_none(),
+                        )
+                    }))
+            })
             .start(self.designer_tab_bar())
             .on_close(Message::DesignerWindowCloseRequested)
             .on_drag(Message::DesignerWindowDrag)
@@ -25480,7 +25539,19 @@ impl App {
             }
         }
         let header = widget::row(vec![
-            widget::text::heading(format!("All Tools — {}", toolkit.badge_label())).into(),
+            widget::text::heading(if toolkit.identity_accent().is_some() {
+                format!("● All Tools — {}", identity::TOK_UI_WORDMARK)
+            } else {
+                format!("All Tools — {}", toolkit.badge_label())
+            })
+            .class(cosmic::theme::Text::Color(hex_color(
+                if toolkit.identity_accent().is_some() {
+                    identity::TOK_UI_PURPLE
+                } else {
+                    palette.text
+                },
+            )))
+            .into(),
             widget::text(format!(
                 "{shown} shown · {supported_total} {} controls — click one to place it on the form",
                 toolkit.badge_label()
@@ -29266,6 +29337,7 @@ mod tests {
             pan: (0.0, 0.0),
             tab_badges: false,
             context_menu: None,
+            toolkit: Toolkit::Cosmic,
         }
     }
 
@@ -32944,6 +33016,7 @@ mod tests {
             pan: (0.0, 0.0),
             tab_badges: false,
             context_menu: None,
+            toolkit: Toolkit::Cosmic,
         };
         // Button spans 260..380, Panel clips at 300.
         assert_eq!(data.hit_test(280.0, 150.0).unwrap().name, "Button1");

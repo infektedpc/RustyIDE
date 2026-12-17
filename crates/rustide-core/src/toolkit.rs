@@ -65,7 +65,26 @@ impl Toolkit {
             Toolkit::Cosmic => "COSMIC",
             Toolkit::Gtk => "GTK",
             Toolkit::Qt => "Qt",
-            Toolkit::TokUi => "TOK-UI",
+            Toolkit::TokUi => crate::identity::TOK_UI_BADGE,
+        }
+    }
+
+    /// Identity accent for badge/canvas/wizard chrome:
+    /// the softer active/selected purple (Erin state
+    /// rule: active softer, hover vibrant, non-active
+    /// greyed outline). Only tok-ui carries its own.
+    pub fn identity_accent(self) -> Option<&'static str> {
+        match self {
+            Toolkit::TokUi => Some(crate::identity::TOK_UI_PURPLE),
+            _ => None,
+        }
+    }
+
+    /// Vibrant hover accent (state rule above).
+    pub fn hover_accent(self) -> Option<&'static str> {
+        match self {
+            Toolkit::TokUi => Some(crate::identity::TOK_UI_HOVER_PURPLE),
+            _ => None,
         }
     }
 
