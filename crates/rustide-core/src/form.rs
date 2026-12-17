@@ -38,6 +38,11 @@ pub enum ControlKind {
     Toolbar,
     StatusBar,
     PasswordBox,
+    // Gap controls batch 1 (Erin chose Grid/Tree,
+    // 2026-12-16): Gambas data/view controls.
+    GridView,
+    TreeView,
+    ListView,
 }
 
 impl ControlKind {
@@ -73,6 +78,9 @@ impl ControlKind {
             ControlKind::Toolbar => (320, 40),
             ControlKind::StatusBar => (320, 28),
             ControlKind::PasswordBox => (180, 32),
+            ControlKind::GridView => (360, 200),
+            ControlKind::TreeView => (280, 220),
+            ControlKind::ListView => (340, 200),
         }
     }
 
@@ -109,6 +117,7 @@ impl ControlKind {
             ControlKind::StatusBar => "Ready",
             // Never an authored initial password.
             ControlKind::PasswordBox => "",
+            ControlKind::GridView | ControlKind::TreeView | ControlKind::ListView => "",
         }
     }
 
@@ -124,7 +133,7 @@ impl ControlKind {
 
     /// Every toolbox kind, in toolbox order (grouped by
     /// [`ControlKind::category`]).
-    pub const ALL: [ControlKind; 28] = [
+    pub const ALL: [ControlKind; 31] = [
         ControlKind::Button,
         ControlKind::Label,
         ControlKind::TextBox,
@@ -153,6 +162,9 @@ impl ControlKind {
         ControlKind::Toolbar,
         ControlKind::StatusBar,
         ControlKind::Timer,
+        ControlKind::GridView,
+        ControlKind::TreeView,
+        ControlKind::ListView,
     ];
 
     /// The most-common controls shown on the designer side
@@ -181,7 +193,7 @@ impl ControlKind {
     /// Groups grow as gap controls land (GridView, TreeView,
     /// DrawingArea, WebView…); the side panel stays at the
     /// twelve most common.
-    pub const ALL_TOOLS_GROUPS: [(&'static str, &'static [ControlKind]); 6] = [
+    pub const ALL_TOOLS_GROUPS: [(&'static str, &'static [ControlKind]); 7] = [
         (
             "Basic",
             &[
@@ -234,6 +246,14 @@ impl ControlKind {
                 ControlKind::StatusBar,
             ],
         ),
+        (
+            "Data & views",
+            &[
+                ControlKind::GridView,
+                ControlKind::TreeView,
+                ControlKind::ListView,
+            ],
+        ),
         ("Non-visual", &[ControlKind::Timer]),
     ];
 
@@ -270,6 +290,9 @@ impl ControlKind {
             ControlKind::Toolbar => "Row of tool buttons",
             ControlKind::StatusBar => "Status text bar for the form bottom",
             ControlKind::PasswordBox => "Masked password entry",
+            ControlKind::GridView => "Data grid: columns, rows, cell selection",
+            ControlKind::TreeView => "Hierarchical tree, expand and collapse nodes",
+            ControlKind::ListView => "Multi-column list with header, row selection",
         }
     }
 
@@ -328,6 +351,7 @@ impl ControlKind {
                 "Bars & Menus"
             }
             ControlKind::Timer => "Non-visual",
+            ControlKind::GridView | ControlKind::TreeView | ControlKind::ListView => "Data & views",
         }
     }
 
@@ -363,6 +387,9 @@ impl ControlKind {
             ControlKind::Toolbar => "⊟",
             ControlKind::StatusBar => "▁",
             ControlKind::PasswordBox => "•••",
+            ControlKind::GridView => "▥",
+            ControlKind::TreeView => "⤷☰",
+            ControlKind::ListView => "☰▤",
         }
     }
 
@@ -390,6 +417,60 @@ impl ControlKind {
                 | ControlKind::Tabs
                 | ControlKind::MenuButton
                 | ControlKind::Toolbar
+        )
+    }
+
+    /// Default column headers (GridView / ListView).
+    pub fn default_columns(self) -> Vec<String> {
+        match self {
+            ControlKind::GridView => vec!["Name".into(), "Value".into(), "Notes".into()],
+            ControlKind::ListView => vec!["Name".into(), "Size".into(), "Modified".into()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Default data rows (GridView / ListView), one
+    /// `Vec` of cells per row, parallel to the columns.
+    pub fn default_rows(self) -> Vec<Vec<String>> {
+        match self {
+            ControlKind::GridView => vec![
+                vec!["Alpha".into(), "1".into(), "First".into()],
+                vec!["Beta".into(), "2".into(), "Second".into()],
+                vec!["Gamma".into(), "3".into(), "Third".into()],
+            ],
+            ControlKind::ListView => vec![
+                vec!["readme.txt".into(), "2 KB".into(), "Today".into()],
+                vec!["notes.md".into(), "5 KB".into(), "Yesterday".into()],
+                vec!["photo.png".into(), "1.2 MB".into(), "Last week".into()],
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Default tree (TreeView): nested nodes, expanded.
+    pub fn default_nodes(self) -> Vec<TreeNode> {
+        if self != ControlKind::TreeView {
+            return Vec::new();
+        }
+        vec![
+            TreeNode::new(
+                "Documents",
+                vec![
+                    TreeNode::leaf("Report.txt"),
+                    TreeNode::new("Projects", vec![TreeNode::leaf("RustyIDE")]),
+                ],
+            ),
+            TreeNode::new("Pictures", vec![TreeNode::leaf("photo.png")]),
+            TreeNode::leaf("readme.txt"),
+        ]
+    }
+
+    /// Whether this kind is a Gambas data/view control
+    /// (gap batch 1): GridView, TreeView, ListView.
+    pub fn is_data_view(self) -> bool {
+        matches!(
+            self,
+            ControlKind::GridView | ControlKind::TreeView | ControlKind::ListView
         )
     }
 
@@ -427,6 +508,9 @@ impl ControlKind {
                 | ControlKind::SpinBox
                 | ControlKind::Tabs
                 | ControlKind::MenuButton
+                | ControlKind::GridView
+                | ControlKind::TreeView
+                | ControlKind::ListView
         )
     }
 
@@ -460,6 +544,9 @@ impl ControlKind {
                 | ControlKind::RadioGroup
                 | ControlKind::ListBox
                 | ControlKind::Tabs
+                | ControlKind::GridView
+                | ControlKind::TreeView
+                | ControlKind::ListView
         )
     }
 
@@ -512,6 +599,9 @@ impl ControlKind {
             ControlKind::Toolbar => "Toolbar",
             ControlKind::StatusBar => "StatusBar",
             ControlKind::PasswordBox => "PasswordBox",
+            ControlKind::GridView => "GridView",
+            ControlKind::TreeView => "TreeView",
+            ControlKind::ListView => "ListView",
         }
     }
 
@@ -549,6 +639,8 @@ impl ControlKind {
             ControlKind::MenuButton | ControlKind::Toolbar | ControlKind::StatusBar => {
                 &["Click", "MouseEnter", "MouseLeave"]
             }
+            ControlKind::GridView | ControlKind::ListView => &["Select", "Activate", "Click"],
+            ControlKind::TreeView => &["Select", "Activate", "Expand", "Collapse"],
         }
     }
 }
@@ -620,6 +712,111 @@ impl Arrangement {
     pub fn is_none(&self) -> bool {
         matches!(self, Arrangement::None)
     }
+}
+
+/// Gambas selection mode for data/view controls
+/// (gap batch 1, 2026-12-16). `Single` is the default
+/// every older form loads with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SelectionMode {
+    #[default]
+    Single,
+    Multiple,
+    None,
+}
+
+impl SelectionMode {
+    pub const ALL: [SelectionMode; 3] = [
+        SelectionMode::Single,
+        SelectionMode::Multiple,
+        SelectionMode::None,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SelectionMode::Single => "Single",
+            SelectionMode::Multiple => "Multiple",
+            SelectionMode::None => "None",
+        }
+    }
+
+    pub fn is_single(&self) -> bool {
+        matches!(self, SelectionMode::Single)
+    }
+}
+
+/// One TreeView node: a label, whether it starts
+/// expanded, and its children (recursive, so the
+/// `.form.json` reads like the tree it draws).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TreeNode {
+    pub label: String,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub expanded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<TreeNode>,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl TreeNode {
+    pub fn new(label: impl Into<String>, children: Vec<TreeNode>) -> Self {
+        Self {
+            label: label.into(),
+            expanded: true,
+            children,
+        }
+    }
+
+    pub fn leaf(label: impl Into<String>) -> Self {
+        Self::new(label, Vec::new())
+    }
+}
+
+/// One visible TreeView row after flattening: depth,
+/// label, and whether it has children / is expanded.
+/// Canvas, codegen and the selection index all count
+/// these rows, so they cannot drift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeRow {
+    pub depth: usize,
+    pub label: String,
+    pub has_children: bool,
+    pub expanded: bool,
+}
+
+/// Flatten tree nodes to the rows a viewer shows:
+/// children appear only under an expanded parent.
+pub fn visible_tree_rows(nodes: &[TreeNode]) -> Vec<TreeRow> {
+    flatten_tree(nodes, true)
+}
+
+/// Flatten every node regardless of expanded state —
+/// the index space generated expand/collapse state
+/// (a `Vec<bool>` per node) is keyed by.
+pub fn flatten_tree_nodes(nodes: &[TreeNode]) -> Vec<TreeRow> {
+    flatten_tree(nodes, false)
+}
+
+fn flatten_tree(nodes: &[TreeNode], respect_expanded: bool) -> Vec<TreeRow> {
+    fn walk(nodes: &[TreeNode], depth: usize, respect_expanded: bool, out: &mut Vec<TreeRow>) {
+        for node in nodes {
+            out.push(TreeRow {
+                depth,
+                label: node.label.clone(),
+                has_children: !node.children.is_empty(),
+                expanded: node.expanded,
+            });
+            if node.expanded || !respect_expanded {
+                walk(&node.children, depth + 1, respect_expanded, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(nodes, 0, respect_expanded, &mut out);
+    out
 }
 
 /// One control placed on a form.
@@ -768,6 +965,23 @@ pub struct Control {
     pub spacing: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub padding: u32,
+    /// Gap controls batch 1 (2026-12-16): GridView /
+    /// ListView column headers and data rows (cells per
+    /// row), TreeView nested nodes, header visibility
+    /// and selection mode. All `serde(default)` +
+    /// skip-when-default so older `.form.json` files
+    /// load and re-save without churn. `selected`
+    /// (above) is the selected row / visible tree row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<TreeNode>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub show_header: bool,
+    #[serde(default, skip_serializing_if = "SelectionMode::is_single")]
+    pub selection_mode: SelectionMode,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -888,6 +1102,11 @@ impl Control {
             arrangement: Arrangement::None,
             spacing: 0,
             padding: 0,
+            columns: kind.default_columns(),
+            rows: kind.default_rows(),
+            nodes: kind.default_nodes(),
+            show_header: true,
+            selection_mode: SelectionMode::Single,
         }
     }
 
@@ -905,10 +1124,17 @@ impl Control {
     /// The selected index clamped into the item list, or
     /// `None` when nothing is (or can be) selected.
     pub fn selected_index(&self) -> Option<usize> {
-        if self.selected < 0 || self.items.is_empty() {
+        // Data/view kinds select among rows / visible
+        // tree rows; item kinds among items.
+        let count = match self.kind {
+            ControlKind::GridView | ControlKind::ListView => self.rows.len(),
+            ControlKind::TreeView => visible_tree_rows(&self.nodes).len(),
+            _ => self.items.len(),
+        };
+        if self.selected < 0 || count == 0 {
             None
         } else {
-            Some((self.selected as usize).min(self.items.len() - 1))
+            Some((self.selected as usize).min(count - 1))
         }
     }
 
@@ -945,7 +1171,10 @@ pub fn default_bg(kind: ControlKind) -> String {
         | ControlKind::ScrollArea
         | ControlKind::Tabs
         | ControlKind::Toolbar
-        | ControlKind::StatusBar => "#2E2E2E".to_string(),
+        | ControlKind::StatusBar
+        | ControlKind::GridView
+        | ControlKind::TreeView
+        | ControlKind::ListView => "#2E2E2E".to_string(),
         ControlKind::Slider | ControlKind::ProgressBar => "#A1C0EB".to_string(),
         _ => "#4A4A4A".to_string(),
     }
@@ -967,6 +1196,94 @@ pub fn parse_items(text: &str) -> Vec<String> {
 /// Inverse of [`parse_items`] for display in the field.
 pub fn format_items(items: &[String]) -> String {
     items.join(" | ")
+}
+
+/// Parse the Properties Columns field (GridView /
+/// ListView): headers separated by `|`, like Items.
+pub fn parse_columns(text: &str) -> Vec<String> {
+    parse_items(text)
+}
+
+/// Inverse of [`parse_columns`].
+pub fn format_columns(columns: &[String]) -> String {
+    format_items(columns)
+}
+
+/// Parse the Properties Rows field (GridView /
+/// ListView): rows separated by `;`, cells by `|`,
+/// e.g. `Alpha | 1; Beta | 2`. Empty rows dropped;
+/// a row may have fewer cells than columns (drawn
+/// blank) — wider rows are warned, not truncated.
+pub fn parse_rows(text: &str) -> Vec<Vec<String>> {
+    text.split(';')
+        .map(|row| {
+            row.split('|')
+                .map(|cell| cell.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter(|row| row.iter().any(|cell| !cell.is_empty()))
+        .collect()
+}
+
+/// Inverse of [`parse_rows`].
+pub fn format_rows(rows: &[Vec<String>]) -> String {
+    rows.iter()
+        .map(|row| row.join(" | "))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Parse the Properties Nodes field (TreeView):
+/// entries separated by `;`, leading `-` per depth
+/// level, e.g. `Documents; -Report.txt; -Projects;
+/// --RustyIDE; Pictures`. Depth jumps clamp to one
+/// level deeper than the previous entry, so a typo
+/// nests visibly instead of vanishing. Parsed nodes
+/// start expanded.
+pub fn parse_nodes(text: &str) -> Vec<TreeNode> {
+    fn insert(nodes: &mut Vec<TreeNode>, depth: usize, label: String) {
+        if depth == 0 || nodes.is_empty() {
+            nodes.push(TreeNode::leaf(label));
+        } else {
+            let parent = nodes.last_mut().unwrap();
+            insert(&mut parent.children, depth - 1, label);
+        }
+    }
+    let mut roots: Vec<TreeNode> = Vec::new();
+    let mut last_depth: Option<usize> = None;
+    for entry in text.split(';') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let depth = entry.chars().take_while(|c| *c == '-').count();
+        let label = entry[depth..].trim().to_string();
+        if label.is_empty() {
+            continue;
+        }
+        let depth = match last_depth {
+            None => 0,
+            Some(last) => depth.min(last + 1),
+        };
+        insert(&mut roots, depth, label);
+        last_depth = Some(depth);
+    }
+    roots
+}
+
+/// Inverse of [`parse_nodes`]: depth-first, one `-`
+/// per level. (Expanded state is not in the text
+/// form; re-parsing starts every node expanded.)
+pub fn format_nodes(nodes: &[TreeNode]) -> String {
+    fn walk(nodes: &[TreeNode], depth: usize, out: &mut Vec<String>) {
+        for node in nodes {
+            out.push(format!("{}{}", "-".repeat(depth), node.label));
+            walk(&node.children, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(nodes, 0, &mut out);
+    out.join("; ")
 }
 
 /// Parse an authored DateBox date, strictly `YYYY-MM-DD`
@@ -2724,6 +3041,34 @@ impl Form {
                     c.name
                 ));
             }
+            if matches!(c.kind, ControlKind::GridView | ControlKind::ListView) {
+                if c.columns.is_empty() {
+                    warnings.push(format!(
+                        "{} has no columns — add headers in Properties > Columns or the grid draws empty",
+                        c.name
+                    ));
+                }
+                if let Some((index, row)) = c
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.len() > c.columns.len())
+                {
+                    warnings.push(format!(
+                        "{} row {} has {} cells for {} columns — extra cells are not drawn",
+                        c.name,
+                        index + 1,
+                        row.len(),
+                        c.columns.len()
+                    ));
+                }
+            }
+            if c.kind == ControlKind::TreeView && c.nodes.is_empty() {
+                warnings.push(format!(
+                    "{} has no nodes — add them in Properties > Nodes or the tree draws empty",
+                    c.name
+                ));
+            }
             if c.kind.is_non_visual() && !c.tooltip.trim().is_empty() {
                 warnings.push(format!(
                     "{} ToolTip will not show — a Timer has no visible widget",
@@ -3127,6 +3472,7 @@ mod tests {
                 "Choice",
                 "Containers",
                 "Menus & bars",
+                "Data & views",
                 "Non-visual"
             ]
         );
@@ -3141,9 +3487,9 @@ mod tests {
                 .collect()
         };
         // Empty / blank query: everything, groups intact.
-        assert_eq!(flat("").len(), 28);
-        assert_eq!(flat("   ").len(), 28);
-        assert_eq!(ControlKind::all_tools_filtered("").len(), 6);
+        assert_eq!(flat("").len(), 31);
+        assert_eq!(flat("   ").len(), 31);
+        assert_eq!(ControlKind::all_tools_filtered("").len(), 7);
         // Label match, case-insensitive.
         assert_eq!(flat("timer"), [ControlKind::Timer]);
         assert_eq!(flat("TEXTBOX"), [ControlKind::TextBox]);
@@ -3181,8 +3527,8 @@ mod tests {
     }
 
     #[test]
-    fn toolbox_has_all_twenty_eight_kinds_grouped() {
-        assert_eq!(ControlKind::ALL.len(), 28);
+    fn toolbox_has_all_thirty_one_kinds_grouped() {
+        assert_eq!(ControlKind::ALL.len(), 31);
         let mut seen = std::collections::HashSet::new();
         for kind in ControlKind::ALL {
             assert!(seen.insert(kind.label()), "duplicate {}", kind.label());
@@ -3208,7 +3554,8 @@ mod tests {
                 "Display",
                 "Containers",
                 "Bars & Menus",
-                "Non-visual"
+                "Non-visual",
+                "Data & views"
             ]
         );
     }
@@ -3283,7 +3630,7 @@ mod tests {
         }
         let json = form.to_json().unwrap();
         let back = Form::from_json(&json).unwrap();
-        assert_eq!(back.controls.len(), 28);
+        assert_eq!(back.controls.len(), 31);
         for (a, b) in form.controls.iter().zip(&back.controls) {
             assert_eq!(a.kind, b.kind);
             assert_eq!(a.placeholder, b.placeholder);
@@ -3306,6 +3653,86 @@ mod tests {
         let json = plain.to_json().unwrap();
         assert!(!json.contains("placeholder"), "{json}");
         assert!(!json.contains("interval_ms"), "{json}");
+    }
+
+    #[test]
+    fn gap_controls_defaults_parse_format_round_trip() {
+        let grid = Control::new("c1", ControlKind::GridView, "GridView1", 0, 0);
+        assert_eq!(grid.columns, vec!["Name", "Value", "Notes"]);
+        assert_eq!(grid.rows.len(), 3);
+        assert!(grid.show_header);
+        assert_eq!(grid.selection_mode, SelectionMode::Single);
+        assert_eq!(grid.selected_index(), Some(0));
+        assert_eq!(grid.kind.events(), &["Select", "Activate", "Click"]);
+        let tree = Control::new("c2", ControlKind::TreeView, "TreeView1", 0, 0);
+        assert_eq!(visible_tree_rows(&tree.nodes).len(), 7);
+        assert_eq!(flatten_tree_nodes(&tree.nodes).len(), 7);
+        assert_eq!(
+            format_nodes(&tree.nodes),
+            "Documents; -Report.txt; -Projects; --RustyIDE; Pictures; -photo.png; readme.txt"
+        );
+        assert_eq!(parse_nodes(&format_nodes(&tree.nodes)), tree.nodes);
+        // Collapsed parent hides children from visible rows.
+        let mut collapsed = tree.clone();
+        collapsed.nodes[0].expanded = false;
+        assert_eq!(visible_tree_rows(&collapsed.nodes).len(), 4);
+        assert_eq!(flatten_tree_nodes(&collapsed.nodes).len(), 7);
+        // Depth jumps clamp; rows/columns text formats.
+        let clamped = parse_nodes("Root; ---Deep; -Child");
+        assert_eq!(format_nodes(&clamped), "Root; -Deep; -Child");
+        assert_eq!(
+            parse_rows("Alpha | 1; Beta | 2"),
+            vec![
+                vec!["Alpha".to_string(), "1".to_string()],
+                vec!["Beta".to_string(), "2".to_string()]
+            ]
+        );
+        assert_eq!(
+            format_rows(&grid.rows),
+            "Alpha | 1 | First; Beta | 2 | Second; Gamma | 3 | Third"
+        );
+        assert_eq!(
+            parse_columns("A | B"),
+            vec!["A".to_string(), "B".to_string()]
+        );
+        // Round-trip + duplicate carries data; old JSON loads.
+        let mut form = Form::new("FMain", 900, 600);
+        for kind in [
+            ControlKind::GridView,
+            ControlKind::TreeView,
+            ControlKind::ListView,
+        ] {
+            form.add_control(kind, 10, 10);
+        }
+        form.controls[0].selection_mode = SelectionMode::Multiple;
+        form.controls[0].show_header = false;
+        let back = Form::from_json(&form.to_json().unwrap()).unwrap();
+        assert_eq!(back.controls[0].columns, form.controls[0].columns);
+        assert_eq!(back.controls[0].rows, form.controls[0].rows);
+        assert_eq!(back.controls[0].selection_mode, SelectionMode::Multiple);
+        assert!(!back.controls[0].show_header);
+        assert_eq!(back.controls[1].nodes, form.controls[1].nodes);
+        let dup = form
+            .duplicate_control(&form.controls[1].id.clone())
+            .unwrap();
+        assert_eq!(form.control(&dup).unwrap().nodes, form.controls[1].nodes);
+        let old = r##"{"name":"FMain","width":640,"height":480,"controls":[
+            {"id":"c1","kind":"Button","name":"Button1","text":"Go","x":1,"y":2,
+             "w":120,"h":36,"visible":true,"enabled":true,"bg":"#3E88FF","fg":"#FFFFFF"}
+        ],"next_id":2}"##;
+        let loaded = Form::from_json(old).unwrap();
+        assert!(loaded.controls[0].columns.is_empty());
+        assert!(loaded.controls[0].show_header);
+        assert_eq!(loaded.controls[0].selection_mode, SelectionMode::Single);
+        // Warnings: wide row, empty columns/nodes.
+        let mut bad = Form::new("FMain", 900, 600);
+        let id = bad.add_control(ControlKind::GridView, 10, 10).id.clone();
+        bad.control_mut(&id).unwrap().rows =
+            vec![vec!["a".into(), "b".into(), "c".into(), "d".into()]];
+        assert!(bad
+            .property_warnings()
+            .iter()
+            .any(|w| w.contains("extra cells")));
     }
 
     #[test]

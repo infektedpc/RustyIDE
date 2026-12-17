@@ -67,9 +67,11 @@ use rustide_core::flex_preview::{
     PreviewState, ViewportPreset,
 };
 use rustide_core::form::{
-    format_hex_color, format_number, hsv_to_rgb, items_add, items_move, items_remove,
-    parse_hex_color, parse_iso_date, parse_items, rgb_to_hsv, stored_path_for, Arrangement,
-    BorderStyle, Control, ControlKind, DropOutcome, EffectiveFont, Form,
+    format_columns, format_hex_color, format_nodes, format_number, format_rows, hsv_to_rgb,
+    items_add, items_move, items_remove, parse_columns, parse_hex_color, parse_iso_date,
+    parse_items, parse_nodes, parse_rows, rgb_to_hsv, stored_path_for, visible_tree_rows,
+    Arrangement, BorderStyle, Control, ControlKind, DropOutcome, EffectiveFont, Form,
+    SelectionMode,
 };
 use rustide_core::git::{
     self, BlameLine, Branch, CommitInfo, DiffFile, DiffLineKind, FileStat, GitError, GitSnapshot,
@@ -312,6 +314,130 @@ fn canvas_line(frame: &mut Frame, x1: f32, y1: f32, x2: f32, y2: f32, color: Col
         &Path::line(Point::new(x1, y1), Point::new(x2, y2)),
         Stroke::default().with_color(color).with_width(width),
     );
+}
+
+// Gambas-look designer rendering (Erin, 2026-12-16:
+// "then do gambas look controls"): classic native-style
+// widgets in the Pluto palette — raised buttons, sunken
+// entries, etched frames, compound mini-buttons. Purely
+// designer paint: same form model, same codegen, layout
+// lock untouched. Light edge = palette text at alpha,
+// dark edge = near-black, so every theme keeps the
+// bevel readable.
+fn canvas_bevel(
+    frame: &mut Frame,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    raised: bool,
+    palette: ThemePalette,
+) {
+    if w < 4.0 || h < 4.0 {
+        return;
+    }
+    let light = hex_color_alpha(palette.text, 0.55);
+    let dark = hex_color_alpha("#000000", 0.65);
+    let (top_left, bottom_right) = if raised { (light, dark) } else { (dark, light) };
+    // Outer bevel.
+    canvas_line(frame, x, y + 0.5, x + w, y + 0.5, top_left, 1.0);
+    canvas_line(frame, x + 0.5, y, x + 0.5, y + h, top_left, 1.0);
+    canvas_line(frame, x, y + h - 0.5, x + w, y + h - 0.5, bottom_right, 1.0);
+    canvas_line(frame, x + w - 0.5, y, x + w - 0.5, y + h, bottom_right, 1.0);
+    // Inner bevel, softer, for the classic two-step edge.
+    let inner_tl = hex_color_alpha(palette.text, 0.22);
+    let inner_br = hex_color_alpha("#000000", 0.35);
+    let (inner_top_left, inner_bottom_right) = if raised {
+        (inner_tl, inner_br)
+    } else {
+        (inner_br, inner_tl)
+    };
+    canvas_line(
+        frame,
+        x + 1.0,
+        y + 1.5,
+        x + w - 1.0,
+        y + 1.5,
+        inner_top_left,
+        1.0,
+    );
+    canvas_line(
+        frame,
+        x + 1.5,
+        y + 1.0,
+        x + 1.5,
+        y + h - 1.0,
+        inner_top_left,
+        1.0,
+    );
+    canvas_line(
+        frame,
+        x + 1.0,
+        y + h - 1.5,
+        x + w - 1.0,
+        y + h - 1.5,
+        inner_bottom_right,
+        1.0,
+    );
+    canvas_line(
+        frame,
+        x + w - 1.5,
+        y + 1.0,
+        x + w - 1.5,
+        y + h - 1.0,
+        inner_bottom_right,
+        1.0,
+    );
+}
+
+/// Raised mini-button at a compound control's right edge
+/// (Dropdown ▾, DateBox calendar, FileChooser ⇪…):
+/// Gambas compound controls draw as one unit with the
+/// mini-button attached. Returns its width.
+#[allow(clippy::too_many_arguments)]
+fn canvas_mini_button(
+    frame: &mut Frame,
+    font: cosmic::iced::Font,
+    glyph: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    palette: ThemePalette,
+    fg: Color,
+) -> f32 {
+    let mini_w = (24.0 * scale).clamp(14.0, 30.0).min(w);
+    let mx = x + w - mini_w;
+    canvas_fill_rect(frame, mx, y, mini_w, h, hex_color(palette.hover));
+    canvas_bevel(frame, mx, y, mini_w, h, true, palette);
+    canvas_text_font(
+        frame,
+        font,
+        glyph.to_string(),
+        mx + mini_w / 2.0,
+        y + h / 2.0,
+        (13.0 * scale).clamp(8.0, 20.0),
+        fg,
+        alignment::Horizontal::Center,
+    );
+    mini_w
+}
+
+/// Sunken scrollbar: dark track, raised thumb with grip.
+fn canvas_scrollbar(frame: &mut Frame, x: f32, y: f32, h: f32, palette: ThemePalette) {
+    canvas_fill_rect(frame, x, y, 10.0, h, hex_color(palette.background));
+    canvas_bevel(frame, x, y, 10.0, h, false, palette);
+    let thumb_h = (h * 0.4).max(14.0).min(h);
+    canvas_fill_rect(
+        frame,
+        x + 1.0,
+        y + 1.0,
+        8.0,
+        thumb_h,
+        hex_color(palette.hover),
+    );
+    canvas_bevel(frame, x + 1.0, y + 1.0, 8.0, thumb_h, true, palette);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1405,6 +1531,7 @@ enum ExplorerEdit {
 /// explicit, informed click, never silent).
 #[derive(Debug, Clone)]
 struct ProjectDialogState {
+    toolkit: Toolkit,
     args: String,
     env: Vec<(String, String)>,
     working_dir: String,
@@ -1652,6 +1779,9 @@ pub enum Message {
     ProjectEnvAdd,
     ProjectEnvRemove(usize),
     ProjectStartupFormSelected(Option<String>),
+    /// GUI toolkit picker (Erin, 2026-12-16): GTK/Qt/COSMIC
+    /// for the designer form + Toolbox filtering.
+    ProjectToolkitSelected(Toolkit),
     BottomTabSelected(BottomTab),
     // Designer window (Erin, 2026-12-15): separate window
     // at launch, no dock/redock. `OpenDesigner` is the
@@ -1694,6 +1824,8 @@ pub enum Message {
     OpenAllTools,
     AllToolsWindowOpened(window::Id),
     AllToolsSearchChanged(String),
+    /// Show unsupported (greyed, not placeable) tools too.
+    AllToolsShowUnsupportedToggled(bool),
     AllToolsSelected(ControlKind),
     AllToolsCloseRequested,
     // File tabs in the main window's header bar.
@@ -2073,6 +2205,14 @@ pub enum Message {
     PropArrangementPicked(Arrangement),
     PropSpacingChanged(String),
     PropPaddingChanged(String),
+    // Gap controls batch 1 (2026-12-16): GridView /
+    // ListView Columns + Rows text, TreeView Nodes
+    // text, header toggle, selection mode picker.
+    PropColumnsChanged(String),
+    PropRowsChanged(String),
+    PropNodesChanged(String),
+    PropShowHeaderToggled(bool),
+    PropSelectionModePicked(SelectionMode),
     PropSwatchColor(String),
     // Tier 1 stage 3: Fg + colour swatches, form
     // properties (nothing selected), Events list.
@@ -2453,24 +2593,51 @@ fn paint_form_control(
     } else {
         &c.bg
     };
+    // Gambas sunken-entry face: theme background when the
+    // authored bg is the toolbox default, authored colour
+    // otherwise (recolouring a control still recolours it).
+    let entry_fill: &str = if c.bg == "#4A4A4A" {
+        palette.background
+    } else {
+        &c.bg
+    };
     match c.kind {
         // A slider is a dark track with a thumb, not a solid
         // bar of colour: a solid #A1C0EB rect is what read
         // as a "giant blue rectangle" in the bug screenshot.
         // Thumb position follows the value in its range.
         ControlKind::Slider => {
-            frame.fill(&rect, Fill::from(track));
+            // Sunken groove, accent fill, raised thumb.
+            let groove_h = (6.0 * scale).clamp(3.0, 8.0).min(h);
+            let gy = y + (h - groove_h) / 2.0;
+            canvas_fill_rect(frame, x + 2.0, gy, w - 4.0, groove_h, track);
+            canvas_bevel(frame, x + 2.0, gy, w - 4.0, groove_h, false, palette);
             let thumb_w = (14.0 * scale).max(6.0).min(w);
             let frac = if c.max > c.min {
                 ((c.clamped_value() - c.min) / (c.max - c.min)) as f32
             } else {
                 0.0
             };
-            let thumb = Path::rectangle(
-                Point::new(x + (w - thumb_w) * frac.clamp(0.0, 1.0), y),
-                Size::new(thumb_w, h),
+            let thumb_x = x + (w - thumb_w) * frac.clamp(0.0, 1.0);
+            canvas_fill_rect(frame, x + 2.0, gy, thumb_x - x, groove_h, accent);
+            canvas_fill_rect(
+                frame,
+                thumb_x,
+                y + 1.0,
+                thumb_w,
+                h - 2.0,
+                hex_color(palette.hover),
             );
-            frame.fill(&thumb, Fill::from(hex_color(&c.bg)));
+            canvas_bevel(frame, thumb_x, y + 1.0, thumb_w, h - 2.0, true, palette);
+            canvas_line(
+                frame,
+                thumb_x + thumb_w / 2.0,
+                y + 4.0,
+                thumb_x + thumb_w / 2.0,
+                y + h - 4.0,
+                muted,
+                1.0,
+            );
         }
         // Containers whose default bg is the Pluto Dark
         // form colour use the palette panel shade so
@@ -2482,30 +2649,45 @@ fn paint_form_control(
         // exactly as Panel always behaved.
         ControlKind::Panel => {
             frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            canvas_bevel(frame, x, y, w, h, true, palette);
         }
         ControlKind::Frame => {
+            // Gambas caption frame: etched border inset,
+            // caption sitting ON the top border with the
+            // panel fill behind it breaking the line.
             frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            let inset = 5.0;
+            let top = y + text_size * 0.7;
+            canvas_bevel(
+                frame,
+                x + inset,
+                top,
+                (w - inset * 2.0).max(0.0),
+                (y + h - top - inset).max(0.0),
+                false,
+                palette,
+            );
             if show_text && !c.text.is_empty() {
+                let caption_w = c.text.chars().count() as f32 * text_size * 0.58 + 10.0;
+                canvas_fill_rect(
+                    frame,
+                    x + 10.0,
+                    top - text_size * 0.55,
+                    caption_w.min(w - 16.0),
+                    text_size * 1.1,
+                    hex_color(panel_fill),
+                );
                 canvas_text_font(
                     frame,
                     font,
                     c.text.clone(),
-                    x + 8.0,
-                    y + text_size,
+                    x + 15.0,
+                    top,
                     text_size,
                     fg,
                     alignment::Horizontal::Left,
                 );
             }
-            canvas_line(
-                frame,
-                x + 4.0,
-                y + text_size * 2.0,
-                x + w - 4.0,
-                y + text_size * 2.0,
-                muted,
-                1.0,
-            );
         }
         ControlKind::ScrollArea => {
             frame.fill(&rect, Fill::from(hex_color(panel_fill)));
@@ -2527,9 +2709,8 @@ fn paint_form_control(
                     );
                 }
             }
-            // Scrollbar hint on the right edge.
-            canvas_fill_rect(frame, x + w - 8.0, y + 4.0, 4.0, h - 8.0, track);
-            canvas_fill_rect(frame, x + w - 8.0, y + 4.0, 4.0, (h - 8.0) * 0.4, accent);
+            canvas_scrollbar(frame, x + w - 11.0, y + 1.0, h - 2.0, palette);
+            canvas_bevel(frame, x, y, w, h, false, palette);
         }
         ControlKind::Tabs => {
             frame.fill(&rect, Fill::from(hex_color(panel_fill)));
@@ -2538,8 +2719,37 @@ fn paint_form_control(
                 let tab_w = w / c.items.len() as f32;
                 for (i, title) in c.items.iter().enumerate() {
                     let tx = x + i as f32 * tab_w;
+                    let tab_fill = if c.selected_index() == Some(i) {
+                        hex_color(panel_fill)
+                    } else {
+                        track
+                    };
+                    canvas_fill_rect(
+                        frame,
+                        tx + 1.0,
+                        y + 1.0,
+                        tab_w - 2.0,
+                        strip_h - 1.0,
+                        tab_fill,
+                    );
+                    canvas_bevel(
+                        frame,
+                        tx + 1.0,
+                        y + 1.0,
+                        tab_w - 2.0,
+                        strip_h,
+                        true,
+                        palette,
+                    );
                     if c.selected_index() == Some(i) {
-                        canvas_fill_rect(frame, tx, y, tab_w, strip_h, accent);
+                        canvas_fill_rect(
+                            frame,
+                            tx + 1.0,
+                            y + strip_h - 2.0,
+                            tab_w - 2.0,
+                            2.0,
+                            accent,
+                        );
                     }
                     if strip_h >= 12.0 {
                         canvas_text_font(
@@ -2549,17 +2759,21 @@ fn paint_form_control(
                             tx + tab_w / 2.0,
                             y + strip_h / 2.0,
                             small_size,
-                            if c.selected_index() == Some(i) {
-                                hex_color(palette.on_accent)
-                            } else {
-                                fg
-                            },
+                            fg,
                             alignment::Horizontal::Center,
                         );
                     }
                 }
             }
-            canvas_line(frame, x, y + strip_h, x + w, y + strip_h, muted, 1.0);
+            canvas_bevel(
+                frame,
+                x,
+                y + strip_h,
+                w,
+                (h - strip_h).max(0.0),
+                false,
+                palette,
+            );
             if show_text {
                 if let Some(i) = c.selected_index() {
                     if let Some(body) = c.page_texts.get(i) {
@@ -2578,21 +2792,28 @@ fn paint_form_control(
             }
         }
         ControlKind::CheckBox => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            // Native check: sunken square, accent tick.
             let box_size = (16.0 * scale).clamp(8.0, 20.0).min(h).min(w);
             let bx = x + 6.0;
             let by = y + (h - box_size) / 2.0;
-            canvas_stroke_rect(frame, bx, by, box_size, box_size, muted, 1.5);
+            canvas_fill_rect(
+                frame,
+                bx,
+                by,
+                box_size,
+                box_size,
+                hex_color(palette.background),
+            );
+            canvas_bevel(frame, bx, by, box_size, box_size, false, palette);
             if c.checked {
-                canvas_fill_rect(frame, bx, by, box_size, box_size, accent);
                 canvas_text_font(
                     frame,
                     font,
                     "✓".to_string(),
                     bx + box_size / 2.0,
                     by + box_size / 2.0,
-                    box_size * 0.8,
-                    hex_color(palette.on_accent),
+                    box_size * 0.9,
+                    accent,
                     alignment::Horizontal::Center,
                 );
             }
@@ -2610,7 +2831,9 @@ fn paint_form_control(
             }
         }
         ControlKind::Dropdown => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_mini_button(frame, font, "▾", x, y, w, h, scale, palette, fg);
             if show_text {
                 let (label, color) = match c.selected_index() {
                     Some(i) => (c.items[i].clone(), fg),
@@ -2626,20 +2849,9 @@ fn paint_form_control(
                     color,
                     alignment::Horizontal::Left,
                 );
-                canvas_text_font(
-                    frame,
-                    font,
-                    "▾".to_string(),
-                    x + w - 10.0,
-                    y + h / 2.0,
-                    text_size,
-                    fg,
-                    alignment::Horizontal::Center,
-                );
             }
         }
         ControlKind::Toggler => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
             let pill_w = (44.0 * scale).clamp(24.0, 52.0).min(w);
             let pill_h = (22.0 * scale).clamp(12.0, 26.0).min(h);
             let px = x + 6.0;
@@ -2652,6 +2864,7 @@ fn paint_form_control(
                 pill_h,
                 if c.checked { accent } else { track },
             );
+            canvas_bevel(frame, px, py, pill_w, pill_h, false, palette);
             let knob_r = pill_h / 2.0 - 2.0;
             let knob_x = if c.checked {
                 px + pill_w - pill_h / 2.0
@@ -2676,7 +2889,6 @@ fn paint_form_control(
             }
         }
         ControlKind::RadioGroup => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
             if c.items.is_empty() {
                 if show_text {
                     canvas_text_font(
@@ -2696,6 +2908,10 @@ fn paint_form_control(
                     let cy = y + row_h * (i as f32 + 0.5);
                     let r = (7.0 * scale).clamp(3.5, 8.0).min(row_h / 2.0 - 1.0);
                     if r > 1.0 {
+                        frame.fill(
+                            &Path::circle(Point::new(x + 14.0, cy), r),
+                            Fill::from(hex_color(palette.background)),
+                        );
                         frame.stroke(
                             &Path::circle(Point::new(x + 14.0, cy), r),
                             Stroke::default().with_color(muted).with_width(1.5),
@@ -2723,9 +2939,16 @@ fn paint_form_control(
             }
         }
         ControlKind::ProgressBar => {
-            frame.fill(&rect, Fill::from(track));
+            canvas_fill_rect(frame, x, y, w, h, hex_color(palette.background));
+            canvas_bevel(frame, x, y, w, h, false, palette);
             let frac = (c.value / 100.0).clamp(0.0, 1.0) as f32;
-            canvas_fill_rect(frame, x, y, w * frac, h, accent);
+            // Classic segmented fill.
+            let seg_w = (10.0 * scale).clamp(5.0, 14.0);
+            let mut sx = x + 2.0;
+            while sx + seg_w <= x + 2.0 + (w - 4.0) * frac {
+                canvas_fill_rect(frame, sx, y + 2.0, seg_w - 2.0, h - 4.0, accent);
+                sx += seg_w;
+            }
             if show_text {
                 canvas_text_font(
                     frame,
@@ -2759,9 +2982,52 @@ fn paint_form_control(
             // placeholder naming the path (or its
             // absence); the generated program and the
             // flex preview show the real image.
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
-            canvas_line(frame, x, y, x + w, y + h, muted, 1.0);
-            canvas_line(frame, x + w, y, x, y + h, muted, 1.0);
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            // Stock picture glyph: sun + mountains.
+            let sun_r = (9.0 * scale).clamp(4.0, 14.0).min(w / 4.0).min(h / 4.0);
+            if sun_r > 2.0 {
+                frame.fill(
+                    &Path::circle(Point::new(x + w * 0.72, y + h * 0.3), sun_r),
+                    Fill::from(hex_color(palette.highlight)),
+                );
+                canvas_line(
+                    frame,
+                    x + 6.0,
+                    y + h - 8.0,
+                    x + w * 0.38,
+                    y + h * 0.45,
+                    muted,
+                    1.5,
+                );
+                canvas_line(
+                    frame,
+                    x + w * 0.38,
+                    y + h * 0.45,
+                    x + w * 0.58,
+                    y + h - 8.0,
+                    muted,
+                    1.5,
+                );
+                canvas_line(
+                    frame,
+                    x + w * 0.5,
+                    y + h - 8.0,
+                    x + w * 0.78,
+                    y + h * 0.55,
+                    muted,
+                    1.5,
+                );
+                canvas_line(
+                    frame,
+                    x + w * 0.78,
+                    y + h * 0.55,
+                    x + w - 6.0,
+                    y + h - 8.0,
+                    muted,
+                    1.5,
+                );
+            }
             if show_text {
                 let label = if c.path.is_empty() {
                     "Image (no file chosen)".to_string()
@@ -2783,18 +3049,29 @@ fn paint_form_control(
             }
         }
         ControlKind::Divider => {
+            // Etched separator: dark line, light line under.
             canvas_line(
                 frame,
                 x + 2.0,
-                y + h / 2.0,
+                y + h / 2.0 - 0.5,
                 x + w - 2.0,
-                y + h / 2.0,
-                muted,
-                2.0,
+                y + h / 2.0 - 0.5,
+                hex_color_alpha("#000000", 0.65),
+                1.0,
+            );
+            canvas_line(
+                frame,
+                x + 2.0,
+                y + h / 2.0 + 0.5,
+                x + w - 2.0,
+                y + h / 2.0 + 0.5,
+                hex_color_alpha(palette.text, 0.4),
+                1.0,
             );
         }
         ControlKind::SearchBox => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
             if show_text {
                 canvas_text_font(
                     frame,
@@ -2819,7 +3096,9 @@ fn paint_form_control(
             }
         }
         ControlKind::SpinBox => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_mini_button(frame, font, "↕", x, y, w, h, scale, palette, fg);
             if show_text {
                 canvas_text_font(
                     frame,
@@ -2831,20 +3110,11 @@ fn paint_form_control(
                     fg,
                     alignment::Horizontal::Left,
                 );
-                canvas_text_font(
-                    frame,
-                    font,
-                    "↕".to_string(),
-                    x + w - 10.0,
-                    y + h / 2.0,
-                    text_size,
-                    fg,
-                    alignment::Horizontal::Center,
-                );
             }
         }
         ControlKind::ListBox => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
             if c.items.is_empty() {
                 if show_text {
                     canvas_text_font(
@@ -2885,9 +3155,193 @@ fn paint_form_control(
                 }
             }
         }
+        // Gap controls batch 1 (2026-12-16): data/view
+        // previews — header strip, grid lines, selected
+        // row/cell highlight, tree indent + triangles.
+        ControlKind::GridView | ControlKind::ListView => {
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            let row_h = (22.0 * scale).clamp(12.0, 26.0);
+            let mut top = y;
+            if c.columns.is_empty() {
+                if show_text {
+                    canvas_text_font(
+                        frame,
+                        font,
+                        "(no columns)".to_string(),
+                        x + 8.0,
+                        y + h / 2.0,
+                        small_size,
+                        muted,
+                        alignment::Horizontal::Left,
+                    );
+                }
+            } else {
+                let col_w = w / c.columns.len() as f32;
+                if c.show_header {
+                    canvas_fill_rect(frame, x, y, w, row_h, track);
+                    for (col, title) in c.columns.iter().enumerate() {
+                        canvas_text_font(
+                            frame,
+                            font,
+                            title.clone(),
+                            x + col as f32 * col_w + 6.0,
+                            y + row_h / 2.0,
+                            small_size,
+                            fg,
+                            alignment::Horizontal::Left,
+                        );
+                    }
+                    top += row_h;
+                }
+                for (r, row) in c.rows.iter().enumerate() {
+                    let ry = top + r as f32 * row_h;
+                    if ry + row_h > y + h {
+                        break;
+                    }
+                    let row_selected =
+                        c.selection_mode != SelectionMode::None && c.selected_index() == Some(r);
+                    if row_selected && c.kind == ControlKind::ListView {
+                        canvas_fill_rect(frame, x, ry, w, row_h, accent);
+                    }
+                    for col in 0..c.columns.len() {
+                        let cx = x + col as f32 * col_w;
+                        if row_selected && c.kind == ControlKind::GridView && col == 0 {
+                            canvas_fill_rect(frame, cx, ry, col_w, row_h, accent);
+                        }
+                        canvas_line(frame, cx, ry, cx, ry + row_h, muted, 0.5);
+                        if let Some(cell) = row.get(col) {
+                            canvas_text_font(
+                                frame,
+                                font,
+                                cell.clone(),
+                                cx + 6.0,
+                                ry + row_h / 2.0,
+                                small_size,
+                                if row_selected && (c.kind == ControlKind::ListView || col == 0) {
+                                    hex_color(palette.on_accent)
+                                } else {
+                                    fg
+                                },
+                                alignment::Horizontal::Left,
+                            );
+                        }
+                    }
+                    canvas_line(frame, x, ry + row_h, x + w, ry + row_h, muted, 0.5);
+                }
+                if c.rows.is_empty() && show_text {
+                    canvas_text_font(
+                        frame,
+                        font,
+                        "(no rows)".to_string(),
+                        x + 8.0,
+                        top + row_h / 2.0,
+                        small_size,
+                        muted,
+                        alignment::Horizontal::Left,
+                    );
+                }
+            }
+        }
+        ControlKind::TreeView => {
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            let row_h = (22.0 * scale).clamp(12.0, 26.0);
+            let mut top = y;
+            if c.show_header {
+                canvas_fill_rect(frame, x, y, w, row_h, track);
+                canvas_text_font(
+                    frame,
+                    font,
+                    if c.text.is_empty() {
+                        "Name".to_string()
+                    } else {
+                        c.text.clone()
+                    },
+                    x + 8.0,
+                    y + row_h / 2.0,
+                    small_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+                top += row_h;
+            }
+            let rows = visible_tree_rows(&c.nodes);
+            if rows.is_empty() && show_text {
+                canvas_text_font(
+                    frame,
+                    font,
+                    "(no nodes)".to_string(),
+                    x + 8.0,
+                    top + row_h / 2.0,
+                    small_size,
+                    muted,
+                    alignment::Horizontal::Left,
+                );
+            }
+            for (i, row) in rows.iter().enumerate() {
+                let ry = top + i as f32 * row_h;
+                if ry + row_h > y + h {
+                    break;
+                }
+                let selected =
+                    c.selection_mode != SelectionMode::None && c.selected_index() == Some(i);
+                if selected {
+                    canvas_fill_rect(frame, x, ry, w, row_h, accent);
+                }
+                let indent = 8.0 + row.depth as f32 * 16.0 * scale.max(0.6);
+                // Indent guide.
+                if row.depth > 0 {
+                    canvas_line(
+                        frame,
+                        x + indent - 8.0,
+                        ry,
+                        x + indent - 8.0,
+                        ry + row_h,
+                        muted,
+                        0.5,
+                    );
+                }
+                let glyph = if row.has_children {
+                    if row.expanded {
+                        "▾"
+                    } else {
+                        "▸"
+                    }
+                } else {
+                    "·"
+                };
+                let color = if selected {
+                    hex_color(palette.on_accent)
+                } else {
+                    fg
+                };
+                canvas_text_font(
+                    frame,
+                    font,
+                    glyph.to_string(),
+                    x + indent,
+                    ry + row_h / 2.0,
+                    small_size,
+                    color,
+                    alignment::Horizontal::Left,
+                );
+                canvas_text_font(
+                    frame,
+                    font,
+                    row.label.clone(),
+                    x + indent + 14.0,
+                    ry + row_h / 2.0,
+                    small_size,
+                    color,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
         // Toolbox batch 1 (Tier 2 Stage 5) previews.
         ControlKind::TextArea => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
             if show_text {
                 let (content, color) = if c.text.is_empty() {
                     (c.placeholder.clone(), muted)
@@ -2911,25 +3365,95 @@ fn paint_form_control(
                     );
                 }
             }
-            canvas_fill_rect(frame, x + w - 8.0, y + 4.0, 4.0, h - 8.0, track);
-            canvas_fill_rect(frame, x + w - 8.0, y + 4.0, 4.0, (h - 8.0) * 0.4, accent);
+            canvas_scrollbar(frame, x + w - 11.0, y + 1.0, h - 2.0, palette);
         }
         ControlKind::Timer => {
-            // Non-visual chip: dashed-feel accent outline
-            // (two strokes) + interval, so it never reads
-            // as a runtime widget.
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
-            canvas_stroke_rect(frame, x + 2.0, y + 2.0, w - 4.0, h - 4.0, accent, 1.0);
+            // Non-visual form icon (Gambas style): dashed
+            // border + clock face, never a runtime widget.
+            frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            let dash = 6.0;
+            let mut dx = x + 2.0;
+            while dx < x + w - 2.0 {
+                canvas_line(
+                    frame,
+                    dx,
+                    y + 2.0,
+                    (dx + dash).min(x + w - 2.0),
+                    y + 2.0,
+                    accent,
+                    1.0,
+                );
+                canvas_line(
+                    frame,
+                    dx,
+                    y + h - 2.0,
+                    (dx + dash).min(x + w - 2.0),
+                    y + h - 2.0,
+                    accent,
+                    1.0,
+                );
+                dx += dash * 2.0;
+            }
+            let mut dy = y + 2.0;
+            while dy < y + h - 2.0 {
+                canvas_line(
+                    frame,
+                    x + 2.0,
+                    dy,
+                    x + 2.0,
+                    (dy + dash).min(y + h - 2.0),
+                    accent,
+                    1.0,
+                );
+                canvas_line(
+                    frame,
+                    x + w - 2.0,
+                    dy,
+                    x + w - 2.0,
+                    (dy + dash).min(y + h - 2.0),
+                    accent,
+                    1.0,
+                );
+                dy += dash * 2.0;
+            }
+            let clock_r = (h / 2.0 - 5.0).clamp(4.0, 12.0);
+            let clock_c = Point::new(x + clock_r + 8.0, y + h / 2.0);
+            frame.fill(
+                &Path::circle(clock_c, clock_r),
+                Fill::from(hex_color(palette.background)),
+            );
+            frame.stroke(
+                &Path::circle(clock_c, clock_r),
+                Stroke::default().with_color(accent).with_width(1.5),
+            );
+            canvas_line(
+                frame,
+                clock_c.x,
+                clock_c.y,
+                clock_c.x,
+                clock_c.y - clock_r * 0.7,
+                fg,
+                1.5,
+            );
+            canvas_line(
+                frame,
+                clock_c.x,
+                clock_c.y,
+                clock_c.x + clock_r * 0.55,
+                clock_c.y,
+                fg,
+                1.5,
+            );
             if show_text {
                 canvas_text_font(
                     frame,
                     font,
                     format!(
-                        "◷ {} ms{}",
+                        "{} ms{}",
                         c.effective_interval_ms(),
                         if c.enabled { "" } else { " (off)" }
                     ),
-                    x + w / 2.0,
+                    x + w / 2.0 + 10.0,
                     y + h / 2.0,
                     small_size,
                     fg,
@@ -2938,7 +3462,9 @@ fn paint_form_control(
             }
         }
         ControlKind::DateBox => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_mini_button(frame, font, "▦", x, y, w, h, scale, palette, accent);
             if show_text {
                 let (label, color) = if c.text.trim().is_empty() {
                     ("YYYY-MM-DD".to_string(), muted)
@@ -2955,20 +3481,12 @@ fn paint_form_control(
                     color,
                     alignment::Horizontal::Left,
                 );
-                canvas_text_font(
-                    frame,
-                    font,
-                    "▦".to_string(),
-                    x + w - 12.0,
-                    y + h / 2.0,
-                    text_size,
-                    accent,
-                    alignment::Horizontal::Center,
-                );
             }
         }
         ControlKind::ColorButton => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            frame.fill(&rect, Fill::from(hex_color(palette.hover)));
+            canvas_bevel(frame, x, y, w, h, true, palette);
+            canvas_mini_button(frame, font, "▾", x, y, w, h, scale, palette, fg);
             let swatch = (h - 10.0).clamp(8.0, 28.0).min(w);
             canvas_fill_rect(
                 frame,
@@ -2978,14 +3496,14 @@ fn paint_form_control(
                 swatch,
                 hex_color(&c.color),
             );
-            canvas_stroke_rect(
+            canvas_bevel(
                 frame,
                 x + 6.0,
                 y + (h - swatch) / 2.0,
                 swatch,
                 swatch,
-                muted,
-                1.0,
+                false,
+                palette,
             );
             if show_text && !c.text.is_empty() {
                 canvas_text_font(
@@ -3001,12 +3519,14 @@ fn paint_form_control(
             }
         }
         ControlKind::FileChooser => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_mini_button(frame, font, "⇪", x, y, w, h, scale, palette, fg);
             if show_text {
                 let label = if c.path.trim().is_empty() {
-                    format!("⇪ {}", c.text)
+                    c.text.clone()
                 } else {
-                    format!("⇪ {}", c.path)
+                    c.path.clone()
                 };
                 canvas_text_font(
                     frame,
@@ -3021,7 +3541,8 @@ fn paint_form_control(
             }
         }
         ControlKind::MenuButton => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            frame.fill(&rect, Fill::from(hex_color(palette.hover)));
+            canvas_bevel(frame, x, y, w, h, true, palette);
             if show_text {
                 canvas_text_font(
                     frame,
@@ -3047,6 +3568,7 @@ fn paint_form_control(
         }
         ControlKind::Toolbar => {
             frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            canvas_bevel(frame, x, y, w, h, true, palette);
             if c.items.is_empty() {
                 if show_text {
                     canvas_text_font(
@@ -3064,7 +3586,23 @@ fn paint_form_control(
                 let seg_w = w / c.items.len() as f32;
                 for (i, item) in c.items.iter().enumerate() {
                     let sx = x + i as f32 * seg_w;
-                    canvas_stroke_rect(frame, sx + 3.0, y + 4.0, seg_w - 6.0, h - 8.0, muted, 1.0);
+                    canvas_fill_rect(
+                        frame,
+                        sx + 3.0,
+                        y + 4.0,
+                        seg_w - 6.0,
+                        h - 8.0,
+                        hex_color(palette.hover),
+                    );
+                    canvas_bevel(
+                        frame,
+                        sx + 3.0,
+                        y + 4.0,
+                        seg_w - 6.0,
+                        h - 8.0,
+                        true,
+                        palette,
+                    );
                     if show_text {
                         canvas_text_font(
                             frame,
@@ -3082,7 +3620,24 @@ fn paint_form_control(
         }
         ControlKind::StatusBar => {
             frame.fill(&rect, Fill::from(hex_color(panel_fill)));
-            canvas_line(frame, x, y + 1.0, x + w, y + 1.0, muted, 1.0);
+            canvas_bevel(
+                frame,
+                x + 2.0,
+                y + 2.0,
+                (w * 0.7).max(0.0),
+                h - 4.0,
+                false,
+                palette,
+            );
+            canvas_bevel(
+                frame,
+                x + w * 0.7 + 4.0,
+                y + 2.0,
+                (w * 0.3 - 6.0).max(0.0),
+                h - 4.0,
+                false,
+                palette,
+            );
             if show_text && !c.text.is_empty() {
                 canvas_text_font(
                     frame,
@@ -3097,7 +3652,9 @@ fn paint_form_control(
             }
         }
         ControlKind::PasswordBox => {
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_mini_button(frame, font, "◉", x, y, w, h, scale, palette, muted);
             if show_text {
                 let (label, color) = if c.placeholder.is_empty() {
                     ("••••••••".to_string(), fg)
@@ -3116,9 +3673,39 @@ fn paint_form_control(
                 );
             }
         }
-        _ => {
+        ControlKind::Button => {
+            // Classic raised push button.
             frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            canvas_bevel(frame, x, y, w, h, true, palette);
         }
+        ControlKind::Label => {
+            // Plain label: no box unless recoloured.
+            if c.bg != "#4A4A4A" {
+                frame.fill(&rect, Fill::from(hex_color(&c.bg)));
+            }
+        }
+        ControlKind::TextBox => {
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            if show_text && !c.text.is_empty() {
+                canvas_text_font(
+                    frame,
+                    font,
+                    c.text.clone(),
+                    x + 8.0,
+                    y + h / 2.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+    }
+    // Disabled controls grey out Gambas-style: a
+    // translucent wash over the whole widget (Timer
+    // chip already says (off), so it stays readable).
+    if !c.enabled && c.kind != ControlKind::Timer {
+        frame.fill(&rect, Fill::from(hex_color_alpha(palette.background, 0.45)));
     }
     // Selected members get the selection border; in
     // a multi-selection the PRIMARY (Properties /
@@ -3179,7 +3766,7 @@ fn paint_form_control(
     // overlapped the neighbours.
     let draws_own_text = !matches!(
         c.kind,
-        ControlKind::Button | ControlKind::Label | ControlKind::TextBox | ControlKind::Panel
+        ControlKind::Button | ControlKind::Label | ControlKind::Panel
     );
     if !draws_own_text && !c.text.is_empty() && h >= 12.0 {
         let size = ((base_size + 1.0) * scale).clamp(7.0, 64.0);
@@ -4535,6 +5122,9 @@ pub struct App {
     // survives view rebuilds (cleared on fresh open/close).
     all_tools_window: Option<window::Id>,
     all_tools_search: String,
+    /// All Tools "Show unsupported" toggle (default off:
+    /// just the project toolkit's tools, Erin 2026-12-16).
+    all_tools_show_unsupported: bool,
     designer_form_tabs: Vec<PathBuf>,
     designer_active: DesignerActive,
     /// The designer "+" add menu (New window form / New
@@ -4619,6 +5209,12 @@ pub struct App {
     /// Hex field draft while typing a colour that does not
     /// parse yet, so the field does not snap back per key.
     prop_hex_draft: Option<(ColourField, String)>,
+    /// Data/view text-field draft (Columns/Rows/Nodes):
+    /// the raw typed text for one control+field, so
+    /// reformatting the parsed value never fights the
+    /// cursor mid-edit. Canvas/codegen use the parsed
+    /// value live.
+    prop_data_draft: Option<(String, &'static str, String)>,
     /// Alignment guides shown during drag/resize (Tier 1).
     designer_guides: Vec<Guide>,
     toolbox_pending: Option<ControlKind>,
@@ -7955,6 +8551,7 @@ impl App {
             return window::gain_focus(id);
         }
         self.all_tools_search.clear();
+        self.all_tools_show_unsupported = false;
         let (id, spawn) = window::open(Self::all_tools_window_settings());
         self.all_tools_window = Some(id);
         spawn.map(|id| cosmic::Action::App(Message::AllToolsWindowOpened(id)))
@@ -7967,6 +8564,20 @@ impl App {
     fn all_tools_closed(&mut self) {
         self.all_tools_window = None;
         self.all_tools_search.clear();
+        self.all_tools_show_unsupported = false;
+    }
+
+    /// The designer form's toolkit, automatic from the
+    /// project (Erin, 2026-12-16, Gambas-style): a GTK
+    /// project's form is a GTK form, Qt project's is Qt,
+    /// everything else COSMIC. No project = COSMIC sample.
+    /// Derived live, so switching toolkit in Project
+    /// Properties refilters the Toolbox immediately.
+    fn designer_toolkit(&self) -> Toolkit {
+        self.project
+            .as_ref()
+            .map(|p| Toolkit::from_project_kind(p.kind))
+            .unwrap_or(Toolkit::Cosmic)
     }
 
     /// Recompute the Explorer outline + breadcrumbs from the
@@ -8925,6 +9536,7 @@ impl App {
             env.push((String::new(), String::new()));
         }
         self.project_dialog = Some(ProjectDialogState {
+            toolkit: self.designer_toolkit(),
             args: project_config::format_run_args(&config.run_args),
             env,
             working_dir: config.working_dir,
@@ -8974,6 +9586,31 @@ impl App {
         }
         match project_config::save_project_config(&root, &config) {
             Ok(()) => {
+                // GUI toolkit switch (Erin, 2026-12-16):
+                // applies immediately — designer badge,
+                // Toolbox/All Tools filter and Generate/Run
+                // all derive from project kind live. Honest
+                // limit, logged: scaffold dependencies in
+                // Cargo.toml are not rewritten, and reopening
+                // the project re-detects from them.
+                let previous = self.designer_toolkit();
+                if dialog.toolkit != previous {
+                    if let Some(project) = &mut self.project {
+                        project.kind = dialog.toolkit.project_kind();
+                    }
+                    if let Some(kind) = self.toolbox_pending {
+                        if !dialog.toolkit.supports(kind) {
+                            self.toolbox_pending = None;
+                        }
+                    }
+                    self.log(format!(
+                        "GUI toolkit switched {} -> {}: designer form and Toolbox now show {} tools. Cargo.toml dependencies were not rewritten — add the {} scaffold deps before Run, and reopening the project re-detects the toolkit from Cargo.toml.",
+                        previous.badge_label(),
+                        dialog.toolkit.badge_label(),
+                        dialog.toolkit.badge_label(),
+                        dialog.toolkit.badge_label()
+                    ));
+                }
                 self.project_dialog = None;
                 self.refresh_tree();
                 self.log(format!(
@@ -9026,7 +9663,7 @@ impl App {
         };
         let plan = plan_run(project_path, form.as_ref());
         let mut cargo_args = plan.args.clone();
-        if resolved.working_dir != project_path {
+        if plan.program == "cargo" && resolved.working_dir != project_path {
             cargo_args.push("--manifest-path".to_string());
             cargo_args.push(
                 project_path
@@ -9044,7 +9681,9 @@ impl App {
                 "Run: arguments {} (Project Properties).",
                 project_config::format_run_args(&resolved.args)
             ));
-            cargo_args.push("--".to_string());
+            if plan.program == "cargo" {
+                cargo_args.push("--".to_string());
+            }
             cargo_args.extend(resolved.args.iter().cloned());
         }
         if !resolved.env.is_empty() {
@@ -10609,6 +11248,11 @@ impl App {
             self.log("A process is already running — Stop it first.");
             return;
         }
+        // An open .tok file runs through tokc, whatever the
+        // project kind (Tok bolt-on, 2026-12-16).
+        if self.run_tok_file(false) {
+            return;
+        }
         // Build what is on screen: save the form and the editor
         // before regenerating anything from them.
         if self.form_dirty {
@@ -10673,6 +11317,14 @@ impl App {
                         generated.warnings,
                     )
                 }
+                RunRegeneration::TokUiComponent => {
+                    let generated = toolkit::form_to_tui(&form);
+                    (
+                        project_path.join("fmain.tui"),
+                        generated.code,
+                        generated.warnings,
+                    )
+                }
             };
             for warning in &warnings {
                 self.log(format!("Generate warning: {warning}"));
@@ -10692,12 +11344,24 @@ impl App {
                     return;
                 }
             }
-            if plan.insert_handler_stubs && !self.insert_missing_handler_stubs(&project_path, &form)
-            {
-                return;
+            if plan.insert_handler_stubs {
+                let inserted = if toolkit == Toolkit::TokUi {
+                    self.insert_missing_tok_ui_stubs(&project_path, &form)
+                } else {
+                    self.insert_missing_handler_stubs(&project_path, &form)
+                };
+                if !inserted {
+                    return;
+                }
             }
             // A regenerated file may be new to the Explorer tree.
             self.refresh_tree();
+        }
+        if plan.program.is_empty() {
+            // Tool not found (tokui/tokc): explanation above
+            // already said where it looked; nothing spawns.
+            self.bottom_tab = BottomTab::Console;
+            return;
         }
         let args: Vec<&str> = prepared.cargo_args.iter().map(String::as_str).collect();
         let env: Vec<(&str, &str)> = prepared
@@ -10705,7 +11369,111 @@ impl App {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        self.spawn_cargo_in(&args, &plan.label, &env, &prepared.cwd);
+        self.spawn_program_in(&plan.program, &args, &plan.label, &env, &prepared.cwd);
+    }
+
+    /// Insert missing tok-js handler stubs into `fmain.js`
+    /// (created whole when absent; append-only otherwise —
+    /// user handlers are never overwritten).
+    fn insert_missing_tok_ui_stubs(&mut self, project_path: &std::path::Path, form: &Form) -> bool {
+        let js_path = project_path.join("fmain.js");
+        match std::fs::read_to_string(&js_path) {
+            Ok(existing) => {
+                let missing = toolkit::tok_ui_js_missing_stubs(form, &existing);
+                if missing.is_empty() {
+                    return true;
+                }
+                match std::fs::write(&js_path, format!("{existing}{missing}")) {
+                    Ok(()) => {
+                        self.log("Added missing tok-js handler stubs to fmain.js.");
+                        true
+                    }
+                    Err(e) => {
+                        self.log(format!(
+                            "Cannot write {}: {e} — not running.",
+                            js_path.display()
+                        ));
+                        false
+                    }
+                }
+            }
+            Err(_) => match std::fs::write(&js_path, toolkit::form_to_tok_ui_js(form).code) {
+                Ok(()) => {
+                    self.log("Created fmain.js with tok-js handler stubs.");
+                    true
+                }
+                Err(e) => {
+                    self.log(format!(
+                        "Cannot write {}: {e} — not running.",
+                        js_path.display()
+                    ));
+                    false
+                }
+            },
+        }
+    }
+
+    /// Run/Build for an open `.tok` file: compile with tokc
+    /// (found via rustide_core::tok), then run the .elf for
+    /// Run. Returns true when it handled the action (also
+    /// when tokc is missing — logged, never silent).
+    fn run_tok_file(&mut self, build_only: bool) -> bool {
+        let Some(path) = self.editor_path.clone() else {
+            return false;
+        };
+        if path.extension().is_none_or(|e| e != "tok") {
+            return false;
+        }
+        let Some(project_path) = self.project.as_ref().map(|p| p.path.clone()) else {
+            self.log("No project open — create or open a project first.");
+            return true;
+        };
+        if self.running.is_some() {
+            self.log("A process is already running — Stop it first.");
+            return true;
+        }
+        if self.editor_dirty {
+            self.save_code();
+        }
+        let Some(tool) = rustide_core::tok::find_tokc(&project_path) else {
+            self.log(format!(
+                "tokc not found — looked in {}. Install Tok or set TOKC=/path/to/tokc.",
+                rustide_core::tok::tokc_search_description(&project_path)
+            ));
+            self.bottom_tab = BottomTab::Console;
+            return true;
+        };
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "main".to_string());
+        let file = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "main.tok".to_string());
+        let compile = tool.display_command(&[
+            file,
+            "--target".to_string(),
+            "x86_64".to_string(),
+            "--exe".to_string(),
+            "-o".to_string(),
+            stem.clone(),
+        ]);
+        let cwd = path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or(project_path);
+        let (script, label) = if build_only {
+            (compile, format!("tokc build {stem}.tok"))
+        } else {
+            (
+                format!("{compile} && ./{stem}.elf"),
+                format!("tokc run {stem}.tok"),
+            )
+        };
+        self.log(format!("Tok: {label} (tokc found at {}).", tool.found_at));
+        self.spawn_program_in("sh", &["-c", &script], &label, &[], &cwd);
+        true
     }
 
     /// Add the pinned libcosmic dependency to the project's
@@ -10832,6 +11600,19 @@ impl App {
         extra_env: &[(&str, &str)],
         cwd: &std::path::Path,
     ) -> bool {
+        self.spawn_program_in("cargo", args, label, extra_env, cwd)
+    }
+
+    /// [`Self::spawn_cargo_in`] for any program (tokui/tokc
+    /// plans): same streaming, Stop, and console shape.
+    fn spawn_program_in(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        label: &str,
+        extra_env: &[(&str, &str)],
+        cwd: &std::path::Path,
+    ) -> bool {
         if self.project.is_none() {
             self.log("No project open — create or open a project first.");
             return false;
@@ -10847,12 +11628,12 @@ impl App {
             self.save_code();
         }
         self.log(format!(
-            "$ cargo {}  (in {})",
+            "$ {program} {}  (in {})",
             args.join(" "),
             cwd.display()
         ));
         match Running::spawn_env(
-            "cargo",
+            program,
             args,
             cwd,
             &[
@@ -10868,7 +11649,7 @@ impl App {
                 true
             }
             Err(e) => {
-                self.log(format!("Cannot run cargo: {e}"));
+                self.log(format!("Cannot run {program}: {e}"));
                 false
             }
         }
@@ -10898,6 +11679,20 @@ impl App {
                     console_grew = true;
                 }
                 OutputLine::Stderr(l) => {
+                    // Tok/tok-ui compiler errors land in
+                    // Problems too (file:line, clickable).
+                    if let Some(diag) = rustide_core::tok::parse_tok_diagnostic(&l) {
+                        let entry = LspDiagnostic {
+                            file: diag.file,
+                            line: diag.line,
+                            col: 1,
+                            severity: 1,
+                            message: diag.message,
+                        };
+                        if !self.lsp_diagnostics.contains(&entry) {
+                            self.lsp_diagnostics.push(entry);
+                        }
+                    }
                     let parsed = classify_stderr_line(&l);
                     if parsed.level == LogLevel::Panic {
                         saw_panic = true;
@@ -12157,6 +12952,15 @@ impl App {
                     format!("by hand it is `cargo run --bin {bin_stem}`."),
                 )
             }
+            Toolkit::TokUi => {
+                let generated = toolkit::form_to_tui(&form);
+                (
+                    project_path.join("fmain.tui"),
+                    generated.code,
+                    generated.warnings,
+                    "Run (F5) regenerates it and compiles with tokui to fmain.html + fmain.ppm; handlers in fmain.js.".to_string(),
+                )
+            }
             Toolkit::Cosmic => (
                 project_path.join("src").join("bin").join(&file_name),
                 codegen::form_to_rust_code(&form),
@@ -12189,11 +12993,22 @@ impl App {
             .unwrap_or(Ok(()))
             .and_then(|()| std::fs::write(&path, code));
         match write {
-            Ok(()) => self.log(format!(
-                "Generated {} program: {} — {hint}",
-                toolkit.label(),
-                path.display()
-            )),
+            Ok(()) => {
+                self.log(format!(
+                    "Generated {} program: {} — {hint}",
+                    toolkit.label(),
+                    path.display()
+                ));
+                if toolkit == Toolkit::TokUi {
+                    let js_path = project_path.join("fmain.js");
+                    if !js_path.exists() {
+                        match std::fs::write(&js_path, toolkit::form_to_tok_ui_js(&form).code) {
+                            Ok(()) => self.log("Created fmain.js with tok-js handler stubs."),
+                            Err(e) => self.log(format!("Cannot write {}: {e}", js_path.display())),
+                        }
+                    }
+                }
+            }
             Err(e) => self.log(format!("Could not write {}: {e}", path.display())),
         }
         self.bottom_tab = BottomTab::Console;
@@ -12951,6 +13766,9 @@ impl App {
                         ProjectKind::Gnome => {
                             "Creates: Cargo.toml (gtk4-rs), src/main.rs (GTK window,                              HeaderBar client-side decorations, button handler).                              Code project — the form designer targets COSMIC today.                              Build needs system GTK 4 dev libraries."
                         }
+                        ProjectKind::TokUi => {
+                            "Creates: tokui.toml, forms/FMain.form.json (Hello button),                              fmain.tui (generated tok-ui component), fmain.js (tok-js                              handlers), main.tok (Tok program). No Cargo project —                              Run compiles the component with tokui; .tok files build                              with tokc."
+                        }
                         ProjectKind::Library => {
                             "Creates: Cargo.toml, src/lib.rs with a starter function."
                         }
@@ -13296,6 +14114,7 @@ impl Application for App {
             designer_focused: false,
             all_tools_window: None,
             all_tools_search: String::new(),
+            all_tools_show_unsupported: false,
             main_tab_scroll: 0,
             designer_tab_scroll: 0,
             main_window_width: 1280.0,
@@ -13329,6 +14148,7 @@ impl Application for App {
             prop_picker: None,
             prop_notice: None,
             prop_hex_draft: None,
+            prop_data_draft: None,
             designer_guides: Vec::new(),
             toolbox_pending: None,
             designer_zoom: None,
@@ -13702,6 +14522,11 @@ impl Application for App {
             | Message::PropArrangementPicked(_)
             | Message::PropSpacingChanged(_)
             | Message::PropPaddingChanged(_)
+            | Message::PropColumnsChanged(_)
+            | Message::PropRowsChanged(_)
+            | Message::PropNodesChanged(_)
+            | Message::PropShowHeaderToggled(_)
+            | Message::PropSelectionModePicked(_)
             | Message::PropSwatchColor(_)
             | Message::PropFgChanged(_)
             | Message::PropSwatchBg(_)
@@ -14049,7 +14874,11 @@ impl Application for App {
                         self.log(format!("Created project {}", path.display()));
                         let task = self.open_project(path);
                         if self.wizard_first_check {
-                            self.spawn_cargo(&["check"], "cargo check (first build)");
+                            if self.np_kind == ProjectKind::TokUi {
+                                self.log("Tok/tok-ui project: no cargo check — Run (F5) compiles fmain.tui with tokui.");
+                            } else {
+                                self.spawn_cargo(&["check"], "cargo check (first build)");
+                            }
                         }
                         task
                     }
@@ -14717,7 +15546,9 @@ impl Application for App {
                 Task::none()
             }
             Message::Build => {
-                self.spawn_cargo(&["check"], "cargo check");
+                if !self.run_tok_file(true) {
+                    self.spawn_cargo(&["check"], "cargo check");
+                }
                 Task::none()
             }
             Message::Debug => {
@@ -15074,6 +15905,12 @@ impl Application for App {
                 }
                 Task::none()
             }
+            Message::ProjectToolkitSelected(toolkit) => {
+                if let Some(dialog) = &mut self.project_dialog {
+                    dialog.toolkit = toolkit;
+                }
+                Task::none()
+            }
             Message::BottomTabSelected(tab) => {
                 self.bottom_tab = tab;
                 Task::none()
@@ -15213,7 +16050,21 @@ impl Application for App {
                 self.all_tools_search = query;
                 Task::none()
             }
+            Message::AllToolsShowUnsupportedToggled(show) => {
+                self.all_tools_show_unsupported = show;
+                Task::none()
+            }
             Message::AllToolsSelected(kind) => {
+                // Greyed unsupported rows are not placeable;
+                // a stale pick explains itself, never places.
+                if let Some(reason) = self.designer_toolkit().unsupported_reason(kind) {
+                    self.log(format!(
+                        "{} is not placeable in a {} project: {reason}.",
+                        kind.label(),
+                        self.designer_toolkit().badge_label()
+                    ));
+                    return Task::none();
+                }
                 // Picking a tool arms placement exactly like
                 // a side Toolbox click, then closes All Tools
                 // and raises the designer so the armed state
@@ -16563,6 +17414,14 @@ impl Application for App {
                 Task::none()
             }
             Message::ToolboxSelected(kind) => {
+                if let Some(reason) = self.designer_toolkit().unsupported_reason(kind) {
+                    self.log(format!(
+                        "{} is not placeable in a {} project: {reason}.",
+                        kind.label(),
+                        self.designer_toolkit().badge_label()
+                    ));
+                    return Task::none();
+                }
                 // Double-click a toolbox entry (second press
                 // of the same kind within 400 ms — buttons
                 // have no double-click event) inserts at the
@@ -17828,6 +18687,59 @@ impl Application for App {
                         form.apply_arrangement(&id);
                         self.form_dirty = true;
                     }
+                }
+                Task::none()
+            }
+            Message::PropColumnsChanged(v) => {
+                self.prop_edit_begin("columns");
+                if let Some(id) = self.selected_control.clone() {
+                    self.prop_data_draft = Some((id, "columns", v.clone()));
+                }
+                if let Some(c) = self.selected_control_mut() {
+                    c.columns = parse_columns(&v);
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropRowsChanged(v) => {
+                self.prop_edit_begin("rows");
+                if let Some(id) = self.selected_control.clone() {
+                    self.prop_data_draft = Some((id, "rows", v.clone()));
+                }
+                if let Some(c) = self.selected_control_mut() {
+                    c.rows = parse_rows(&v);
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropNodesChanged(v) => {
+                self.prop_edit_begin("nodes");
+                if let Some(id) = self.selected_control.clone() {
+                    self.prop_data_draft = Some((id, "nodes", v.clone()));
+                }
+                if let Some(c) = self.selected_control_mut() {
+                    c.nodes = parse_nodes(&v);
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropShowHeaderToggled(v) => {
+                if self.selected_control.is_some() {
+                    self.discrete_edit_begin();
+                }
+                if let Some(c) = self.selected_control_mut() {
+                    c.show_header = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropSelectionModePicked(mode) => {
+                if self.selected_control.is_some() {
+                    self.discrete_edit_begin();
+                }
+                if let Some(c) = self.selected_control_mut() {
+                    c.selection_mode = mode;
+                    self.form_dirty = true;
                 }
                 Task::none()
             }
@@ -19546,6 +20458,47 @@ impl App {
                     .into(),
             );
         }
+
+        // GUI toolkit (Erin, 2026-12-16): automatic from
+        // the project, Gambas-style — the form and Toolbox
+        // follow it. Picking another + Save refilters the
+        // Toolbox immediately (deps note in the log).
+        items.push(widget::text::heading("GUI toolkit").into());
+        items.push(
+            widget::text(
+                "The designer form's toolkit: Toolbox and All Tools show just this toolkit's tools, and Generate/Run target it. Switching does not rewrite Cargo.toml dependencies.",
+            )
+            .into(),
+        );
+        items.push(
+            widget::row(
+                [Toolkit::Cosmic, Toolkit::Gtk, Toolkit::Qt, Toolkit::TokUi]
+                    .into_iter()
+                    .map(|toolkit| {
+                        let label = format!(
+                            "{} {}",
+                            if dialog.toolkit == toolkit {
+                                "✓"
+                            } else {
+                                " "
+                            },
+                            toolkit.label()
+                        );
+                        let button = if dialog.toolkit == toolkit {
+                            widget::button::standard(label)
+                        } else {
+                            widget::button::text(label)
+                        };
+                        button
+                            .on_press(Message::ProjectToolkitSelected(toolkit))
+                            .into()
+                    })
+                    .collect::<Vec<Element<'_, Message>>>(),
+            )
+            .spacing(6)
+            .into(),
+        );
+        items.push(widget::divider::horizontal::default().into());
 
         // Startup form selector: every .form.json in the
         // project, plus "(none)".
@@ -23743,6 +24696,7 @@ impl App {
             // Generate target follows the project toolkit.
             let generate_label = match self.project.as_ref().map(|p| p.kind) {
                 Some(ProjectKind::Kde) => "Generate program → qml/main.qml",
+                Some(ProjectKind::TokUi) => "Generate program → fmain.tui",
                 _ => "Generate program → src/bin",
             };
             items.push(centred_row(
@@ -23949,9 +24903,21 @@ impl App {
     /// double-click toggles maximise. The WM/taskbar title
     /// stays "RustyIDE — Designer" (`DesignerWindowOpened`).
     fn designer_header(&self) -> Element<'_, Message> {
+        let palette = self.palette();
+        // Toolkit badge (Erin, 2026-12-16): the form's
+        // toolkit is automatic from the project — GTK
+        // project, GTK form, GTK tools only.
+        let toolkit = self.designer_toolkit();
         widget::header_bar()
             .focused(true)
             .start(widget::text::heading("Designer"))
+            .start(
+                widget::container(widget::text(toolkit.badge_label()).size(12))
+                    .padding([2, 8])
+                    .class(cosmic::theme::Container::custom(move |_theme| {
+                        surface_style(palette, palette.surface, 8.0, true)
+                    })),
+            )
             .start(self.designer_tab_bar())
             .on_close(Message::DesignerWindowCloseRequested)
             .on_drag(Message::DesignerWindowDrag)
@@ -24344,12 +25310,23 @@ impl App {
     /// placement, so it gets the schema picker instead.
     fn toolbox_view(&self, width: f32) -> Element<'_, Message> {
         let palette = self.palette();
+        let toolkit = self.designer_toolkit();
+        let common = toolkit.common_kinds();
         let mut items: Vec<Element<'_, Message>> =
             vec![widget::container(self.caps_head("Toolbox"))
                 .padding([10, 10, 4, 10])
                 .width(Length::Fill)
                 .into()];
-        for (first, second) in toolbox_pairs(&ControlKind::COMMON) {
+        items.push(
+            widget::text(format!(
+                "{} tools — just this toolkit's, to lessen the mess.",
+                toolkit.badge_label()
+            ))
+            .size(11)
+            .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+            .into(),
+        );
+        for (first, second) in toolbox_pairs(&common) {
             let kinds = [Some(first), second];
             let mut cells: Vec<Element<'_, Message>> = kinds
                 .iter()
@@ -24379,7 +25356,7 @@ impl App {
         // 2026-12-16). Suggested style so it reads as the
         // way to the full zoo, not another tool.
         items.push(
-            widget::button::suggested(format!("All Tools… ({})", ControlKind::ALL.len()))
+            widget::button::suggested(format!("All Tools… ({})", toolkit.supported_kinds().len()))
                 .padding([7, 6])
                 .width(Length::Fill)
                 .on_press(Message::OpenAllTools)
@@ -24426,51 +25403,87 @@ impl App {
     /// apply here).
     fn all_tools_view(&self) -> Element<'_, Message> {
         let palette = self.palette();
-        let groups = ControlKind::all_tools_filtered(&self.all_tools_search);
-        let shown: usize = groups.iter().map(|(_, kinds)| kinds.len()).sum();
+        // Toolkit-filtered (Erin, 2026-12-16): just the
+        // project toolkit's tools by default; unsupported
+        // kinds only via the toggle, greyed + reason, not
+        // placeable. Search applies within the filter.
+        let toolkit = self.designer_toolkit();
+        let supported_total = toolkit.supported_kinds().len();
+        let groups = toolkit::all_tools_for_toolkit(
+            toolkit,
+            &self.all_tools_search,
+            self.all_tools_show_unsupported,
+        );
+        let shown: usize = groups.iter().map(|(_, rows)| rows.len()).sum();
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         if groups.is_empty() {
             items.push(
                 widget::text(format!(
-                    "No tools match “{}”. Clear the search to see all {}.",
+                    "No {} tools match \u{201c}{}\u{201d}. Clear the search to see all {supported_total}{}.",
+                    toolkit.badge_label(),
                     self.all_tools_search.trim(),
-                    ControlKind::ALL.len()
+                    if self.all_tools_show_unsupported {
+                        ""
+                    } else {
+                        ", or turn on Show unsupported"
+                    }
                 ))
                 .into(),
             );
         }
-        for (group, kinds) in groups {
+        for (group, rows) in groups {
             items.push(
                 widget::container(self.caps_head(group))
                     .padding([10, 2, 2, 2])
                     .width(Length::Fill)
                     .into(),
             );
-            for kind in kinds {
-                let armed = self.toolbox_pending == Some(kind);
-                let label = format!(
-                    "{}  {}{} — {}",
-                    kind.glyph(),
-                    kind.label(),
-                    if armed { " ✓ placing" } else { "" },
-                    kind.description()
-                );
-                items.push(
-                    widget::button::custom(nowrap_text(label).size(13))
-                        .class(cosmic::theme::Button::Standard)
+            for row in rows {
+                let kind = row.kind;
+                if row.supported {
+                    let armed = self.toolbox_pending == Some(kind);
+                    let label = format!(
+                        "{}  {}{} — {}",
+                        kind.glyph(),
+                        kind.label(),
+                        if armed { " ✓ placing" } else { "" },
+                        kind.description()
+                    );
+                    items.push(
+                        widget::button::custom(nowrap_text(label).size(13))
+                            .class(cosmic::theme::Button::Standard)
+                            .padding([6, 8])
+                            .width(Length::Fill)
+                            .on_press(Message::AllToolsSelected(kind))
+                            .into(),
+                    );
+                } else {
+                    let reason = toolkit
+                        .unsupported_reason(kind)
+                        .unwrap_or_else(|| "unsupported".to_string());
+                    items.push(
+                        widget::container(
+                            widget::text(format!(
+                                "{}  {} — not supported by {}: {reason}",
+                                kind.glyph(),
+                                kind.label(),
+                                toolkit.badge_label()
+                            ))
+                            .size(13)
+                            .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
+                        )
                         .padding([6, 8])
                         .width(Length::Fill)
-                        .on_press(Message::AllToolsSelected(kind))
                         .into(),
-                );
+                    );
+                }
             }
         }
         let header = widget::row(vec![
-            widget::text::heading("All Tools").into(),
+            widget::text::heading(format!("All Tools — {}", toolkit.badge_label())).into(),
             widget::text(format!(
-                "{} of {} controls — click one to place it on the form",
-                shown,
-                ControlKind::ALL.len()
+                "{shown} shown · {supported_total} {} controls — click one to place it on the form",
+                toolkit.badge_label()
             ))
             .size(12)
             .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
@@ -24482,13 +25495,22 @@ impl App {
         ])
         .spacing(10)
         .align_y(cosmic::iced::Alignment::Center);
-        let search = widget::text_input(
-            "Search tools… (name, description or group)",
-            self.all_tools_search.as_str(),
-        )
-        .id(WidgetId::new(ALL_TOOLS_SEARCH_ID))
-        .on_input(Message::AllToolsSearchChanged)
-        .width(Length::Fill);
+        let search = widget::row(vec![
+            widget::text_input(
+                "Search tools… (name, description or group)",
+                self.all_tools_search.as_str(),
+            )
+            .id(WidgetId::new(ALL_TOOLS_SEARCH_ID))
+            .on_input(Message::AllToolsSearchChanged)
+            .width(Length::Fill)
+            .into(),
+            widget::checkbox(self.all_tools_show_unsupported)
+                .on_toggle(Message::AllToolsShowUnsupportedToggled)
+                .into(),
+            widget::text("Show unsupported").size(12).into(),
+        ])
+        .spacing(8)
+        .align_y(cosmic::iced::Alignment::Center);
         widget::container(
             widget::column(vec![
                 header.into(),
@@ -25891,6 +26913,18 @@ impl App {
         if let Some(notice) = &self.prop_notice {
             items.push(widget::text(format!("⚠ {notice}")).into());
         }
+        // Existing controls the project toolkit cannot map
+        // (Erin, 2026-12-16): visible warning, never
+        // silently removed from the form.
+        if let Some(form) = &self.form {
+            for warning in toolkit::form_unsupported_warnings(form, self.designer_toolkit()) {
+                items.push(
+                    widget::text(format!("⚠ {warning}"))
+                        .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
+                        .into(),
+                );
+            }
+        }
         match self.selected_control() {
             Some(control) => {
                 if self.selected_controls.len() > 1 {
@@ -26011,6 +27045,7 @@ impl App {
                     ControlKind::DateBox => "Date (YYYY-MM-DD, empty = today)",
                     ControlKind::FileChooser => "Button label",
                     ControlKind::TextArea => "Initial text",
+                    ControlKind::TreeView => "Header title",
                     _ => "Text",
                 };
                 // Timer / Toolbar / PasswordBox have no
@@ -26019,7 +27054,11 @@ impl App {
                 // (a password never starts authored).
                 if !matches!(
                     c.kind,
-                    ControlKind::Timer | ControlKind::Toolbar | ControlKind::PasswordBox
+                    ControlKind::Timer
+                        | ControlKind::Toolbar
+                        | ControlKind::PasswordBox
+                        | ControlKind::GridView
+                        | ControlKind::ListView
                 ) {
                     items.push(self.prop_field(
                         text_label,
@@ -26087,6 +27126,92 @@ impl App {
                 }
                 if c.kind.has_items() {
                     items.extend(self.items_editor(&c));
+                }
+                if c.kind.is_data_view() {
+                    let draft = |field: &'static str, formatted: String| -> String {
+                        match &self.prop_data_draft {
+                            Some((id, draft_field, value))
+                                if *id == c.id && *draft_field == field =>
+                            {
+                                value.clone()
+                            }
+                            _ => formatted,
+                        }
+                    };
+                    if c.kind == ControlKind::TreeView {
+                        items.push(self.prop_field(
+                            "Nodes (; between, - per depth)",
+                            c.nodes != defaults.nodes,
+                            "Documents; -Report.txt; Pictures",
+                            draft("nodes", format_nodes(&c.nodes)),
+                            Message::PropNodesChanged,
+                        ));
+                        items.push(widget::text(
+                            "One - per depth level: Documents; -Report.txt; -Projects; --RustyIDE. Editing Nodes starts every node expanded. Selected index counts visible rows.",
+                        ).into());
+                    } else {
+                        items.push(self.prop_field(
+                            "Columns (| between)",
+                            c.columns != defaults.columns,
+                            "Name | Value | Notes",
+                            draft("columns", format_columns(&c.columns)),
+                            Message::PropColumnsChanged,
+                        ));
+                        items.push(self.prop_field(
+                            "Rows (; between, | between cells)",
+                            c.rows != defaults.rows,
+                            "Alpha | 1; Beta | 2",
+                            draft("rows", format_rows(&c.rows)),
+                            Message::PropRowsChanged,
+                        ));
+                        items.push(widget::text(if c.kind == ControlKind::GridView {
+                            "GridView selects a cell; re-clicking the selected cell fires Activate. Selected index is the row."
+                        } else {
+                            "ListView selects a whole row; re-clicking it fires Activate."
+                        }).into());
+                    }
+                    items.push(
+                        widget::row(vec![
+                            widget::text("Show header")
+                                .font(self.bold_if(!c.show_header))
+                                .into(),
+                            widget::checkbox(c.show_header)
+                                .on_toggle(Message::PropShowHeaderToggled)
+                                .into(),
+                        ])
+                        .spacing(6)
+                        .into(),
+                    );
+                    items.push(
+                        widget::text("Selection mode")
+                            .font(self.bold_if(!c.selection_mode.is_single()))
+                            .into(),
+                    );
+                    items.push(
+                        widget::row(
+                            SelectionMode::ALL
+                                .iter()
+                                .map(|mode| {
+                                    let mode = *mode;
+                                    widget::button::standard(mode.label())
+                                        .on_press(Message::PropSelectionModePicked(mode))
+                                        .class(if c.selection_mode == mode {
+                                            cosmic::theme::Button::Suggested
+                                        } else {
+                                            cosmic::theme::Button::Standard
+                                        })
+                                        .into()
+                                })
+                                .collect::<Vec<Element<'_, Message>>>(),
+                        )
+                        .spacing(4)
+                        .into(),
+                    );
+                    if c.selection_mode == SelectionMode::None {
+                        items.push(widget::text(
+                            "⚠ Selection mode None: rows do not select and the Select handler is not called.",
+                        ).into());
+                    }
                 }
                 if c.kind.has_value() {
                     items.push(self.prop_field(
@@ -28271,6 +29396,7 @@ mod tests {
             designer_focused: false,
             all_tools_window: None,
             all_tools_search: String::new(),
+            all_tools_show_unsupported: false,
             main_tab_scroll: 0,
             designer_tab_scroll: 0,
             main_window_width: 1280.0,
@@ -28304,6 +29430,7 @@ mod tests {
             prop_picker: None,
             prop_notice: None,
             prop_hex_draft: None,
+            prop_data_draft: None,
             designer_guides: Vec::new(),
             toolbox_pending: None,
             designer_zoom: None,
@@ -28669,6 +29796,68 @@ mod tests {
         ] {
             assert!(!ControlKind::COMMON.contains(&kind), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn toolkit_filtered_toolbox_badge_toggle_and_switch() {
+        // Erin, 2026-12-16: GTK project -> GTK form badge,
+        // just GTK tools; unsupported greyed via toggle,
+        // not placeable; Project Properties switch
+        // refilters immediately.
+        let mut app = test_app();
+        assert_eq!(app.designer_toolkit(), Toolkit::Cosmic);
+        app.project = Some(Project::new(
+            "gtk-app",
+            ProjectKind::Gnome,
+            std::env::temp_dir(),
+        ));
+        assert_eq!(app.designer_toolkit(), Toolkit::Gtk);
+        assert_eq!(app.designer_toolkit().badge_label(), "GTK");
+        assert_eq!(app.designer_toolkit().supported_kinds().len(), 29);
+        // Toggle default off, fresh open resets it.
+        assert!(!app.all_tools_show_unsupported);
+        let _ = app.update(Message::OpenAllTools);
+        let _ = app.update(Message::AllToolsShowUnsupportedToggled(true));
+        assert!(app.all_tools_show_unsupported);
+        // Unsupported pick refused visibly, nothing armed,
+        // window stays open.
+        let _ = app.update(Message::AllToolsSelected(ControlKind::FileChooser));
+        assert_eq!(app.toolbox_pending, None);
+        assert!(app.all_tools_window.is_some());
+        assert!(logged(&app, "not placeable in a GTK project"));
+        let _ = app.update(Message::AllToolsCloseRequested);
+        assert!(!app.all_tools_show_unsupported);
+        // Side pick of unsupported kind refused too.
+        let _ = app.update(Message::ToolboxSelected(ControlKind::MenuButton));
+        assert_eq!(app.toolbox_pending, None);
+        // Existing unsupported control warns, stays put.
+        let mut form = Form::new("FMain", 640, 480);
+        form.add_control(ControlKind::FileChooser, 0, 0);
+        app.form = Some(form);
+        let warnings =
+            toolkit::form_unsupported_warnings(app.form.as_ref().unwrap(), app.designer_toolkit());
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 1);
+        // Switch toolkit in Project Properties: save
+        // applies immediately (temp project dir).
+        let dir = std::env::temp_dir().join(format!(
+            "rustide-test-toolkit-switch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        app.project = Some(Project::new("gtk-app", ProjectKind::Gnome, &dir));
+        app.toolbox_pending = Some(ControlKind::DateBox);
+        app.project_properties_open();
+        assert_eq!(app.project_dialog.as_ref().unwrap().toolkit, Toolkit::Gtk);
+        let _ = app.update(Message::ProjectToolkitSelected(Toolkit::Qt));
+        app.project_properties_save();
+        assert_eq!(app.designer_toolkit(), Toolkit::Qt);
+        assert_eq!(app.designer_toolkit().supported_kinds().len(), 30);
+        // DateBox unsupported on Qt: armed tool disarmed.
+        assert_eq!(app.toolbox_pending, None);
+        assert!(logged(&app, "GUI toolkit switched GTK -> Qt"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -31858,6 +33047,42 @@ mod tests {
         let mut tree = cosmic::iced::core::widget::Tree::empty();
         build_frame(&mut tree, app.properties_view(260.0));
         build_frame(&mut tree, app.properties_view(260.0));
+    }
+
+    #[test]
+    fn gap_control_property_edits_and_panel_builds() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 900, 600));
+        app.designer_active = DesignerActive::Form(0);
+        let _ = app.update(Message::CanvasPlace(ControlKind::GridView, 100.0, 80.0));
+        let _ = app.update(Message::PropColumnsChanged("A | B".into()));
+        let _ = app.update(Message::PropRowsChanged("x | 1; y | 2".into()));
+        let _ = app.update(Message::PropShowHeaderToggled(false));
+        let _ = app.update(Message::PropSelectionModePicked(SelectionMode::Multiple));
+        let c = app.selected_control().unwrap();
+        assert_eq!(c.columns, vec!["A".to_string(), "B".to_string()]);
+        assert_eq!(c.rows.len(), 2);
+        assert!(!c.show_header);
+        assert_eq!(c.selection_mode, SelectionMode::Multiple);
+        // Draft keeps raw text while typing.
+        assert_eq!(
+            app.prop_data_draft
+                .as_ref()
+                .map(|(_, f, v)| (*f, v.as_str())),
+            Some(("rows", "x | 1; y | 2"))
+        );
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        build_frame(&mut tree, app.properties_view(260.0));
+        // TreeView nodes edit + panel builds.
+        let _ = app.update(Message::CanvasPlace(ControlKind::TreeView, 100.0, 320.0));
+        let _ = app.update(Message::PropNodesChanged("Root; -Child; Other".into()));
+        let c = app.selected_control().unwrap();
+        assert_eq!(c.nodes.len(), 2);
+        assert_eq!(c.nodes[0].children[0].label, "Child");
+        build_frame(&mut tree, app.properties_view(260.0));
+        // Undo the nodes edit (coalesced text edit).
+        let _ = app.update(Message::FormUndo);
+        assert_eq!(app.selected_control().unwrap().nodes.len(), 3);
     }
 
     #[test]

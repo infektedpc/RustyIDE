@@ -19,7 +19,7 @@
 //! the on-box build is the remaining proof.
 
 use crate::codegen::{snake_ident, GENERATED_PROGRAM_MARKER};
-use crate::form::{BorderStyle, Control, ControlKind, Form};
+use crate::form::{flatten_tree_nodes, BorderStyle, Control, ControlKind, Form, SelectionMode};
 use crate::project::ProjectKind;
 use std::collections::HashSet;
 
@@ -29,6 +29,12 @@ pub enum Toolkit {
     Cosmic,
     Gtk,
     Qt,
+    /// tok-ui component (`.tui`) + tok-js handlers — the
+    /// Tok family's own UI target (Erin, 2026-12-16).
+    /// Syntax/API per `tok-ui/SPEC.md` + `runtime/`:
+    /// 30 flow-layout primitives, `id=` binding,
+    /// `ui.on(id, "click", fn)` in the runtime prelude.
+    TokUi,
 }
 
 impl Toolkit {
@@ -36,6 +42,7 @@ impl Toolkit {
         match kind {
             ProjectKind::Kde => Toolkit::Qt,
             ProjectKind::Gnome => Toolkit::Gtk,
+            ProjectKind::TokUi => Toolkit::TokUi,
             _ => Toolkit::Cosmic,
         }
     }
@@ -45,8 +52,166 @@ impl Toolkit {
             Toolkit::Cosmic => "COSMIC (libcosmic)",
             Toolkit::Gtk => "GTK 4 (gtk4-rs)",
             Toolkit::Qt => "Qt 6 (cxx-qt + QML)",
+            Toolkit::TokUi => "tok-ui (Tok + tok-js)",
         }
     }
+
+    /// Short badge shown in the designer header / form tab
+    /// row (Erin, 2026-12-16: the project's GUI toolkit is
+    /// automatic, Gambas-style — a GTK project's form is a
+    /// GTK form and its Toolbox shows just GTK tools).
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Toolkit::Cosmic => "COSMIC",
+            Toolkit::Gtk => "GTK",
+            Toolkit::Qt => "Qt",
+            Toolkit::TokUi => "TOK-UI",
+        }
+    }
+
+    /// Project kind that selects this toolkit (Project
+    /// Properties GUI toolkit picker).
+    pub fn project_kind(self) -> ProjectKind {
+        match self {
+            Toolkit::Cosmic => ProjectKind::Graphical,
+            Toolkit::Gtk => ProjectKind::Gnome,
+            Toolkit::Qt => ProjectKind::Kde,
+            Toolkit::TokUi => ProjectKind::TokUi,
+        }
+    }
+
+    /// True when this toolkit has a real mapping for the
+    /// kind (placeholder-only kinds are unsupported and
+    /// hidden from the Toolbox by default).
+    pub fn supports(self, kind: ControlKind) -> bool {
+        control_mapping(kind, self).is_some()
+    }
+
+    /// Why a kind is unsupported here, for the greyed
+    /// All Tools row / designer warning. `None` = supported.
+    pub fn unsupported_reason(self, kind: ControlKind) -> Option<String> {
+        if self.supports(kind) {
+            return None;
+        }
+        Some(match (self, kind) {
+            (Toolkit::Gtk, ControlKind::FileChooser) => {
+                "no GTK mapping yet (async FileDialog wiring is Stage 2) — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::Gtk, ControlKind::MenuButton) => {
+                "no GTK mapping yet (popover menu model wiring is Stage 2) — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::Qt, ControlKind::DateBox) => {
+                "Qt Quick Controls has no calendar widget in the template imports — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::TokUi, ControlKind::TextArea) => {
+                "tok-ui input is single-line (no multiline primitive yet) — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::TokUi, ControlKind::PasswordBox) => {
+                "tok-ui input has no password masking — Generate emits a named placeholder rather than showing the secret".to_string()
+            }
+            (Toolkit::TokUi, ControlKind::SpinBox) => {
+                "tok-ui has no numeric stepper primitive yet — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::TokUi, ControlKind::Dropdown) => {
+                "tok-ui menu is a static item list, not a drop-down selector — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::TokUi, ControlKind::DateBox) => {
+                "tok-ui has no calendar/date primitive yet — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::TokUi, ControlKind::ColorButton) => {
+                "tok-ui has no colour picker primitive yet — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::TokUi, ControlKind::FileChooser) => {
+                "tok-ui has no file picker primitive yet (runtime services own files) — Generate emits a named placeholder".to_string()
+            }
+            _ => format!("no {} mapping yet — Generate emits a named placeholder", self.badge_label()),
+        })
+    }
+
+    /// Every kind with a real mapping for this toolkit, in
+    /// toolbox order. COSMIC supports all.
+    pub fn supported_kinds(self) -> Vec<ControlKind> {
+        ControlKind::ALL
+            .into_iter()
+            .filter(|kind| self.supports(*kind))
+            .collect()
+    }
+
+    /// Side-panel common kinds supported here (twelve on
+    /// COSMIC/GTK/Qt; ten on tok-ui — TextArea/Dropdown
+    /// have no primitive yet and hide).
+    pub fn common_kinds(self) -> Vec<ControlKind> {
+        ControlKind::COMMON
+            .into_iter()
+            .filter(|kind| self.supports(*kind))
+            .collect()
+    }
+}
+
+/// One All Tools row after toolkit filtering: the kind and
+/// whether the project toolkit supports it (unsupported
+/// rows only appear with Show unsupported on, greyed and
+/// not placeable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolRow {
+    pub kind: ControlKind,
+    pub supported: bool,
+}
+
+/// All Tools groups for a project toolkit (Erin,
+/// 2026-12-16: "shows you just gtk tools to lessen all the
+/// mess"): only kinds with a real mapping, unless
+/// `show_unsupported` reveals the rest greyed. Search
+/// applies within the filtered set, same word matching as
+/// [`ControlKind::all_tools_filtered`].
+pub fn all_tools_for_toolkit(
+    toolkit: Toolkit,
+    query: &str,
+    show_unsupported: bool,
+) -> Vec<(&'static str, Vec<ToolRow>)> {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(|word| word.to_lowercase())
+        .collect();
+    ControlKind::ALL_TOOLS_GROUPS
+        .iter()
+        .filter_map(|(group, kinds)| {
+            let matched: Vec<ToolRow> = kinds
+                .iter()
+                .copied()
+                .filter(|kind| show_unsupported || toolkit.supports(*kind))
+                .filter(|kind| {
+                    let haystack =
+                        format!("{} {} {}", kind.label(), kind.description(), group).to_lowercase();
+                    words.iter().all(|word| haystack.contains(word))
+                })
+                .map(|kind| ToolRow {
+                    kind,
+                    supported: toolkit.supports(kind),
+                })
+                .collect();
+            (!matched.is_empty()).then_some((*group, matched))
+        })
+        .collect()
+}
+
+/// Designer warnings for controls already on the form that
+/// the project toolkit cannot map: named, with the reason,
+/// never silently removed (Generate placeholder-warns too).
+pub fn form_unsupported_warnings(form: &Form, toolkit: Toolkit) -> Vec<String> {
+    form.controls
+        .iter()
+        .filter_map(|control| {
+            toolkit.unsupported_reason(control.kind).map(|reason| {
+                format!(
+                    "{} ({}) is not supported by {}: {reason}. It stays on the form; switch toolkit or replace it.",
+                    control.name,
+                    control.kind.label(),
+                    toolkit.badge_label()
+                )
+            })
+        })
+        .collect()
 }
 
 /// Generated source plus the warnings the caller must surface
@@ -92,6 +257,9 @@ pub fn control_mapping(kind: ControlKind, toolkit: Toolkit) -> Option<&'static s
         (Toolkit::Gtk, Toolbar) => "gtk4::Box of Buttons",
         (Toolkit::Gtk, StatusBar) => "gtk4::Label (status text)",
         (Toolkit::Gtk, Timer) => "glib::timeout_add_local",
+        (Toolkit::Gtk, GridView) => "gtk4::TreeView (grid model)",
+        (Toolkit::Gtk, TreeView) => "gtk4::TreeView (tree model)",
+        (Toolkit::Gtk, ListView) => "gtk4::TreeView (list model)",
         // Async FileDialog / popover menu model wiring is
         // Stage 2; placeholder + warning until then.
         (Toolkit::Gtk, FileChooser) | (Toolkit::Gtk, MenuButton) => return None,
@@ -123,9 +291,46 @@ pub fn control_mapping(kind: ControlKind, toolkit: Toolkit) -> Option<&'static s
         (Toolkit::Qt, Toolbar) => "Row of Buttons",
         (Toolkit::Qt, StatusBar) => "Label (status text)",
         (Toolkit::Qt, Timer) => "Timer",
+        (Toolkit::Qt, GridView) => "TableView",
+        (Toolkit::Qt, TreeView) => "ListView (tree delegate)",
+        (Toolkit::Qt, ListView) => "ListView (column delegate)",
         // Qt Quick Controls has no calendar widget in the
         // template's import set; placeholder + warning.
         (Toolkit::Qt, DateBox) => return None,
+        // tok-ui primitives (SPEC.md, 30 primitives).
+        // Flow layout only — no absolute x/y; codegen
+        // groups controls into rows by designed y.
+        (Toolkit::TokUi, Button) => "button",
+        (Toolkit::TokUi, Label) => "label",
+        (Toolkit::TokUi, TextBox) => "input",
+        (Toolkit::TokUi, SearchBox) => "input (search placeholder)",
+        (Toolkit::TokUi, CheckBox) => "toggle (checkbox as on/off toggle)",
+        (Toolkit::TokUi, Toggler) => "toggle",
+        (Toolkit::TokUi, Slider) => "slider (0-100)",
+        (Toolkit::TokUi, ProgressBar) => "progress (0-100)",
+        (Toolkit::TokUi, Spinner) => "spinner",
+        (Toolkit::TokUi, Image) => "image (PPM/PAM src)",
+        (Toolkit::TokUi, Divider) => "divider",
+        (Toolkit::TokUi, Panel) => "panel",
+        (Toolkit::TokUi, Frame) => "card + caption label",
+        (Toolkit::TokUi, ScrollArea) => "scroll",
+        (Toolkit::TokUi, Tabs) => "tabs + tab",
+        (Toolkit::TokUi, ListBox) => "list + item (sel)",
+        (Toolkit::TokUi, RadioGroup) => "list + item (sel, single choice)",
+        (Toolkit::TokUi, MenuButton) => "menu + item",
+        (Toolkit::TokUi, Toolbar) => "row of button",
+        (Toolkit::TokUi, StatusBar) => "dock + label",
+        (Toolkit::TokUi, Timer) => "setInterval (tok-js handler file)",
+        (Toolkit::TokUi, GridView) => "grid of label (header bold)",
+        (Toolkit::TokUi, TreeView) => "list + item (indented)",
+        (Toolkit::TokUi, ListView) => "grid of label (header bold)",
+        (Toolkit::TokUi, TextArea)
+        | (Toolkit::TokUi, PasswordBox)
+        | (Toolkit::TokUi, SpinBox)
+        | (Toolkit::TokUi, Dropdown)
+        | (Toolkit::TokUi, DateBox)
+        | (Toolkit::TokUi, ColorButton)
+        | (Toolkit::TokUi, FileChooser) => return None,
         // COSMIC (existing generator; table completeness).
         (Toolkit::Cosmic, _) => "libcosmic widget (codegen.rs)",
     })
@@ -159,6 +364,8 @@ fn qml_font_applies(kind: ControlKind) -> bool {
             | FileChooser
             | MenuButton
             | DateBox
+            | TreeView
+            | ListView
     )
 }
 
@@ -170,7 +377,7 @@ pub fn generation_warnings(form: &Form, toolkit: Toolkit) -> Vec<String> {
     for control in form.controls.iter().filter(|c| c.visible) {
         if control_mapping(control.kind, toolkit).is_none() {
             warnings.push(format!(
-                "{} ({}) has no {} mapping in Stage 1 — generated as a visible placeholder, not dropped.",
+                "{} ({}) has no {} mapping yet — generated as a visible placeholder, not dropped.",
                 control.name,
                 control.kind.label(),
                 toolkit.label()
@@ -200,6 +407,12 @@ pub fn generation_warnings(form: &Form, toolkit: Toolkit) -> Vec<String> {
                 toolkit.label()
             ));
         }
+        if c_is_data_view_none(control) {
+            warnings.push(format!(
+                "{} SelectionMode is None — rows do not select and the Select handler is not called.",
+                control.name
+            ));
+        }
         match toolkit {
             Toolkit::Gtk => {
                 if control.kind == ControlKind::Button && control.parsed_shortcut().is_some() {
@@ -225,8 +438,71 @@ pub fn generation_warnings(form: &Form, toolkit: Toolkit) -> Vec<String> {
                     ));
                 }
             }
+            Toolkit::TokUi => {
+                if !control.tooltip.trim().is_empty() {
+                    warnings.push(format!(
+                        "{} ToolTip is not generated for tok-ui — .tui has no tooltip prop yet; it stays in the .form.json.",
+                        control.name
+                    ));
+                }
+                if !control.tag.is_empty() {
+                    warnings.push(format!(
+                        "{} Tag is not generated for tok-ui — .tui has no tag prop; it stays in the .form.json.",
+                        control.name
+                    ));
+                }
+                if !control.border.is_none() {
+                    warnings.push(format!(
+                        "{} Border {} is not generated for tok-ui — primitives carry their own Pluto-palette chrome.",
+                        control.name,
+                        control.border.label()
+                    ));
+                }
+                if control.parsed_shortcut().is_some() {
+                    warnings.push(format!(
+                        "{} Shortcut '{}' is not wired for tok-ui — the runtime binds click/input/key globally, no per-control shortcut yet.",
+                        control.name, control.shortcut
+                    ));
+                }
+                if !form.effective_font(control).is_default() {
+                    warnings.push(format!(
+                        "{} Font is not generated for tok-ui — type is the fixed monospace scale (14/18/12).",
+                        control.name
+                    ));
+                }
+                if matches!(control.kind, ControlKind::Slider | ControlKind::ProgressBar)
+                    && (control.min != 0.0 || control.max != 100.0)
+                {
+                    warnings.push(format!(
+                        "{} range {}..{} is scaled to tok-ui 0-100.",
+                        control.name, control.min, control.max
+                    ));
+                }
+                if control.kind == ControlKind::Image
+                    && !control.path.is_empty()
+                    && !control.path.to_lowercase().ends_with(".ppm")
+                    && !control.path.to_lowercase().ends_with(".pam")
+                {
+                    warnings.push(format!(
+                        "{} image '{}' is not PPM/PAM — tok-ui decodes only PPM/PAM at compile time; convert it first.",
+                        control.name, control.path
+                    ));
+                }
+                if control.kind == ControlKind::CheckBox {
+                    warnings.push(format!(
+                        "{} CheckBox generates as a tok-ui toggle (on/off switch look, same checked state).",
+                        control.name
+                    ));
+                }
+            }
             Toolkit::Cosmic => {}
         }
+    }
+    if toolkit == Toolkit::TokUi && form.controls.iter().any(|c| c.visible) {
+        warnings.push(
+            "tok-ui is flow layout (no absolute x/y): controls are grouped into rows by designed y, widths/heights kept where the primitive takes w/h — exact canvas positions are approximated."
+                .to_string(),
+        );
     }
     if !form.menus.is_empty() {
         warnings.push(format!(
@@ -236,6 +512,10 @@ pub fn generation_warnings(form: &Form, toolkit: Toolkit) -> Vec<String> {
         ));
     }
     warnings
+}
+
+fn c_is_data_view_none(control: &Control) -> bool {
+    control.kind.is_data_view() && control.selection_mode == SelectionMode::None
 }
 
 fn unique(base: String, used: &mut HashSet<String>) -> String {
@@ -426,7 +706,7 @@ fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
         "//! {marker} {form_name} for GTK 4 — do not edit; the designer regenerates it.\n\
          //! Build needs system GTK 4 dev libraries (`libgtk-4-dev`).\n{warnings}\n\
          use gtk4::prelude::*;\n\
-         use gtk4::{{Application, ApplicationWindow, Box as GtkBox, Button, Calendar, CheckButton, ColorDialog, ColorDialogButton, DropDown, Entry, Fixed, Frame, HeaderBar, Label, ListBox, Notebook, Orientation, PasswordEntry, Picture, ProgressBar, Scale, ScrolledWindow, SearchEntry, Separator, SpinButton, Spinner, Switch, TextView}};\n\n\
+         use gtk4::{{Application, ApplicationWindow, Box as GtkBox, Button, Calendar, CellRendererText, CheckButton, ColorDialog, ColorDialogButton, DropDown, Entry, Fixed, Frame, HeaderBar, Label, ListBox, ListStore, Notebook, Orientation, PasswordEntry, Picture, ProgressBar, Scale, ScrolledWindow, SearchEntry, Separator, SpinButton, Spinner, Switch, TextView, TreeStore, TreeView, TreeViewColumn}};\n\n\
          {tags_const}{entry}\n\
          fn build_ui(app: &Application) {{\n    let fixed = Fixed::new();\n{body}    let window = ApplicationWindow::builder().application(app).title({title:?}).default_width({w}).default_height({h}).child(&fixed).build();\n    window.set_titlebar(Some(&HeaderBar::new()));\n    window.present();\n}}\n\n{stubs}",
         marker = GENERATED_PROGRAM_MARKER,
@@ -655,6 +935,128 @@ fn gtk_widget(c: &Control, var: &str, handler: &str) -> String {
                 c.effective_interval_ms()
             );
         }
+        GridView | ListView => {
+            // Real gtk4 TreeView over a ListStore of
+            // string columns, in a ScrolledWindow.
+            let types = vec!["String::static_type()"; c.columns.len().max(1)].join(", ");
+            s += &format!("    let {var}_store = ListStore::new(&[{types}]);\n");
+            for row in &c.rows {
+                let cells = (0..c.columns.len().max(1))
+                    .map(|col| {
+                        format!(
+                            "({col}, &{:?})",
+                            row.get(col).map(String::as_str).unwrap_or("")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                s += &format!("    {var}_store.insert_with_values(None, &[{cells}]);\n");
+            }
+            s += &format!("    let {var}_view = TreeView::with_model(&{var}_store);\n");
+            s += &format!("    {var}_view.set_headers_visible({});\n", c.show_header);
+            for (col, title) in c.columns.iter().enumerate() {
+                s += &format!(
+                    "    {{ let column = TreeViewColumn::new(); column.set_title({title:?}); let renderer = CellRendererText::new(); column.pack_start(&renderer, true); column.add_attribute(&renderer, \"text\", {col}); {var}_view.append_column(&column); }}\n"
+                );
+            }
+            let mode = match c.selection_mode {
+                SelectionMode::Single => "gtk4::SelectionMode::Single",
+                SelectionMode::Multiple => "gtk4::SelectionMode::Multiple",
+                SelectionMode::None => "gtk4::SelectionMode::None",
+            };
+            s += &format!("    {var}_view.selection().set_mode({mode});\n");
+            if let Some(sel) = c.selected_index() {
+                if c.selection_mode != SelectionMode::None {
+                    s += &format!(
+                        "    {var}_view.selection().select_path(&gtk4::TreePath::from_indices(&[{sel}]));\n"
+                    );
+                }
+            }
+            if connect && c.selection_mode != SelectionMode::None {
+                s += &format!(
+                    "    {var}_view.selection().connect_changed(|selection| if let Some((model, iter)) = selection.selected() {{ {handler}(model.path(&iter).indices()[0] as usize); }});\n"
+                );
+                s += &format!(
+                    "    {var}_view.connect_row_activated(|_, path, _| println!(\"{{}} Activate: {{}}\", {:?}, path.indices()[0]));\n",
+                    c.name
+                );
+            }
+            s += &format!(
+                "    let {var} = ScrolledWindow::new();\n    {var}.set_child(Some(&{var}_view));\n"
+            );
+        }
+        TreeView => {
+            // Real gtk4 TreeView over a TreeStore;
+            // parents inserted before children so each
+            // iter is in scope for its children.
+            s += &format!("    let {var}_store = TreeStore::new(&[String::static_type()]);\n");
+            fn emit_nodes(
+                s: &mut String,
+                var: &str,
+                nodes: &[crate::form::TreeNode],
+                parent: Option<&str>,
+                counter: &mut usize,
+            ) {
+                for node in nodes {
+                    let iter = format!("{var}_iter_{}", *counter);
+                    *counter += 1;
+                    let parent_arg = parent
+                        .map(|p| format!("Some(&{p})"))
+                        .unwrap_or_else(|| "None".to_string());
+                    s.push_str(&format!(
+                        "    let {iter} = {var}_store.insert_with_values({parent_arg}, None, &[(0, &{:?})]);\n",
+                        node.label
+                    ));
+                    emit_nodes(s, var, &node.children, Some(&iter), counter);
+                }
+            }
+            let mut counter = 0usize;
+            emit_nodes(&mut s, var, &c.nodes, None, &mut counter);
+            s += &format!("    let {var}_view = TreeView::with_model(&{var}_store);\n");
+            s += &format!("    {var}_view.set_headers_visible({});\n", c.show_header);
+            if c.show_header {
+                s += &format!(
+                    "    {{ let column = TreeViewColumn::new(); column.set_title({:?}); let renderer = CellRendererText::new(); column.pack_start(&renderer, true); column.add_attribute(&renderer, \"text\", 0); {var}_view.append_column(&column); }}\n",
+                    if c.text.is_empty() { "Name" } else { &c.text }
+                );
+            } else {
+                s += &format!(
+                    "    {{ let column = TreeViewColumn::new(); let renderer = CellRendererText::new(); column.pack_start(&renderer, true); column.add_attribute(&renderer, \"text\", 0); {var}_view.append_column(&column); }}\n"
+                );
+            }
+            let mode = match c.selection_mode {
+                SelectionMode::Single => "gtk4::SelectionMode::Single",
+                SelectionMode::Multiple => "gtk4::SelectionMode::Multiple",
+                SelectionMode::None => "gtk4::SelectionMode::None",
+            };
+            s += &format!("    {var}_view.selection().set_mode({mode});\n");
+            // Expand authored-open root nodes (nested
+            // paths are sibling-indexed in GTK; roots
+            // are exact, deeper state opens with them).
+            for (index, node) in c.nodes.iter().enumerate() {
+                if !node.children.is_empty() && node.expanded {
+                    s += &format!(
+                        "    {var}_view.expand_row(&gtk4::TreePath::from_indices(&[{index}]), true);\n"
+                    );
+                }
+            }
+            if connect && c.selection_mode != SelectionMode::None {
+                s += &format!(
+                    "    {var}_view.selection().connect_changed(|selection| if let Some((model, iter)) = selection.selected() {{ {handler}(model.path(&iter).indices()[0] as usize); }});\n"
+                );
+                s += &format!(
+                    "    {var}_view.connect_row_expanded(|_, _, path| println!(\"{{}} Expand: {{}}\", {:?}, path.indices()[0]));\n",
+                    c.name
+                );
+                s += &format!(
+                    "    {var}_view.connect_row_collapsed(|_, _, path| println!(\"{{}} Collapse: {{}}\", {:?}, path.indices()[0]));\n",
+                    c.name
+                );
+            }
+            s += &format!(
+                "    let {var} = ScrolledWindow::new();\n    {var}.set_child(Some(&{var}_view));\n"
+            );
+        }
         FileChooser | MenuButton => {
             let placeholder = format!(
                 "[{}: {} not supported in GTK Stage 1]",
@@ -719,7 +1121,10 @@ pub fn form_to_qml(form: &Form) -> GeneratedToolkitForm {
             | ControlKind::ListBox
             | ControlKind::Tabs
             | ControlKind::MenuButton
-            | ControlKind::Toolbar => "selected",
+            | ControlKind::Toolbar
+            | ControlKind::GridView
+            | ControlKind::TreeView
+            | ControlKind::ListView => "selected",
             _ => "",
         };
         functions.push_str(&format!(
@@ -894,6 +1299,123 @@ fn qml_widget(form: &Form, c: &Control, id: &str, handler: &str) -> String {
             "Timer {{ id: {id}; interval: {}; running: true; repeat: true; onTriggered: {handler}() }}",
             c.effective_interval_ms()
         ),
+        GridView => {
+            // Real Qt TableView over a TableModel: one
+            // TableModelColumn per designed column.
+            let columns = (0..c.columns.len().max(1))
+                .map(|col| format!("TableModelColumn {{ display: \"c{col}\" }}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let rows = c
+                .rows
+                .iter()
+                .map(|row| {
+                    let cells = (0..c.columns.len().max(1))
+                        .map(|col| {
+                            format!(
+                                "c{col}: {}",
+                                qml_string(row.get(col).map(String::as_str).unwrap_or(""))
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{{ {cells} }}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let header = if c.show_header {
+                let titles = c
+                    .columns
+                    .iter()
+                    .map(|t| qml_string(t))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "header: Row {{ Repeater {{ model: [{titles}]; Label {{ text: modelData; width: {id}.width / {}; font.bold: true }} }} }}; ",
+                    c.columns.len().max(1)
+                )
+            } else {
+                String::new()
+            };
+            let select = if c.enabled && c.selection_mode != SelectionMode::None {
+                format!(
+                    "selectionModel: ItemSelectionModel {{ model: {id}.model; onSelectionChanged: {handler}(currentIndex.row) }}; "
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "TableView {{ id: {id}; {geo}clip: true; {header}{select}model: TableModel {{ {columns}; rows: [{rows}] }}; delegate: Label {{ text: display; padding: 6 }} }}"
+            )
+        }
+        ListView => {
+            let rows = c
+                .rows
+                .iter()
+                .map(|row| {
+                    let cells = (0..c.columns.len().max(1))
+                        .map(|col| qml_string(row.get(col).map(String::as_str).unwrap_or("")))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("[{cells}]")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let header = if c.show_header {
+                let titles = c
+                    .columns
+                    .iter()
+                    .map(|t| qml_string(t))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "header: Row {{ Repeater {{ model: [{titles}]; Label {{ text: modelData; width: {id}.width / {}; font.bold: true }} }} }}; ",
+                    c.columns.len().max(1)
+                )
+            } else {
+                String::new()
+            };
+            let click = if c.enabled && c.selection_mode != SelectionMode::None {
+                format!("onClicked: {{ {id}.currentIndex = index; {handler}(index) }}")
+            } else {
+                String::new()
+            };
+            format!(
+                "ListView {{ id: {id}; {geo}clip: true; currentIndex: {}; {header}model: [{rows}]; delegate: ItemDelegate {{ id: {id}Delegate; required property var modelData; required property int index; width: {id}.width; highlighted: {id}.currentIndex === index; contentItem: Row {{ Repeater {{ model: {id}Delegate.modelData; Label {{ text: modelData; width: {id}.width / {} }} }} }}; {click} }} }}",
+                c.selected_index().map(|i| i as i32).unwrap_or(-1),
+                c.columns.len().max(1)
+            )
+        }
+        TreeView => {
+            // Flattened tree model with JS expand/
+            // collapse: each entry knows depth, parent
+            // chain visibility via `open` flags; the
+            // delegate hides rows under a closed parent
+            // by recomputing on toggle.
+            let entries = flatten_tree_nodes(&c.nodes)
+                .iter()
+                .map(|row| {
+                    format!(
+                        "{{ label: {}, depth: {}, hasChildren: {}, open: {} }}",
+                        qml_string(&row.label),
+                        row.depth,
+                        row.has_children,
+                        row.expanded
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let click = if c.enabled && c.selection_mode != SelectionMode::None {
+                format!("onClicked: {{ {id}.currentIndex = index; {handler}(index) }}")
+            } else {
+                String::new()
+            };
+            format!(
+                "ListView {{ id: {id}; {geo}clip: true; currentIndex: {}; property var nodes: [{entries}]; model: nodes; delegate: ItemDelegate {{ required property var modelData; required property int index; width: {id}.width; highlighted: {id}.currentIndex === index; text: \"    \".repeat(modelData.depth) + (modelData.hasChildren ? (modelData.open ? \"▾ \" : \"▸ \") : \"  \") + modelData.label; {click}; onDoubleClicked: if (modelData.hasChildren) {{ var next = {id}.nodes.slice(); next[index] = {{ label: modelData.label, depth: modelData.depth, hasChildren: modelData.hasChildren, open: !modelData.open }}; {id}.nodes = next; console.log({} + (modelData.open ? \" Collapse: \" : \" Expand: \") + index) }} }} }}",
+                c.selected_index().map(|i| i as i32).unwrap_or(-1),
+                qml_string(&c.name)
+            )
+        }
         DateBox => format!(
             "Label {{ id: {id}; {geo}text: {} }}",
             qml_string(&format!("[{}: DateBox not supported in Qt Stage 1]", c.name))
@@ -952,6 +1474,360 @@ fn qml_widget(form: &Form, c: &Control, id: &str, handler: &str) -> String {
     format!("    {line}\n")
 }
 
+// ------------------------------------------------------------- tok-ui
+
+/// Escape text for a `.tui` string: the compiler accepts
+/// only `\n \t \" \\` escapes (tok-ui SPEC / read_string),
+/// and its bitmap font is ASCII — anything else becomes
+/// `?` (the caller warns; never a compile error we caused).
+fn tui_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
+            _ => out.push('?'),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn tui_text_is_clean(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_ascii_graphic() || matches!(c, ' ' | '\n' | '\t'))
+}
+
+/// tok-ui component id for a control: the snake name the
+/// handler file binds with `ui.on(id, "click", ...)`.
+pub fn tok_ui_control_id(control: &Control) -> String {
+    snake_ident(&control.name)
+}
+
+fn tui_percent(c: &Control) -> i64 {
+    if c.max > c.min {
+        (((c.clamped_value() - c.min) / (c.max - c.min)) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as i64
+    } else {
+        0
+    }
+}
+
+/// One `.tui` node (possibly multi-line) for a control.
+/// Unsupported kinds become a visible named placeholder
+/// label — never dropped (same honesty rule as GTK/Qt).
+fn tui_node(c: &Control, indent: &str) -> String {
+    use ControlKind::*;
+    let id = tok_ui_control_id(c);
+    let text = tui_string(&c.text);
+    let w = c.w.max(1);
+    let h = c.h.max(1);
+    match c.kind {
+        Button => format!("{indent}button {text} id={id} w={w}"),
+        Label => format!("{indent}label {text} id={id}"),
+        StatusBar => format!("{indent}dock {{\n{indent}  label {text} id={id} dim\n{indent}}}"),
+        TextBox => format!(
+            "{indent}input {} id={id} w={w}",
+            tui_string(if c.placeholder.is_empty() {
+                &c.text
+            } else {
+                &c.placeholder
+            })
+        ),
+        SearchBox => format!(
+            "{indent}input {} id={id} w={w}",
+            tui_string(if c.placeholder.is_empty() {
+                "Search"
+            } else {
+                &c.placeholder
+            })
+        ),
+        CheckBox | Toggler => format!(
+            "{indent}toggle {text} id={id}{}",
+            if c.checked { " on" } else { "" }
+        ),
+        Slider => format!("{indent}slider {} id={id} w={w}", tui_percent(c)),
+        ProgressBar => format!("{indent}progress {} id={id} w={w}", tui_percent(c)),
+        Spinner => format!("{indent}spinner id={id}"),
+        Image => {
+            if c.path.is_empty() {
+                format!("{indent}image {text} id={id} w={w} h={h}")
+            } else {
+                format!(
+                    "{indent}image {text} src={} id={id} w={w} h={h} fit=contain",
+                    tui_string(&c.path)
+                )
+            }
+        }
+        Divider => format!("{indent}divider id={id}"),
+        Panel => {
+            format!("{indent}panel id={id} w={w} h={h} {{\n{indent}  label {text} dim\n{indent}}}")
+        }
+        Frame => {
+            format!("{indent}card id={id} w={w} h={h} {{\n{indent}  label {text} bold\n{indent}}}")
+        }
+        ScrollArea => {
+            format!("{indent}scroll id={id} w={w} h={h} {{\n{indent}  label {text}\n{indent}}}")
+        }
+        Tabs => {
+            let mut s = format!("{indent}tabs id={id} w={w} {{\n");
+            for (i, item) in c.items.iter().enumerate() {
+                s.push_str(&format!(
+                    "{indent}  tab {}{}\n",
+                    tui_string(item),
+                    if c.selected_index() == Some(i) {
+                        " sel"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            if let Some(sel) = c.selected_index() {
+                if let Some(page) = c.page_texts.get(sel) {
+                    if !page.is_empty() {
+                        s.push_str(&format!("{indent}  label {}\n", tui_string(page)));
+                    }
+                }
+            }
+            s.push_str(&format!("{indent}}}"));
+            s
+        }
+        ListBox | RadioGroup => {
+            let mut s = format!("{indent}list id={id} w={w} h={h} {{\n");
+            for (i, item) in c.items.iter().enumerate() {
+                s.push_str(&format!(
+                    "{indent}  item {}{}\n",
+                    tui_string(item),
+                    if c.selected_index() == Some(i) {
+                        " sel"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            s.push_str(&format!("{indent}}}"));
+            s
+        }
+        MenuButton => {
+            let mut s = format!("{indent}menu id={id} w={w} {{\n");
+            if !c.text.is_empty() {
+                s.push_str(&format!("{indent}  item {} bold\n", text));
+            }
+            for item in &c.items {
+                s.push_str(&format!("{indent}  item {}\n", tui_string(item)));
+            }
+            s.push_str(&format!("{indent}}}"));
+            s
+        }
+        Toolbar => {
+            let mut s = format!("{indent}row id={id} gap=2 {{\n");
+            for item in &c.items {
+                s.push_str(&format!("{indent}  button {}\n", tui_string(item)));
+            }
+            s.push_str(&format!("{indent}}}"));
+            s
+        }
+        GridView | ListView => {
+            let cols = c.columns.len().max(1);
+            let mut s = format!("{indent}grid id={id} cols={cols} gap=2 w={w} h={h} {{\n");
+            if c.show_header {
+                for col in &c.columns {
+                    s.push_str(&format!("{indent}  label {} bold\n", tui_string(col)));
+                }
+            }
+            for row in &c.rows {
+                for col in 0..cols {
+                    s.push_str(&format!(
+                        "{indent}  label {}\n",
+                        tui_string(row.get(col).map(String::as_str).unwrap_or(""))
+                    ));
+                }
+            }
+            s.push_str(&format!("{indent}}}"));
+            s
+        }
+        TreeView => {
+            let mut s = format!("{indent}list id={id} w={w} h={h} {{\n");
+            for row in crate::form::visible_tree_rows(&c.nodes) {
+                let label = format!(
+                    "{}{}{}",
+                    "  ".repeat(row.depth),
+                    if row.has_children {
+                        if row.expanded {
+                            "v "
+                        } else {
+                            "> "
+                        }
+                    } else {
+                        ""
+                    },
+                    row.label
+                );
+                s.push_str(&format!("{indent}  item {}\n", tui_string(&label)));
+            }
+            s.push_str(&format!("{indent}}}"));
+            s
+        }
+        Timer => format!(
+            "{indent}// {} Timer: setInterval in the handler file ({} ms), no visual node",
+            c.name,
+            c.effective_interval_ms()
+        ),
+        TextArea | PasswordBox | SpinBox | Dropdown | DateBox | ColorButton | FileChooser => {
+            format!(
+                "{indent}label {} id={id} dim",
+                tui_string(&format!(
+                    "[{}: {} not supported in tok-ui yet]",
+                    c.name,
+                    c.kind.label()
+                ))
+            )
+        }
+    }
+}
+
+/// tok-ui component source (`fmain.tui` shape) for a form:
+/// `window "Title" { col { rows... } }` in real `.tui`
+/// syntax (tok-ui SPEC.md). Flow layout: visible controls
+/// group into rows by designed y (overlap = same row),
+/// left-to-right by x; Timer is handler-file only.
+pub fn form_to_tui(form: &Form) -> GeneratedToolkitForm {
+    let mut warnings = generation_warnings(form, Toolkit::TokUi);
+    for c in visible_controls(form) {
+        if !tui_text_is_clean(&c.text) || c.items.iter().any(|i| !tui_text_is_clean(i)) {
+            warnings.push(format!(
+                "{} text has characters outside tok-ui's ASCII bitmap font — generated as '?' in the .tui.",
+                c.name
+            ));
+        }
+    }
+    let mut controls: Vec<&Control> = visible_controls(form)
+        .into_iter()
+        .filter(|c| c.kind != ControlKind::Timer)
+        .collect();
+    controls.sort_by_key(|c| (c.y, c.x));
+    // Group into rows: a control joins the current row
+    // while its top is above the row band's bottom.
+    let mut rows: Vec<Vec<&Control>> = Vec::new();
+    let mut band_bottom = i32::MIN;
+    for c in controls {
+        if rows.is_empty() || c.y >= band_bottom {
+            rows.push(vec![c]);
+            band_bottom = c.y + c.h as i32;
+        } else {
+            band_bottom = band_bottom.max(c.y + c.h as i32);
+            rows.last_mut().expect("row exists").push(c);
+        }
+    }
+    let mut body = String::new();
+    for row in &rows {
+        let mut row = row.clone();
+        row.sort_by_key(|c| c.x);
+        if row.len() == 1 {
+            body.push_str(&tui_node(row[0], "    "));
+            body.push('\n');
+        } else {
+            body.push_str("    row gap=2 {\n");
+            for c in row {
+                body.push_str(&tui_node(c, "      "));
+                body.push('\n');
+            }
+            body.push_str("    }\n");
+        }
+    }
+    for c in visible_controls(form)
+        .into_iter()
+        .filter(|c| c.kind == ControlKind::Timer)
+    {
+        body.push_str(&tui_node(c, "    "));
+        body.push('\n');
+    }
+    if body.is_empty() {
+        body.push_str("    label \"(empty form)\" dim\n");
+    }
+    let code = format!(
+        "// {marker} {form_name} for tok-ui — do not edit; the designer regenerates it.\n\
+         // Compile: tokui fmain.tui --html fmain.html --ppm fmain.ppm\n{warnings}\
+         window {title} {{\n  col gap=3 pad=4 grow=1 {{\n{body}  }}\n}}\n",
+        marker = GENERATED_PROGRAM_MARKER,
+        form_name = form.name,
+        warnings = warning_comments(&warnings, "//"),
+        title = tui_string(form_title(form)),
+    );
+    GeneratedToolkitForm { code, warnings }
+}
+
+/// tok-js handler file (`fmain.js` shape): user-owned, like
+/// `src/main.rs` for COSMIC. Button/MenuButton clicks bind
+/// through the runtime prelude's real `ui.on(id, "click",
+/// fn)`; Timer through `setInterval`; other events have no
+/// per-control runtime binding yet and say so in comments
+/// (the stub is still the handler home). Generate writes
+/// this only when absent; Run inserts missing stubs.
+pub fn form_to_tok_ui_js(form: &Form) -> GeneratedToolkitForm {
+    let warnings = generation_warnings(form, Toolkit::TokUi);
+    let handlers = handler_names(form);
+    let mut body = String::new();
+    for (control, handler) in visible_controls(form).iter().zip(&handlers) {
+        body.push_str(&tok_ui_js_stub(control, handler));
+        body.push('\n');
+    }
+    let code = format!(
+        "// {form_name} handlers (tok-js) — yours to edit; RustyIDE inserts\n\
+         // missing stubs on Run and never overwrites this file.\n\
+         // Runtime API (tok-ui/runtime/prelude.js): ui.on(id, \"click\", fn),\n\
+         // ui.onInput(fn), ui.onKey(fn), ui.setText(id, text), ui.update(),\n\
+         // services.call(method, params) for the rust-services hardware layer.\n\n{body}",
+        form_name = form.name,
+    );
+    GeneratedToolkitForm { code, warnings }
+}
+
+/// One handler stub + its runtime wiring (or the honest
+/// comment for events the runtime cannot bind per-control).
+pub fn tok_ui_js_stub(control: &Control, handler: &str) -> String {
+    let id = tok_ui_control_id(control);
+    let event = crate::codegen::default_event_name(control.kind);
+    let wiring = match control.kind {
+        ControlKind::Button | ControlKind::MenuButton => {
+            format!("ui.on(\"{id}\", \"click\", {handler});\n")
+        }
+        ControlKind::Timer => format!(
+            "setInterval({handler}, {});\n",
+            control.effective_interval_ms()
+        ),
+        _ => format!(
+            "// NOTE: tok-ui runtime binds click per id (ui.on) and input/key\n\
+             // globally (ui.onInput/ui.onKey) — {} {event} has no per-control\n\
+             // binding yet; call {handler}() from a click/input handler.\n",
+            control.name
+        ),
+    };
+    format!(
+        "// {} {event}\nfunction {handler}() {{\n  console.log({});\n}}\n{wiring}",
+        control.name,
+        qml_string(&format!("{} {event}", control.name)),
+    )
+}
+
+/// Handler stubs from `form` missing in the existing
+/// handler file text (Run inserts these, append-only).
+pub fn tok_ui_js_missing_stubs(form: &Form, existing: &str) -> String {
+    let handlers = handler_names(form);
+    let mut out = String::new();
+    for (control, handler) in visible_controls(form).iter().zip(&handlers) {
+        if !existing.contains(&format!("function {handler}(")) {
+            out.push_str(&tok_ui_js_stub(control, handler));
+            out.push('\n');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,6 +1866,20 @@ mod tests {
             .filter(|k| control_mapping(**k, Toolkit::Qt).is_none())
             .collect();
         assert_eq!(qt_unsupported.len(), 1, "Qt Stage 1 gap: DateBox");
+        // tok-ui honest count: 24/31 (7 kinds have no
+        // primitive yet — see unsupported_reason).
+        assert_eq!(Toolkit::TokUi.supported_kinds().len(), 24);
+        assert_eq!(
+            control_mapping(ControlKind::Button, Toolkit::TokUi),
+            Some("button")
+        );
+        assert!(control_mapping(ControlKind::PasswordBox, Toolkit::TokUi).is_none());
+        assert_eq!(Toolkit::TokUi.badge_label(), "TOK-UI");
+        assert_eq!(
+            Toolkit::from_project_kind(ProjectKind::TokUi),
+            Toolkit::TokUi
+        );
+        assert_eq!(Toolkit::TokUi.project_kind(), ProjectKind::TokUi);
         assert_eq!(
             control_mapping(ControlKind::Button, Toolkit::Gtk),
             Some("gtk4::Button")
@@ -1079,6 +1969,73 @@ mod tests {
     }
 
     #[test]
+    fn gap_controls_gtk_and_qml() {
+        // Mapping counts honest: GTK 29/31, Qt 30/31.
+        let gtk_mapped = ControlKind::ALL
+            .iter()
+            .filter(|k| control_mapping(**k, Toolkit::Gtk).is_some())
+            .count();
+        let qt_mapped = ControlKind::ALL
+            .iter()
+            .filter(|k| control_mapping(**k, Toolkit::Qt).is_some())
+            .count();
+        assert_eq!((gtk_mapped, qt_mapped), (29, 30));
+        let mut form = Form::new("FMain", 900, 600);
+        for kind in [
+            ControlKind::GridView,
+            ControlKind::TreeView,
+            ControlKind::ListView,
+        ] {
+            form.add_control(kind, 10, 10);
+        }
+        let gtk = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&gtk.code).expect("GTK parses");
+        for needle in [
+            "ListStore::new",
+            "TreeStore::new",
+            "TreeView::with_model",
+            "TreeViewColumn::new",
+            "set_headers_visible(true)",
+            "connect_row_expanded",
+            "fn grid_view1_select(selected: usize)",
+        ] {
+            assert!(gtk.code.contains(needle), "missing {needle}:\n{}", gtk.code);
+        }
+        assert!(gtk.warnings.is_empty(), "{:?}", gtk.warnings);
+        let qml = form_to_qml(&form);
+        for needle in [
+            "TableView",
+            "TableModel",
+            "TableModelColumn",
+            "ListView (tree delegate)",
+            "onDoubleClicked",
+            "function tree_view1_select(selected)",
+        ] {
+            if needle.starts_with("ListView (") {
+                continue; // mapping label, not QML text
+            }
+            assert!(qml.code.contains(needle), "missing {needle}:\n{}", qml.code);
+        }
+        assert_eq!(
+            qml.code.matches('{').count(),
+            qml.code.matches('}').count(),
+            "{}",
+            qml.code
+        );
+        assert!(qml.warnings.is_empty(), "{:?}", qml.warnings);
+        // SelectionMode::None warns on both toolkits.
+        form.controls[0].selection_mode = SelectionMode::None;
+        assert!(form_to_gtk_program(&form)
+            .warnings
+            .iter()
+            .any(|w| w.contains("SelectionMode is None")));
+        assert!(form_to_qml(&form)
+            .warnings
+            .iter()
+            .any(|w| w.contains("SelectionMode is None")));
+    }
+
+    #[test]
     fn gambas_properties_gtk_and_qml() {
         let mut form = Form::new("FMain", 640, 480);
         let id = form.add_control(ControlKind::Button, 10, 10).id.clone();
@@ -1138,5 +2095,172 @@ mod tests {
             "{:?}",
             qml.warnings
         );
+    }
+
+    #[test]
+    fn toolkit_filtered_toolbox_counts_and_toggle() {
+        // Erin, 2026-12-16: GTK project shows just GTK
+        // tools. Counts from the mapping table.
+        assert_eq!(Toolkit::Gtk.badge_label(), "GTK");
+        assert_eq!(Toolkit::Qt.badge_label(), "Qt");
+        assert_eq!(Toolkit::Cosmic.badge_label(), "COSMIC");
+        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 29);
+        assert_eq!(Toolkit::Qt.supported_kinds().len(), 30);
+        assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 31);
+        assert_eq!(Toolkit::TokUi.supported_kinds().len(), 24);
+        // tok-ui common panel: 10 of 12 (TextArea and
+        // Dropdown have no primitive yet, so they hide).
+        assert_eq!(Toolkit::TokUi.common_kinds().len(), 10);
+        for toolkit in [Toolkit::Gtk, Toolkit::Qt, Toolkit::Cosmic, Toolkit::TokUi] {
+            assert_eq!(
+                toolkit.common_kinds().len(),
+                if toolkit == Toolkit::TokUi { 10 } else { 12 },
+                "{toolkit:?}"
+            );
+            let groups = all_tools_for_toolkit(toolkit, "", false);
+            let rows: Vec<_> = groups.iter().flat_map(|(_, r)| r).collect();
+            assert_eq!(rows.len(), toolkit.supported_kinds().len());
+            assert!(rows.iter().all(|r| r.supported));
+        }
+        // Unsupported hidden by default, revealed greyed
+        // (supported=false) with a reason by the toggle.
+        let gtk = all_tools_for_toolkit(Toolkit::Gtk, "filechooser", false);
+        assert!(gtk.is_empty(), "{gtk:?}");
+        let gtk = all_tools_for_toolkit(Toolkit::Gtk, "filechooser", true);
+        let row = gtk[0].1[0];
+        assert_eq!(row.kind, ControlKind::FileChooser);
+        assert!(!row.supported);
+        assert!(Toolkit::Gtk
+            .unsupported_reason(ControlKind::FileChooser)
+            .unwrap()
+            .contains("FileDialog"));
+        // Search within the filtered set.
+        let qt = all_tools_for_toolkit(Toolkit::Qt, "calendar", false);
+        assert!(qt.is_empty(), "DateBox hidden on Qt: {qt:?}");
+        let qt = all_tools_for_toolkit(Toolkit::Qt, "button", false);
+        assert!(qt.iter().flat_map(|(_, r)| r).all(|r| r.supported));
+        assert!(qt
+            .iter()
+            .flat_map(|(_, r)| r)
+            .any(|r| r.kind == ControlKind::Button));
+    }
+
+    #[test]
+    fn form_unsupported_controls_warn_not_removed() {
+        let mut form = Form::new("FMain", 640, 480);
+        form.add_control(ControlKind::FileChooser, 0, 0);
+        form.add_control(ControlKind::Button, 0, 60);
+        let warnings = form_unsupported_warnings(&form, Toolkit::Gtk);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("FileChooser"), "{warnings:?}");
+        assert!(warnings[0].contains("stays on the form"), "{warnings:?}");
+        assert_eq!(form.controls.len(), 2, "nothing removed");
+        assert!(form_unsupported_warnings(&form, Toolkit::Cosmic).is_empty());
+        assert!(form_unsupported_warnings(&form, Toolkit::Qt).is_empty());
+    }
+
+    #[test]
+    fn tui_component_maps_controls_and_warns() {
+        let mut form = Form::new("FMain", 640, 480);
+        form.title = "Hello tok-ui".to_string();
+        let b = form.add_control(ControlKind::Button, 10, 10);
+        let bid = b.id.clone();
+        if let Some(c) = form.control_mut(&bid) {
+            c.name = "Button1".to_string();
+            c.text = "Hello".to_string();
+            c.tooltip = "Say hi".to_string();
+        }
+        let t = form.add_control(ControlKind::TextBox, 200, 10);
+        let tid = t.id.clone();
+        if let Some(c) = form.control_mut(&tid) {
+            c.name = "NameBox".to_string();
+            c.placeholder = "Your name".to_string();
+        }
+        form.add_control(ControlKind::PasswordBox, 10, 80);
+        form.add_control(ControlKind::Timer, 10, 140);
+        let generated = form_to_tui(&form);
+        assert!(
+            generated.code.contains(GENERATED_PROGRAM_MARKER),
+            "{}",
+            generated.code
+        );
+        assert!(
+            generated.code.contains("window \"Hello tok-ui\""),
+            "{}",
+            generated.code
+        );
+        // Same-y controls share a flow row.
+        assert!(generated.code.contains("row gap=2"), "{}", generated.code);
+        assert!(
+            generated.code.contains("button \"Hello\" id=button1"),
+            "{}",
+            generated.code
+        );
+        assert!(
+            generated.code.contains("input \"Your name\" id=name_box"),
+            "{}",
+            generated.code
+        );
+        assert!(
+            generated.code.contains("not supported in tok-ui yet"),
+            "placeholder visible: {}",
+            generated.code
+        );
+        assert!(
+            generated.code.contains("setInterval in the handler file"),
+            "{}",
+            generated.code
+        );
+        assert!(
+            generated
+                .warnings
+                .iter()
+                .any(|w| w.contains("ToolTip is not generated")),
+            "{:?}",
+            generated.warnings
+        );
+        assert!(
+            generated.warnings.iter().any(|w| w.contains("flow layout")),
+            "{:?}",
+            generated.warnings
+        );
+        // Brace balance (the .tui grammar's block shape).
+        assert_eq!(
+            generated.code.matches('{').count(),
+            generated.code.matches('}').count(),
+            "{}",
+            generated.code
+        );
+    }
+
+    #[test]
+    fn tok_ui_js_handlers_bind_click_and_timer() {
+        let mut form = Form::new("FMain", 640, 480);
+        let b = form.add_control(ControlKind::Button, 10, 10);
+        let bid = b.id.clone();
+        if let Some(c) = form.control_mut(&bid) {
+            c.name = "Button1".to_string();
+        }
+        form.add_control(ControlKind::Timer, 10, 80);
+        form.add_control(ControlKind::Slider, 10, 140);
+        let js = form_to_tok_ui_js(&form);
+        assert!(js.code.contains("function button1_click()"), "{}", js.code);
+        assert!(
+            js.code
+                .contains("ui.on(\"button1\", \"click\", button1_click)"),
+            "{}",
+            js.code
+        );
+        assert!(js.code.contains("setInterval("), "{}", js.code);
+        assert!(
+            js.code.contains("no per-control"),
+            "slider honest note: {}",
+            js.code
+        );
+        // Missing-stub insertion is append-only.
+        let missing = tok_ui_js_missing_stubs(&form, &js.code);
+        assert!(missing.is_empty(), "{missing}");
+        let missing = tok_ui_js_missing_stubs(&form, "// empty\n");
+        assert!(missing.contains("function button1_click()"), "{missing}");
     }
 }

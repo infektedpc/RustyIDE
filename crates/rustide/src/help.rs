@@ -59,12 +59,15 @@ pub const KEY_POINTS: &[HelpSection] = &[
     HelpSection {
         title: "Designer",
         points: &[
-            "Toolbox left (twelve most common, two across): click a control, then click the canvas to place it. All Tools… opens every control, grouped + searchable.",
+            "Toolbox left (twelve most common, two across): click a control, then click the canvas to place it. All Tools… opens the project toolkit's controls, grouped + searchable.",
+            "Toolkit is automatic from the project (badge in designer title bar): GTK = just GTK tools (29), Qt = 30, COSMIC = all 31, TOK-UI = 24 (tok-ui primitives; TextArea/Dropdown/PasswordBox/SpinBox/DateBox/ColorButton/FileChooser have none yet). Show unsupported reveals greyed kinds with reasons. Switch in Project Properties.",
             "Drag to move, handles to resize; snap to grid + controls with alignment guides. Ctrl-click multi-selects, arrows nudge.",
             "Double-click a control to jump to its event handler in code (stub inserted if missing).",
             "Properties right: control selected = its properties (incl. ToolTip, Tag, Border, Shortcut, Arrangement); nothing selected = the form itself. Bold label = changed from default.",
             "Rows under the canvas: Delete/Duplicate/Copy/Cut/Paste/Lock/Generate, Z-order, Grid snap/Undo/Redo/zoom Fit.",
             "Drop a control onto Panel/Frame/ScrollArea/Tabs to embed it; drag out to un-embed.",
+            "Data & views in All Tools: GridView/TreeView/ListView — Columns/Rows/Nodes text in Properties, header + selection mode.",
+            "Gambas look: raised buttons, sunken entries, caption frames, compound mini-buttons — designer paint only.",
         ],
     },
     HelpSection {
@@ -82,6 +85,7 @@ pub const KEY_POINTS: &[HelpSection] = &[
         points: &[
             "▶ Run / F5 is one Run/Stop toggle — ■ Stop while anything runs. No separate Stop button.",
             "Run rule (logged in Terminal first): no form open = cargo run; form in a Graphical project = regenerate UI + handler stubs, cargo run opens the window; form elsewhere = cargo run --bin <form>. Hand-written generated files are never overwritten.",
+            "Tok: a Tok/tok-ui project (wizard) has no Cargo — form generates fmain.tui + fmain.js handlers (ui.on click, setInterval Timer), Run compiles with tokui to HTML+PPM preview. Open .tok files build/run with tokc (Build/Run); tokc/tokui errors land in Problems. Tools found via $TOKC/$TOKUI, PATH, or sibling tok-lang/tok-ui checkouts; missing tool logs where it looked.",
             "Debug: set breakpoints (F9) first, then Debug; F5 continue, F10 over, F11 into, Shift+F11 out.",
             "Package builds release + a .deb. Bottom tabs: Terminal | Tasks | Breakpoints | Problems | Debug | Profile | Translations | Search | Bookmarks.",
         ],

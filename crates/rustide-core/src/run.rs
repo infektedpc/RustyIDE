@@ -40,6 +40,10 @@ pub enum RunRegeneration {
     /// `qml/main.qml`, the generated Qt Quick window a KDE
     /// project's cxx-qt main loads (GTK/Qt Stage 1).
     QmlMain,
+    /// `fmain.tui`, the generated tok-ui component, plus
+    /// missing handler stubs in `fmain.js` (Tok/tok-ui
+    /// target, 2026-12-16).
+    TokUiComponent,
 }
 
 /// The Run rule, decided in one place so the UI, the README and
@@ -64,7 +68,12 @@ pub enum RunRegeneration {
 /// the exact cargo command, so nothing about Run is silent magic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunPlan {
-    /// Cargo arguments, e.g. `["run"]` or `["run", "--bin", "f_main"]`.
+    /// Program to spawn: `"cargo"` for Rust projects, the
+    /// found `tokui`/`tokc` (or `sh` chain) for Tok ones.
+    /// Empty = tool not found; explanation says where it
+    /// looked and Run must not spawn anything.
+    pub program: String,
+    /// Arguments, e.g. `["run"]` or `["run", "--bin", "f_main"]`.
     pub args: Vec<String>,
     /// Short label for the running process.
     pub label: String,
@@ -83,8 +92,19 @@ pub struct RunPlan {
 /// Decide what Run launches for `project_path` with `form` open
 /// in the designer (see [`RunPlan`] for the rule).
 pub fn plan_run(project_path: &Path, form: Option<&Form>) -> RunPlan {
+    // Tok / tok-ui project (tokui.toml marker): no cargo.
+    // With a form open, regenerate fmain.tui (+ handler
+    // stubs) and compile it with the tokui compiler to
+    // HTML + PPM preview — the interactive runtime host
+    // needs rust-services, so compile-preview is the honest
+    // standalone Run, and the explanation says so. Without
+    // a form, compile + run main.tok with tokc.
+    if project_path.join("tokui.toml").is_file() {
+        return plan_run_tok_ui(project_path, form);
+    }
     let Some(form) = form else {
         return RunPlan {
+            program: "cargo".to_string(),
             args: vec!["run".to_string()],
             label: "cargo run".to_string(),
             explanation: "Run: no form open — running the project's main binary.".to_string(),
@@ -119,6 +139,7 @@ pub fn plan_run(project_path: &Path, form: Option<&Form>) -> RunPlan {
                 .to_string()
         };
         return RunPlan {
+            program: "cargo".to_string(),
             args: vec!["run".to_string()],
             label: "cargo run".to_string(),
             explanation,
@@ -156,6 +177,7 @@ pub fn plan_run(project_path: &Path, form: Option<&Form>) -> RunPlan {
             )
         };
         return RunPlan {
+            program: "cargo".to_string(),
             args: vec!["run".to_string()],
             label: "cargo run".to_string(),
             explanation,
@@ -188,12 +210,111 @@ pub fn plan_run(project_path: &Path, form: Option<&Form>) -> RunPlan {
         )
     };
     RunPlan {
+        program: "cargo".to_string(),
         args: vec!["run".to_string(), "--bin".to_string(), bin_stem.clone()],
         label: format!("cargo run --bin {bin_stem}"),
         explanation,
         regenerate,
         ensure_libcosmic: !is_gtk,
         insert_handler_stubs: false,
+    }
+}
+
+fn plan_run_tok_ui(project_path: &Path, form: Option<&Form>) -> RunPlan {
+    match form {
+        Some(form) => {
+            let tui_existing = std::fs::read_to_string(project_path.join("fmain.tui")).ok();
+            let tui_generated = tui_existing
+                .as_deref()
+                .is_some_and(|c| c.contains(GENERATED_PROGRAM_MARKER));
+            let regenerate = if tui_existing.is_none() || tui_generated {
+                Some(RunRegeneration::TokUiComponent)
+            } else {
+                None
+            };
+            match crate::tok::find_tokui(project_path) {
+                Some(tool) => {
+                    let mut args = tool.prefix_args.clone();
+                    args.extend([
+                        "fmain.tui".to_string(),
+                        "--html".to_string(),
+                        "fmain.html".to_string(),
+                        "--ppm".to_string(),
+                        "fmain.ppm".to_string(),
+                        "--w".to_string(),
+                        form.width.to_string(),
+                        "--h".to_string(),
+                        form.height.to_string(),
+                    ]);
+                    RunPlan {
+                        program: tool.program.clone(),
+                        args,
+                        label: "tokui compile fmain.tui".to_string(),
+                        explanation: format!(
+                            "Run: form {} is open in a Tok/tok-ui project — {} fmain.tui, then compiling with tokui (found at {}) to fmain.html + fmain.ppm preview. The interactive tok-ui runtime host needs rust-services; this compile is the standalone check.",
+                            form.name,
+                            if regenerate.is_some() {
+                                "regenerating"
+                            } else {
+                                "keeping hand-written"
+                            },
+                            tool.found_at
+                        ),
+                        regenerate,
+                        ensure_libcosmic: false,
+                        insert_handler_stubs: regenerate.is_some(),
+                    }
+                }
+                None => RunPlan {
+                    program: String::new(),
+                    args: Vec::new(),
+                    label: "tokui (not found)".to_string(),
+                    explanation: format!(
+                        "Run: tokui compiler not found — looked in {}. Build it in the tok-ui checkout (`./build.sh`) or set TOKUI=/path/to/tokui. The form was still regenerated to fmain.tui.",
+                        crate::tok::tokui_search_description(project_path)
+                    ),
+                    regenerate,
+                    ensure_libcosmic: false,
+                    insert_handler_stubs: regenerate.is_some(),
+                },
+            }
+        }
+        None => match crate::tok::find_tokc(project_path) {
+            Some(tool) => {
+                let compile = tool.display_command(&[
+                    "main.tok".to_string(),
+                    "--target".to_string(),
+                    "x86_64".to_string(),
+                    "--exe".to_string(),
+                    "-o".to_string(),
+                    "main".to_string(),
+                ]);
+                RunPlan {
+                    program: "sh".to_string(),
+                    args: vec!["-c".to_string(), format!("{compile} && ./main.elf")],
+                    label: "tokc main.tok + run".to_string(),
+                    explanation: format!(
+                        "Run: no form open in a Tok/tok-ui project — compiling main.tok with tokc (found at {}) and running it.",
+                        tool.found_at
+                    ),
+                    regenerate: None,
+                    ensure_libcosmic: false,
+                    insert_handler_stubs: false,
+                }
+            }
+            None => RunPlan {
+                program: String::new(),
+                args: Vec::new(),
+                label: "tokc (not found)".to_string(),
+                explanation: format!(
+                    "Run: tokc not found — looked in {}. Install Tok or set TOKC=/path/to/tokc.",
+                    crate::tok::tokc_search_description(project_path)
+                ),
+                regenerate: None,
+                ensure_libcosmic: false,
+                insert_handler_stubs: false,
+            },
+        },
     }
 }
 
@@ -510,6 +631,41 @@ mod tests {
             "GTK project must not gain libcosmic"
         );
         assert!(plan.insert_handler_stubs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_run_tok_ui_regenerates_component() {
+        let dir = plan_dir("tokuiform");
+        std::fs::write(dir.join("tokui.toml"), "toolkit = \"tok-ui\"\n").unwrap();
+        let form = crate::project::hello_world_form();
+        let plan = plan_run(&dir, Some(&form));
+        assert_eq!(plan.regenerate, Some(RunRegeneration::TokUiComponent));
+        assert!(!plan.ensure_libcosmic);
+        assert!(plan.insert_handler_stubs);
+        if plan.program.is_empty() {
+            // No tokui anywhere reachable: honest not-found.
+            assert!(
+                plan.explanation.contains("tokui compiler not found"),
+                "{}",
+                plan.explanation
+            );
+        } else {
+            assert!(
+                plan.args.iter().any(|a| a == "fmain.tui"),
+                "{:?}",
+                plan.args
+            );
+            assert!(
+                plan.explanation.contains("fmain.html"),
+                "{}",
+                plan.explanation
+            );
+        }
+        // Hand-written fmain.tui is kept, not overwritten.
+        std::fs::write(dir.join("fmain.tui"), "window \"Mine\" { label \"hi\" }\n").unwrap();
+        let plan = plan_run(&dir, Some(&form));
+        assert_eq!(plan.regenerate, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

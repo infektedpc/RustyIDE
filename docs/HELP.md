@@ -17,12 +17,22 @@ This is the full help. It is the source for the online wiki page
   running; the **Designer** header button, the Design rail icon, or
   **View → Open Designer** relaunches it (or raises it if already open).
 - **File → New Project…** opens the Gambas-style project wizard:
-  Graphical (COSMIC, default), KDE (Qt 6), GNOME (GTK 4), Command-line,
-  Database, or Library, with location, license, README, git and
-  toolchain steps. KDE/GNOME are designer projects too: the same form
-  generates QML (KDE, `qml/main.qml`) or GTK code (GNOME, generated UI
-  module), with visible warnings for Stage 1 gaps. They need their
-  system dev libraries installed to compile.
+  Graphical (COSMIC, default), KDE (Qt 6), GNOME (GTK 4), Tok
+  (tok-ui), Command-line, Database, or Library, with location,
+  license, README, git and toolchain steps. KDE/GNOME are designer
+  projects too: the same form generates QML (KDE, `qml/main.qml`) or
+  GTK code (GNOME, generated UI module), with visible warnings for
+  Stage 1 gaps. They need their system dev libraries installed to
+  compile. A Tok project has no Cargo: `tokui.toml` marker, the form
+  generates a tok-ui component (`fmain.tui`) with tok-js handlers in
+  `fmain.js` (`ui.on(id, "click", fn)`, `setInterval` for Timer),
+  plus `main.tok`. Generate/Run regenerates `fmain.tui`, inserts
+  missing handler stubs, and compiles with the `tokui` compiler to
+  `fmain.html` + `fmain.ppm` preview (the interactive runtime host
+  needs rust-services). Open `.tok` files build/run with `tokc`
+  (Build/Run buttons); compiler errors land in Problems. Tools are
+  found via `$TOKC`/`$TOKUI`, PATH, or sibling `tok-lang`/`tok-ui`
+  checkouts — a missing tool logs exactly where it looked.
 - **File → Open Folder…** opens an existing project. The Explorer shows
   the whole project as a recursive tree (`src/` and `forms/` start
   expanded; hidden files and `target/` are not shown) with a text
@@ -44,11 +54,32 @@ This is the full help. It is the source for the online wiki page
   Image, Panel, Frame, Tabs). Click a control, then click the canvas
   to place it (double-click inserts at the form centre). The
   **All Tools…** button under them opens a big scrollable window
-  with all 28 controls grouped (Basic / Input / Choice / Containers /
-  Menus & bars / Non-visual), each with a short description and a
-  search box at the top that filters as you type. Clicking a tool
-  there arms placement in the designer and closes the window; Esc
-  or Close closes it without arming.
+  with the project toolkit's controls grouped (Basic / Input / Choice /
+  Containers / Menus & bars / Data & views / Non-visual), each with a
+  short description and a search box at the top that filters as you
+  type. Clicking a tool there arms placement in the designer and
+  closes the window; Esc or Close closes it without arming.
+- **Toolkit is automatic** (Gambas-style): the badge in the designer
+  title bar shows the project GUI toolkit — a GTK project's form is a
+  GTK form and its Toolbox/All Tools show just GTK tools (29 of 31;
+  FileChooser/MenuButton have no GTK mapping yet), Qt shows 30
+  (DateBox unmapped), COSMIC all 31, TOK-UI 24 (TextArea, Dropdown,
+  PasswordBox, SpinBox, DateBox, ColorButton and FileChooser have
+  no tok-ui primitive yet; the side panel shows ten common tools).
+  tok-ui is flow layout, so generated rows group controls by
+  designed y and exact canvas positions are approximated — the
+  Generate warnings say so. **Show unsupported** in All Tools
+  reveals the rest greyed with the reason, not placeable. A control
+  already on the form that the toolkit cannot map warns in Properties
+  and stays put. Switch toolkit in Project Properties > GUI toolkit —
+  the Toolbox refilters immediately (Cargo.toml dependencies are not
+  rewritten; the log says so).
+- **Gambas look**: designer controls paint classic native-style
+  in the Pluto palette — raised buttons, sunken entries, caption
+  frames, native check/radio glyphs, compound mini-buttons
+  (Dropdown/DateBox/FileChooser…), stock picture glyph, dashed
+  non-visual Timer icon, disabled controls greyed. Designer-only;
+  generated code is unchanged.
 - **Canvas** (centre): drag to move, drag handles to resize (snap to
   grid and to other controls, with alignment guides), Ctrl-click for
   multi-select, arrow keys nudge, Delete/Duplicate/Copy/Cut/Paste/Lock
@@ -71,6 +102,14 @@ This is the full help. It is the source for the online wiki page
   form. Run (below) regenerates what it needs automatically.
 - Containers (Panel/Frame/ScrollArea/Tabs) really contain: drop a
   control onto one to embed it; drag it out to un-embed.
+- **Data & views** (All Tools): GridView (columns + rows, cell
+  selection), TreeView (nested nodes, expand/collapse) and ListView
+  (multi-column, row selection). Properties edits Columns
+  (`Name | Value`), Rows (`Alpha | 1; Beta | 2`) or Nodes
+  (`Documents; -Report.txt`, one `-` per depth), plus Show header
+  and Selection mode (Single/Multiple/None). Select fires on
+  selection, re-clicking the selected row/cell fires Activate,
+  TreeView also Expand/Collapse.
 
 ## Code editor
 

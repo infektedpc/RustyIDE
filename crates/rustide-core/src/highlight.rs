@@ -223,6 +223,107 @@ pub fn highlight_rust(src: &str) -> Vec<(Span, TokenKind)> {
     out
 }
 
+/// Tok keywords (tok-lang book / AGENTS.md): one loop,
+/// `ret`, `:=` declares, effects in signatures (`!io`),
+/// error values (`ok`/`err`/`?`), modules via leading
+/// `use "file.tok"`, `extern fn` / `export fn`.
+const TOK_KEYWORDS: &[&str] = &[
+    "fn", "ret", "for", "in", "if", "else", "match", "struct", "enum", "extern", "export", "use",
+    "true", "false", "ok", "err",
+];
+
+const TOK_TYPES: &[&str] = &["i64", "i32", "u8", "bool", "f64", "io"];
+
+/// Highlight Tok source (`.tok`): same span shape as
+/// [`highlight_rust`]. Lexer only — keywords, types,
+/// strings, char literals, numbers, `//` comments.
+pub fn highlight_tok(src: &str) -> Vec<(Span, TokenKind)> {
+    let bytes = src.as_bytes();
+    let mut out: Vec<(Span, TokenKind)> = Vec::new();
+    let mut i = 0;
+    let n = bytes.len();
+    while i < n {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            let start = i;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(((start, i), TokenKind::Comment));
+            continue;
+        }
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < n && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(((start, i.min(n)), TokenKind::String));
+            continue;
+        }
+        if b == b'\'' && i + 2 < n {
+            // Char literal 'x' / '\n' (Tok has no lifetimes).
+            let start = i;
+            i += if bytes[i + 1] == b'\\' { 3 } else { 2 };
+            if i < n && bytes[i] == b'\'' {
+                i += 1;
+            }
+            out.push(((start, i.min(n)), TokenKind::String));
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < n
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                // Stop a range `0..n` swallowing the dots.
+                if bytes[i] == b'.' && i + 1 < n && bytes[i + 1] == b'.' {
+                    break;
+                }
+                i += 1;
+            }
+            out.push(((start, i), TokenKind::Number));
+            continue;
+        }
+        if is_ident_start(b) {
+            let start = i;
+            while i < n && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let word = &src[start..i];
+            let kind = if TOK_KEYWORDS.contains(&word) {
+                TokenKind::Keyword
+            } else if TOK_TYPES.contains(&word) {
+                TokenKind::Type
+            } else {
+                TokenKind::Plain
+            };
+            out.push(((start, i), kind));
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Highlight by file extension: `.tok` gets the Tok lexer,
+/// everything else the Rust lexer (the editor's two real
+/// languages today).
+pub fn highlight_for_extension(src: &str, extension: &str) -> Vec<(Span, TokenKind)> {
+    if extension.eq_ignore_ascii_case("tok") {
+        highlight_tok(src)
+    } else {
+        highlight_rust(src)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +435,29 @@ mod tests {
     #[test]
     fn empty_source() {
         assert!(highlight_rust("").is_empty());
+    }
+
+    #[test]
+    fn tok_highlighting() {
+        let src = "// hi\nstruct Point { x:i64, y:f64 }\nfn main() !io {\n  p := Point{x:3, y:1.5}\n  for i in 0..3 { print(\"x\\n\") }\n  ret\n}\n";
+        let toks: Vec<(String, TokenKind)> = highlight_tok(src)
+            .into_iter()
+            .map(|((a, b), k)| (src[a..b].to_string(), k))
+            .collect();
+        let has = |w: &str, k: TokenKind| toks.iter().any(|(t, kind)| t == w && *kind == k);
+        assert!(has("// hi", TokenKind::Comment), "{toks:?}");
+        assert!(has("struct", TokenKind::Keyword));
+        assert!(has("fn", TokenKind::Keyword));
+        assert!(has("for", TokenKind::Keyword));
+        assert!(has("ret", TokenKind::Keyword));
+        assert!(has("i64", TokenKind::Type));
+        assert!(has("f64", TokenKind::Type));
+        assert!(has("io", TokenKind::Type));
+        assert!(has("1.5", TokenKind::Number));
+        assert!(has("0", TokenKind::Number), "range start: {toks:?}");
+        assert!(has("\"x\\n\"", TokenKind::String), "{toks:?}");
+        assert_eq!(highlight_for_extension(src, "tok"), highlight_tok(src));
+        assert_eq!(highlight_for_extension(src, "rs"), highlight_rust(src));
     }
 
     #[test]

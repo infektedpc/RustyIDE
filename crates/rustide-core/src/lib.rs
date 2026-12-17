@@ -32,6 +32,7 @@ pub mod settings;
 pub mod setup;
 pub mod tasks;
 pub mod theme;
+pub mod tok;
 pub mod toolkit;
 pub mod ui_schema;
 
@@ -46,7 +47,7 @@ pub use form::{
     intersect_rect, parse_shortcut, Arrangement, BorderStyle, Control, ControlKind, DropOutcome,
     Form, FormMenu, MenuItem, Shortcut,
 };
-pub use highlight::{highlight_rust, TokenKind};
+pub use highlight::{highlight_for_extension, highlight_rust, highlight_tok, TokenKind};
 pub use history::{apply_command, invert_command, CommandHistory, EditCommand, PropertyValue};
 pub use layout::{canvas_transform, clamp_rect_to, plural, truncate_middle, vertical_split};
 pub use outline::{fn_at_line, outline_items, OutlineItem, OutlineKind};
