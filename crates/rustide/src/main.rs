@@ -26,12 +26,39 @@ fn main() -> cosmic::iced::Result {
             }
         }
     }
+    // Installable Tok Mono: generated from the stroke
+    // source, never a binary asset in the repo.
+    if args.get(1).map(|a| a.as_str()) == Some("--export-font") {
+        let path = args
+            .get(2)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("TokMono.ttf"));
+        let bytes = rustide_core::tok_ttf::tok_mono_ttf();
+        match std::fs::write(&path, &bytes) {
+            Ok(()) => {
+                println!(
+                    "Tok Mono written to {} ({} bytes). Install: copy to ~/.local/share/fonts/ and run fc-cache -f.",
+                    path.display(),
+                    bytes.len()
+                );
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!(
+                    "rustide --export-font: cannot write {}: {e}",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+        }
+    }
     if matches!(args.get(1).map(|a| a.as_str()), Some("--help" | "-h")) {
         println!(
             "RustyIDE — a Gambas-style visual Rust IDE (libcosmic, Wayland + X11, client-side decorations)\n\
              \n\
              Usage:\n\
              \x20 rustide                  open the IDE\n\
+             \x20 rustide --export-font [path]  write installable TokMono.ttf\n\
              \x20 rustide --mcp [project]  serve the project to an outside AI over\n\
              \x20                          MCP (stdio JSON-RPC): list/read/write/edit/\n\
              \x20                          search files, diagnostics, build, run tests.\n\
@@ -43,8 +70,43 @@ fn main() -> cosmic::iced::Result {
     // Forced client-side decorations on Wayland and X11
     // alike (Erin, 2026-12-13): our header bar with the
     // title-bar tabs is the decoration, never the WM's.
-    cosmic::app::run::<app::App>(
-        cosmic::app::Settings::default().client_decorations(true),
-        (),
-    )
+    // Tok Mono everywhere (Erin, 2026-12-16): build
+    // the TTF from the stroke source and load it into
+    // iced's font system before the first frame, then
+    // make it the default font unless Settings says
+    // System. A load failure is visible on stderr and
+    // in the Terminal log, with system fallback.
+    let choice =
+        rustide_core::settings::load_settings_from(&rustide_core::settings::settings_path())
+            .map(|s| s.font_choice)
+            .unwrap_or_default();
+    app::set_font_choice(choice);
+    let loaded = load_tok_mono();
+    if !loaded {
+        eprintln!(
+            "rustide: Tok Mono failed to load into the font system; falling back to system fonts"
+        );
+        app::set_font_choice(rustide_core::settings::FontChoice::System);
+    }
+    let mut settings = cosmic::app::Settings::default().client_decorations(true);
+    if loaded && choice == rustide_core::settings::FontChoice::TokMono {
+        settings = settings.default_font(cosmic::iced::Font::with_name("Tok Mono"));
+    }
+    cosmic::app::run::<app::App>(settings, ())
+}
+
+/// Generate + load Tok Mono; true when the font
+/// system can see the family afterwards.
+fn load_tok_mono() -> bool {
+    use std::borrow::Cow;
+    let bytes = rustide_core::tok_ttf::tok_mono_ttf();
+    let mut font_system = cosmic::iced::advanced::graphics::text::font_system()
+        .write()
+        .unwrap();
+    font_system.load_font(Cow::Owned(bytes));
+    let found = font_system
+        .db()
+        .faces()
+        .any(|face| face.families.iter().any(|(name, _)| name == "Tok Mono"));
+    found
 }

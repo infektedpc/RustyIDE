@@ -52,6 +52,27 @@ fn default_editor_font_size() -> u16 {
     EDITOR_FONT_SIZE_DEFAULT
 }
 
+/// Which font the whole IDE renders in (Erin,
+/// 2026-12-16: "We should use our font
+/// everywhere"). Tok Mono is the default; System
+/// restores the libcosmic theme fonts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FontChoice {
+    #[default]
+    TokMono,
+    System,
+}
+
+impl FontChoice {
+    pub const ALL: [FontChoice; 2] = [FontChoice::TokMono, FontChoice::System];
+    pub fn label(self) -> &'static str {
+        match self {
+            FontChoice::TokMono => "Tok Mono (ours, everywhere)",
+            FontChoice::System => "System (libcosmic theme fonts)",
+        }
+    }
+}
+
 fn default_tab_width() -> u16 {
     TAB_WIDTH_DEFAULT
 }
@@ -88,6 +109,10 @@ pub struct Settings {
     /// and the Terminal rows). Clamped on load.
     #[serde(default = "default_editor_font_size")]
     pub editor_font_size: u16,
+    /// Font for the whole UI + editor + terminal +
+    /// designer canvas. Default Tok Mono.
+    #[serde(default)]
+    pub font_choice: FontChoice,
     /// Spaces per Tab press in the code editor; reported as
     /// "Spaces: N" in the status bar. One of [`TAB_WIDTHS`].
     #[serde(default = "default_tab_width")]
@@ -148,6 +173,7 @@ impl Default for Settings {
             mcp_servers: Vec::new(),
             theme: ThemeId::default(),
             editor_font_size: EDITOR_FONT_SIZE_DEFAULT,
+            font_choice: FontChoice::TokMono,
             tab_width: TAB_WIDTH_DEFAULT,
             editor_word_wrap: true,
             show_status_bar: true,
@@ -400,6 +426,7 @@ mod tests {
         // behaviour.
         assert_eq!(loaded.theme, ThemeId::PlutoDark);
         assert_eq!(loaded.editor_font_size, EDITOR_FONT_SIZE_DEFAULT);
+        assert_eq!(loaded.font_choice, FontChoice::TokMono);
         assert_eq!(loaded.tab_width, TAB_WIDTH_DEFAULT);
         assert!(loaded.editor_word_wrap);
         assert!(loaded.show_status_bar);

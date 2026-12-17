@@ -17,6 +17,25 @@ HTML Erin was shown. Stroke source + generator:
 `crates/rustide-core/src/tok_font.rs`
 (`tok_glyph`, `tok_rasterize` → 10×20 bitmap).
 
+**Everywhere (2026-12-16):** Tok Mono is now an
+installable TrueType font generated from the stroke
+source at runtime (`crates/rustide-core/src/tok_ttf.rs`,
+no binary asset in the repo): 1000 upm, advance 500,
+printable ASCII 95 glyphs + `●` U+25CF + `✓` U+2713.
+RustyIDE loads it into iced's font system at startup,
+makes it the default + theme interface/mono font, and
+uses it for the editor, SQL editor, Terminal/Console,
+code tabs, designer canvas and Flex preview. Settings
+→ Appearance → Font switches Tok Mono / System live.
+Export an installable copy: `rustide --export-font
+[path]` (default `TokMono.ttf`), then copy to
+`~/.local/share/fonts/` + `fc-cache -f`. If loading
+ever fails, the IDE logs it and falls back to system
+fonts — never silent. Bold/italic are still synthesised
+by the renderer (one weight design); accents/box-drawing
+remain later stages, so non-ASCII text falls back per
+glyph to system fonts.
+
 ## Metrics
 
 - Monospace: every glyph advances **10 units**, space
@@ -25,9 +44,9 @@ HTML Erin was shown. Stroke source + generator:
   ascenders to y=4, descenders to y=19 (y grows down).
 - Stroke width 1.6 units, round caps/joins. One weight;
   bold is a wider stroke, never a second design.
-- Coverage: printable ASCII 32–126 (95 glyphs). No
-  accents, no box-drawing, no emoji yet — `●` in the
-  wordmark is the identity dot, not a glyph.
+- Coverage: printable ASCII 32–126 (95 glyphs) plus
+  `●`/`✓` in the TTF. No accents, no box-drawing, no
+  emoji yet.
 
 ## Distinctness rules (the point of the font)
 

@@ -103,7 +103,7 @@ use rustide_core::project::{
 use rustide_core::project_config::{self, EnvVar, ProjectConfig, ResolvedRunConfig};
 use rustide_core::run::{plan_run, OutputLine, RunRegeneration, Running};
 use rustide_core::search::{self, ReplaceOutcome, SearchReport};
-use rustide_core::settings::{self, Settings};
+use rustide_core::settings::{self, FontChoice, Settings};
 use rustide_core::setup::{
     apply_import, detect_toolchain, find_matches_opts, inspect_import, ImportOptions, ImportReport,
     ToolchainReport,
@@ -441,6 +441,41 @@ fn canvas_scrollbar(frame: &mut Frame, x: f32, y: f32, h: f32, palette: ThemePal
     canvas_bevel(frame, x + 1.0, y + 1.0, 8.0, thumb_h, true, palette);
 }
 
+/// Live font choice for paint helpers that have no
+/// `self` (canvas text, mono rows). Set at startup
+/// from settings and on every Settings change.
+static FONT_CHOICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_font_choice(choice: FontChoice) {
+    FONT_CHOICE.store(
+        choice == FontChoice::TokMono,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn tok_mono_active() -> bool {
+    FONT_CHOICE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The UI font: Tok Mono (loaded at startup from
+/// the generated TTF) or the theme default.
+fn ui_font() -> cosmic::iced::Font {
+    if tok_mono_active() {
+        cosmic::iced::Font::with_name("Tok Mono")
+    } else {
+        cosmic::iced::Font::default()
+    }
+}
+
+/// Editor / terminal / code font.
+fn mono_font() -> cosmic::iced::Font {
+    if tok_mono_active() {
+        cosmic::iced::Font::with_name("Tok Mono")
+    } else {
+        mono_font()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn canvas_text(
     frame: &mut Frame,
@@ -451,16 +486,7 @@ fn canvas_text(
     color: Color,
     align_x: alignment::Horizontal,
 ) {
-    canvas_text_font(
-        frame,
-        cosmic::iced::Font::default(),
-        content,
-        x,
-        y,
-        size,
-        color,
-        align_x,
-    );
+    canvas_text_font(frame, ui_font(), content, x, y, size, color, align_x);
 }
 
 /// `canvas_text` with an authored font (Tier 2 font
@@ -496,7 +522,9 @@ fn canvas_text_font(
 fn iced_font(font: &EffectiveFont) -> cosmic::iced::Font {
     use cosmic::iced::font::{Family, Style, Weight};
     cosmic::iced::Font {
-        family: if font.family.trim().is_empty() {
+        family: if font.family.trim().is_empty() && tok_mono_active() {
+            Family::Name("Tok Mono")
+        } else if font.family.trim().is_empty() {
             Family::SansSerif
         } else {
             // Family::Name needs &'static str; leak the
@@ -506,6 +534,7 @@ fn iced_font(font: &EffectiveFont) -> cosmic::iced::Font {
             // and fall back to SansSerif on canvas. The
             // generated program emits the real name.
             match font.family.trim().to_ascii_lowercase().as_str() {
+                "tok mono" | "tokmono" => Family::Name("Tok Mono"),
                 "serif" | "dejavu serif" | "liberation serif" => Family::Serif,
                 "monospace" | "mono" | "dejavu sans mono" | "liberation mono" => Family::Monospace,
                 _ => Family::SansSerif,
@@ -554,6 +583,17 @@ fn palette_srgba(hex: &str) -> cosmic::cosmic_theme::palette::Srgba {
 /// crate-private in cosmic-theme and keep the derived
 /// overlay.
 fn cosmic_theme_for(theme: ThemeId) -> cosmic::Theme {
+    cosmic_theme_for_font(
+        theme,
+        if tok_mono_active() {
+            FontChoice::TokMono
+        } else {
+            FontChoice::System
+        },
+    )
+}
+
+fn cosmic_theme_for_font(theme: ThemeId, choice: FontChoice) -> cosmic::Theme {
     let palette = theme.palette();
     let mut builder = match theme {
         ThemeId::PlutoLight => cosmic::cosmic_theme::ThemeBuilder::light(),
@@ -567,6 +607,13 @@ fn cosmic_theme_for(theme: ThemeId) -> cosmic::Theme {
     .neutral_tint(palette_srgb(palette.muted_text));
     builder.secondary_container_bg = Some(palette_srgba(palette.surface_alt));
     let mut built = builder.build();
+    if choice == FontChoice::TokMono {
+        // Our font everywhere (Erin, 2026-12-16):
+        // theme interface + mono fonts both Tok Mono,
+        // so every libcosmic widget follows.
+        built.font = cosmic::cosmic_theme::FontConfig::new("Tok Mono");
+        built.mono_font = cosmic::cosmic_theme::FontConfig::new("Tok Mono");
+    }
     let hover = palette_srgba(palette.hover);
     built.button.hover = hover;
     built.text_button.hover = hover;
@@ -1896,6 +1943,7 @@ pub enum Message {
     SettingsCloseWithoutSaving,
     SettingsThemeSelected(ThemeId),
     SettingsFontSizeChanged(u16),
+    SettingsFontChoiceSelected(FontChoice),
     SettingsTabWidthSelected(u16),
     SettingsWordWrapToggled(bool),
     SettingsShowStatusBarToggled(bool),
@@ -15064,7 +15112,10 @@ impl Application for App {
         // View > Open Designer relaunches it.
         let designer_task = app.ensure_designer_window();
         let tasks = vec![
-            cosmic::command::set_theme(cosmic_theme_for(app.settings.theme)),
+            {
+                set_font_choice(app.settings.font_choice);
+                cosmic::command::set_theme(cosmic_theme_for(app.settings.theme))
+            },
             lsp_task,
             designer_task,
         ];
@@ -17108,6 +17159,18 @@ impl Application for App {
                 // for every widget, palette roles for the
                 // surfaces the app paints itself.
                 cosmic::command::set_theme(cosmic_theme_for(theme))
+            }
+            Message::SettingsFontChoiceSelected(choice) => {
+                self.settings.font_choice = choice;
+                set_font_choice(choice);
+                self.persist_settings_change();
+                self.log(match choice {
+                    FontChoice::TokMono => {
+                        "Font: Tok Mono everywhere (UI, editor, terminal, designer canvas)."
+                    }
+                    FontChoice::System => "Font: system theme fonts (Tok Mono off).",
+                });
+                cosmic::command::set_theme(cosmic_theme_for(self.settings.theme))
             }
             Message::SettingsFontSizeChanged(size) => {
                 self.settings.editor_font_size = size.clamp(
@@ -20488,6 +20551,29 @@ impl App {
             .width(Length::Fill)
             .into(),
         );
+        items.push(widget::text("Font (whole UI, editor, terminal, designer canvas)").into());
+        for choice in FontChoice::ALL {
+            let selected = settings.font_choice == choice;
+            let label = format!("{} {}", if selected { "✓" } else { " " }, choice.label());
+            let button = if selected {
+                widget::button::standard(label)
+            } else {
+                widget::button::text(label)
+            };
+            items.push(
+                button
+                    .on_press(Message::SettingsFontChoiceSelected(choice))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        items.push(
+            widget::text(
+                "Tok Mono is generated from its stroke source at startup and loaded                  into the font system; if loading ever fails the IDE logs it and                  falls back to system fonts. Export an installable copy any time:                  rustide --export-font [path].",
+            )
+            .size(12)
+            .into(),
+        );
         items.push(widget::text("Tab width (spaces per Tab press)").into());
         let mut tab_row: Vec<Element<'_, Message>> = Vec::new();
         for width in settings::TAB_WIDTHS {
@@ -23187,7 +23273,7 @@ impl App {
                         schema_items.push(
                             widget::text(format!("  {}", column.describe()))
                                 .size(12)
-                                .font(cosmic::iced::Font::MONOSPACE)
+                                .font(mono_font())
                                 .into(),
                         );
                     }
@@ -23525,7 +23611,7 @@ impl App {
         items.push(
             widget::TextEditor::new(&mgr.sql_editor)
                 .on_action(Message::DbSqlAction)
-                .font(cosmic::iced::Font::MONOSPACE)
+                .font(mono_font())
                 .size(self.settings.editor_font_size)
                 .padding(8)
                 .height(Length::Fixed(80.0))
@@ -23931,7 +24017,7 @@ impl App {
                 };
                 items.push(
                     widget::text(line.clone())
-                        .font(cosmic::iced::Font::MONOSPACE)
+                        .font(mono_font())
                         .size(12)
                         .class(cosmic::theme::Text::Color(hex_color(colour)))
                         .into(),
@@ -24108,14 +24194,14 @@ impl App {
         let selected_staged = selected.as_ref().map(|(_, s)| *s);
         let mono = |text: String, colour: &'static str| {
             widget::text(text)
-                .font(cosmic::iced::Font::MONOSPACE)
+                .font(mono_font())
                 .size(12)
                 .class(cosmic::theme::Text::Color(hex_color(colour)))
         };
         let gutter = |no: Option<usize>| {
             widget::container(
                 widget::text(no.map(|n| n.to_string()).unwrap_or_default())
-                    .font(cosmic::iced::Font::MONOSPACE)
+                    .font(mono_font())
                     .size(11)
                     .class(cosmic::theme::Text::Color(hex_color(palette.muted_text))),
             )
@@ -24481,7 +24567,7 @@ impl App {
                 .width(Length::Fill)
                 .into(),
                 widget::text(commit.short.clone())
-                    .font(cosmic::iced::Font::MONOSPACE)
+                    .font(mono_font())
                     .size(11)
                     .class(cosmic::theme::Text::Color(hex_color(palette.highlight)))
                     .into(),
@@ -26387,14 +26473,14 @@ impl App {
             };
             let number: Element<'_, Message> = if line == cursor {
                 widget::text(label)
-                    .font(cosmic::iced::Font::MONOSPACE)
+                    .font(mono_font())
                     .size(font_size)
                     .class(cosmic::theme::Text::Color(hex_color(colour)))
                     .into()
             } else {
                 widget::button::custom(
                     widget::text(label)
-                        .font(cosmic::iced::Font::MONOSPACE)
+                        .font(mono_font())
                         .size(font_size)
                         .class(cosmic::theme::Text::Color(hex_color(colour))),
                 )
@@ -26545,7 +26631,7 @@ impl App {
             // editor keeps its menu (it has no id).
             .context_menu(false)
             .on_action(Message::EditorAction)
-            .font(cosmic::iced::Font::MONOSPACE)
+            .font(mono_font())
             .size(self.settings.editor_font_size)
             .wrapping(if self.settings.editor_word_wrap {
                 cosmic::iced::core::text::Wrapping::Word
@@ -26629,7 +26715,7 @@ impl App {
                         .into(),
                         widget::scrollable(
                             widget::text(hover.clone())
-                                .font(cosmic::iced::Font::MONOSPACE)
+                                .font(mono_font())
                                 .size(self.settings.editor_font_size),
                         )
                         .height(Length::Fixed(110.0))
@@ -28809,7 +28895,7 @@ impl App {
                                 let (file, l, c) = (file.clone(), *l, *c);
                                 widget::row(vec![
                                     widget::text(line.text.clone())
-                                        .font(cosmic::iced::Font::MONOSPACE)
+                                        .font(mono_font())
                                         .size(self.settings.editor_font_size)
                                         .width(Length::Fill)
                                         .into(),
@@ -28825,7 +28911,7 @@ impl App {
                                 .into()
                             }
                             None => widget::text(line.text.clone())
-                                .font(cosmic::iced::Font::MONOSPACE)
+                                .font(mono_font())
                                 .size(self.settings.editor_font_size)
                                 .width(Length::Fill)
                                 .into(),
@@ -29073,7 +29159,7 @@ impl App {
                                 .unwrap_or_default();
                             items.push(
                                 widget::text(format!("  {} = {}{}", v.name, v.value, ty))
-                                    .font(cosmic::iced::Font::MONOSPACE)
+                                    .font(mono_font())
                                     .into(),
                             );
                         }
@@ -29988,6 +30074,28 @@ mod tests {
                 id.label()
             );
         }
+    }
+
+    #[test]
+    fn tok_mono_is_theme_font_everywhere_by_default() {
+        // Erin, 2026-12-16: use our font everywhere.
+        let theme = cosmic_theme_for_font(ThemeId::PlutoDark, FontChoice::TokMono);
+        assert_eq!(theme.cosmic().font.family, "Tok Mono");
+        assert_eq!(theme.cosmic().mono_font.family, "Tok Mono");
+        let system = cosmic_theme_for_font(ThemeId::PlutoDark, FontChoice::System);
+        assert_ne!(system.cosmic().font.family, "Tok Mono");
+        // Settings default + live switch.
+        let mut app = test_app();
+        assert_eq!(app.settings.font_choice, FontChoice::TokMono);
+        let _ = app.update(Message::SettingsFontChoiceSelected(FontChoice::System));
+        assert_eq!(app.settings.font_choice, FontChoice::System);
+        assert!(!tok_mono_active());
+        let _ = app.update(Message::SettingsFontChoiceSelected(FontChoice::TokMono));
+        assert!(tok_mono_active());
+        assert_eq!(
+            mono_font().family,
+            cosmic::iced::font::Family::Name("Tok Mono")
+        );
     }
 
     #[test]

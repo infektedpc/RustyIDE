@@ -203,7 +203,7 @@ This is the full help. It is the source for the online wiki page
 - Breakpoints: `rustide-breakpoints.json` in the project. Bookmarks:
   `rustide-bookmarks.json`.
 - Settings: `~/.config/rustide/settings.ron` (theme — Pluto Dark,
-  Pluto Light, Pluto Purple, High Contrast Dark — editor font size,
+  Pluto Light, Pluto Purple, High Contrast Dark — font (Tok Mono everywhere by default, or System; `rustide --export-font` writes an installable TokMono.ttf), editor font size,
   tab width, panel visibility, AI provider, MCP servers).
 
 ## Keyboard shortcuts
