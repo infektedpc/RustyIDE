@@ -8,8 +8,9 @@
 //! ([`generate_ui_file`]) is further down.
 
 use crate::form::{
-    default_bg, filter_globs, flatten_tree_nodes, parse_hex_color, parse_iso_date, Arrangement,
-    BorderStyle, Control, ControlKind, Form, FormMenu, MenuItem, SelectionMode, Shortcut,
+    default_bg, filter_globs, flatten_tree_nodes, format_value, mask_skeleton, parse_hex_color,
+    parse_iso_date, parse_time, Arrangement, BorderStyle, Control, ControlKind, Form, FormMenu,
+    MenuItem, SelectionMode, Shortcut,
 };
 use crate::ui_schema::{ButtonStyle, FormSchema, ParamValue, SizeRule, WidgetKind, WidgetNode};
 use proc_macro2::TokenStream;
@@ -76,7 +77,7 @@ fn handler_signature(control: &Control) -> (&'static str, String) {
             "value: f32",
             format!("println!({:?}, value);", format!("{name} changed: {{}}")),
         ),
-        ControlKind::SpinBox => (
+        ControlKind::SpinBox | ControlKind::ValueBox => (
             "value: f64",
             format!("println!({:?}, value);", format!("{name} changed: {{}}")),
         ),
@@ -95,6 +96,9 @@ fn handler_signature(control: &Control) -> (&'static str, String) {
         ControlKind::TextArea
         | ControlKind::DateBox
         | ControlKind::ColorButton
+        | ControlKind::ComboBox
+        | ControlKind::MaskBox
+        | ControlKind::TimeBox
         | ControlKind::FileChooser => (
             "value: &str",
             format!("println!({:?}, value);", format!("{name} changed: {{}}")),
@@ -121,6 +125,11 @@ fn handler_signature(control: &Control) -> (&'static str, String) {
             ),
         ),
         ControlKind::Timer => ("", format!("println!({:?});", format!("{name} timer"))),
+        ControlKind::DrawingArea => ("", format!("println!({:?});", format!("{name} draw"))),
+        ControlKind::Splitter => (
+            "ratio: f64",
+            format!("println!({:?}, ratio);", format!("{name} ratio: {{}}")),
+        ),
         _ => ("", format!("println!({:?});", format!("{name} clicked"))),
     }
 }
@@ -133,6 +142,10 @@ fn default_event_label(kind: ControlKind) -> &'static str {
         ControlKind::TextBox
         | ControlKind::SearchBox
         | ControlKind::Slider
+        | ControlKind::ComboBox
+        | ControlKind::ValueBox
+        | ControlKind::MaskBox
+        | ControlKind::TimeBox
         | ControlKind::SpinBox => "changed",
         ControlKind::Dropdown
         | ControlKind::RadioGroup
@@ -148,6 +161,8 @@ fn default_event_label(kind: ControlKind) -> &'static str {
             "selection changed"
         }
         ControlKind::Timer => "timer",
+        ControlKind::DrawingArea => "draw",
+        ControlKind::Splitter => "ratio changed",
         ControlKind::Label
         | ControlKind::Panel
         | ControlKind::ProgressBar
@@ -156,6 +171,9 @@ fn default_event_label(kind: ControlKind) -> &'static str {
         | ControlKind::Divider
         | ControlKind::ScrollArea
         | ControlKind::StatusBar
+        | ControlKind::HBox
+        | ControlKind::VBox
+        | ControlKind::Spring
         | ControlKind::Frame => "clicked",
     }
 }
@@ -510,7 +528,12 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
             | ControlKind::PasswordBox
             | ControlKind::GridView
             | ControlKind::TreeView
-            | ControlKind::ListView => {
+            | ControlKind::ListView
+            | ControlKind::Splitter
+            | ControlKind::ComboBox
+            | ControlKind::ValueBox
+            | ControlKind::MaskBox
+            | ControlKind::TimeBox => {
                 Some(unique_ident(snake_ident(&control.name), &mut sets.fields))
             }
             _ => None,
@@ -537,7 +560,13 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
             | ControlKind::PasswordBox
             | ControlKind::GridView
             | ControlKind::TreeView
-            | ControlKind::ListView => Some(unique_ident(
+            | ControlKind::ListView
+            | ControlKind::DrawingArea
+            | ControlKind::Splitter
+            | ControlKind::ComboBox
+            | ControlKind::ValueBox
+            | ControlKind::MaskBox
+            | ControlKind::TimeBox => Some(unique_ident(
                 format!(
                     "{}{}",
                     pascal_ident(&control.name),
@@ -548,6 +577,7 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
                         ControlKind::Timer => "Timer",
                         ControlKind::GridView | ControlKind::TreeView | ControlKind::ListView =>
                             "Select",
+                        ControlKind::DrawingArea => "Draw",
                         _ => "Change",
                     }
                 ),
@@ -561,6 +591,9 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
             | ControlKind::Divider
             | ControlKind::ScrollArea
             | ControlKind::Frame
+            | ControlKind::HBox
+            | ControlKind::VBox
+            | ControlKind::Spring
             | ControlKind::StatusBar => None,
         };
         // Data/view extra handlers, deduped in the same
@@ -645,6 +678,7 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
                 .strip_suffix("Change")
                 .or_else(|| variant.strip_suffix("Click"))
                 .or_else(|| variant.strip_suffix("Select"))
+                .or_else(|| variant.strip_suffix("Draw"))
                 .unwrap_or(variant)
                 .to_string();
             let mut extra = |suffix: &str, payload: &str, sets: &mut GenSets| {
@@ -667,6 +701,7 @@ fn gen_controls_with<'a>(form: &'a Form, sets: &mut GenSets) -> Vec<GenControl<'
                 // the extra.
                 ControlKind::FileChooser => extra("Click", "", sets),
                 ControlKind::TreeView => extra("Toggle", "(usize)", sets),
+                ControlKind::TimeBox => extra("Step", "(i32)", sets),
                 _ => {}
             }
         }
@@ -875,6 +910,11 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
         .iter()
         .any(|g| g.control.kind == ControlKind::MenuButton);
     let has_date_boxes = gen.iter().any(|g| g.control.kind == ControlKind::DateBox);
+    let has_drawing_areas = gen
+        .iter()
+        .any(|g| g.control.kind == ControlKind::DrawingArea);
+    let has_mask_boxes = gen.iter().any(|g| g.control.kind == ControlKind::MaskBox);
+    let has_time_boxes = gen.iter().any(|g| g.control.kind == ControlKind::TimeBox);
     let timers: Vec<&GenControl<'_>> = gen
         .iter()
         .filter(|g| g.control.kind == ControlKind::Timer && g.control.enabled)
@@ -992,6 +1032,9 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                 | ControlKind::SearchBox
                 | ControlKind::DateBox
                 | ControlKind::FileChooser
+                | ControlKind::ComboBox
+                | ControlKind::MaskBox
+                | ControlKind::TimeBox
                 | ControlKind::PasswordBox => "String",
                 ControlKind::CheckBox | ControlKind::Toggler => "bool",
                 ControlKind::Dropdown | ControlKind::RadioGroup | ControlKind::ListBox => {
@@ -1001,7 +1044,7 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                 ControlKind::GridView | ControlKind::TreeView | ControlKind::ListView => {
                     "Vec<usize>"
                 }
-                ControlKind::SpinBox => "f64",
+                ControlKind::SpinBox | ControlKind::ValueBox | ControlKind::Splitter => "f64",
                 ControlKind::TextArea => "cosmic::widget::text_editor::Content<cosmic::Renderer>",
                 ControlKind::ColorButton => "cosmic::widget::color_picker::ColorPickerModel",
                 _ => "f32",
@@ -1030,10 +1073,13 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                 ControlKind::TextBox
                 | ControlKind::SearchBox
                 | ControlKind::DateBox
+                | ControlKind::ComboBox
+                | ControlKind::MaskBox
+                | ControlKind::TimeBox
                 | ControlKind::PasswordBox => "(String)",
                 ControlKind::CheckBox | ControlKind::Toggler => "(bool)",
                 ControlKind::Slider => "(f32)",
-                ControlKind::SpinBox => "(f64)",
+                ControlKind::SpinBox | ControlKind::ValueBox | ControlKind::Splitter => "(f64)",
                 ControlKind::Dropdown
                 | ControlKind::RadioGroup
                 | ControlKind::ListBox
@@ -1161,7 +1207,11 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
         if let Some(field) = &g.field {
             let c = g.control;
             let init = match c.kind {
-                ControlKind::TextBox | ControlKind::DateBox => {
+                ControlKind::TextBox
+                | ControlKind::DateBox
+                | ControlKind::ComboBox
+                | ControlKind::MaskBox
+                | ControlKind::TimeBox => {
                     format!("{:?}.to_string()", c.text)
                 }
                 ControlKind::FileChooser => format!("{:?}.to_string()", c.path),
@@ -1197,7 +1247,10 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                         _ => "Vec::new()".to_string(),
                     }
                 }
-                ControlKind::SpinBox => format!("{:?}", c.clamped_value()),
+                ControlKind::SpinBox | ControlKind::ValueBox => {
+                    format!("{:?}", c.clamped_value())
+                }
+                ControlKind::Splitter => format!("{:?}", c.ratio.clamp(0.05, 0.95)),
                 _ => format!("{:?}", c.clamped_value() as f32),
             };
             if c.kind == ControlKind::DateBox && parse_iso_date(&c.text).is_none() {
@@ -1330,10 +1383,14 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
         // Arm body as statements; wrapped with Task::none()
         // below unless the kind returns its own task.
         let (body, own_task) = match g.control.kind {
-            ControlKind::Button | ControlKind::Timer => (format!("{handler}();"), false),
+            ControlKind::Button | ControlKind::Timer | ControlKind::DrawingArea => {
+                (format!("{handler}();"), false)
+            }
             ControlKind::TextBox
             | ControlKind::SearchBox
             | ControlKind::DateBox
+            | ControlKind::ComboBox
+            | ControlKind::TimeBox
             | ControlKind::PasswordBox => {
                 if enabled {
                     (
@@ -1344,10 +1401,25 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                     (String::new(), false)
                 }
             }
+            ControlKind::MaskBox => {
+                if enabled {
+                    (
+                        format!(
+                            "if mask_prefix_ok({:?}, &value) {{ self.{field} = value; {handler}(&self.{field}); }}",
+                            g.control.mask
+                        ),
+                        false,
+                    )
+                } else {
+                    (String::new(), false)
+                }
+            }
             ControlKind::CheckBox
             | ControlKind::Toggler
             | ControlKind::Slider
             | ControlKind::SpinBox
+            | ControlKind::ValueBox
+            | ControlKind::Splitter
             | ControlKind::Tabs => {
                 if enabled {
                     (format!("self.{field} = value; {handler}(value);"), false)
@@ -1459,7 +1531,10 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
             }
             _ => unreachable!(),
         };
-        let pattern = if matches!(g.control.kind, ControlKind::Button | ControlKind::Timer) {
+        let pattern = if matches!(
+            g.control.kind,
+            ControlKind::Button | ControlKind::Timer | ControlKind::DrawingArea
+        ) {
             format!("Message::{variant}")
         } else {
             format!("Message::{variant}(value)")
@@ -1516,6 +1591,15 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                 ControlKind::PasswordBox => {
                     let visible = &g.extra_fields[0].0;
                     format!("self.{visible} = !self.{visible};")
+                }
+                ControlKind::TimeBox => {
+                    if enabled {
+                        format!(
+                            "self.{field} = step_time(&self.{field}, value); {handler}(&self.{field});"
+                        )
+                    } else {
+                        String::new()
+                    }
                 }
                 ControlKind::TreeView => {
                     let expanded = &g.extra_fields[0].0;
@@ -1607,6 +1691,129 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
              if let Ok(date) = model.selected.with().year(year).month(month).day(day).build() {\n                \
              model.set_selected_visible(date);\n            \
              }\n        \
+             }\n    \
+             }\n\
+             }\n",
+        );
+    }
+
+    if has_mask_boxes {
+        out.push_str(
+            "\n/// MaskBox prefix check: `#` digit, `A` letter, `*` any\n\
+             /// non-space, other mask chars literal. Typing that\n\
+             /// breaks the mask is refused, never silently stored.\n\
+             fn mask_prefix_ok(mask: &str, value: &str) -> bool {\n    \
+             let mut mask_chars = mask.chars();\n    \
+             for c in value.chars() {\n        \
+             let Some(m) = mask_chars.next() else { return false };\n        \
+             let ok = match m {\n            \
+             '#' => c.is_ascii_digit(),\n            \
+             'A' => c.is_ascii_alphabetic(),\n            \
+             '*' => !c.is_whitespace(),\n            \
+             literal => c == literal,\n        \
+             };\n        \
+             if !ok { return false; }\n    \
+             }\n    \
+             true\n\
+             }\n",
+        );
+    }
+    if has_time_boxes {
+        out.push_str(
+            "\n/// TimeBox stepper: add minutes to an `HH:MM` time,\n\
+             /// wrapping at midnight; unparseable text resets\n\
+             /// to 12:00 first (Properties warns about it).\n\
+             fn step_time(text: &str, minutes: i32) -> String {\n    \
+             let mut parts = text.split(':');\n    \
+             let parsed = (|| {\n        \
+             let h: i32 = parts.next()?.parse().ok()?;\n        \
+             let m: i32 = parts.next()?.parse().ok()?;\n        \
+             ((0..24).contains(&h) && (0..60).contains(&m)).then_some(h * 60 + m)\n    \
+             })();\n    \
+             let total = (parsed.unwrap_or(720) + minutes).rem_euclid(1440);\n    \
+             format!(\"{:02}:{:02}\", total / 60, total % 60)\n\
+             }\n",
+        );
+    }
+    if has_drawing_areas {
+        // Real canvas surface: paints the authored bg, a
+        // softer-purple frame and diagonals, the control
+        // name; a click fires the Draw handler. Custom
+        // painting belongs in the handler's program — the
+        // generated scene is the starting surface, stated
+        // in the generated comment, not faked as user art.
+        out.push_str(
+            "\n/// DrawingArea paint surface (gap batch 2): authored\n\
+             /// background, identity frame, diagonals and name;\n\
+             /// clicking fires the control's Draw handler.\n\
+             struct DrawingAreaCanvas {\n    \
+             message: Message,\n    \
+             label: String,\n    \
+             bg: cosmic::iced::Color,\n\
+             }\n\n\
+             impl cosmic::iced::widget::canvas::Program<Message> for DrawingAreaCanvas {\n    \
+             type State = ();\n\n    \
+             fn draw(\n        \
+             &self,\n        \
+             _state: &Self::State,\n        \
+             renderer: &cosmic::Renderer,\n        \
+             _theme: &cosmic::Theme,\n        \
+             bounds: cosmic::iced::Rectangle,\n        \
+             _cursor: cosmic::iced::mouse::Cursor,\n    \
+             ) -> Vec<cosmic::iced::widget::canvas::Geometry> {\n        \
+             use cosmic::iced::widget::canvas::{Fill, Frame, Path, Stroke, Text};\n        \
+             let mut frame = Frame::new(renderer, bounds.size());\n        \
+             frame.fill_rectangle(\n            \
+             cosmic::iced::Point::ORIGIN,\n            \
+             bounds.size(),\n            \
+             Fill::from(self.bg),\n        \
+             );\n        \
+             let accent = cosmic::iced::Color::from_rgb(0.8118, 0.4902, 1.0);\n        \
+             let border = Path::rectangle(\n            \
+             cosmic::iced::Point::new(1.0, 1.0),\n            \
+             cosmic::iced::Size::new(bounds.width - 2.0, bounds.height - 2.0),\n        \
+             );\n        \
+             frame.stroke(&border, Stroke::default().with_color(accent).with_width(2.0));\n        \
+             let diagonal = Path::line(\n            \
+             cosmic::iced::Point::ORIGIN,\n            \
+             cosmic::iced::Point::new(bounds.width, bounds.height),\n        \
+             );\n        \
+             frame.stroke(&diagonal, Stroke::default().with_color(accent).with_width(1.0));\n        \
+             frame.fill_text(Text {\n            \
+             content: self.label.clone(),\n            \
+             position: cosmic::iced::Point::new(8.0, 8.0),\n            \
+             color: cosmic::iced::Color::WHITE,\n            \
+             size: cosmic::iced::Pixels(14.0),\n            \
+             ..Text::default()\n        \
+             });\n        \
+             vec![frame.into_geometry()]\n    \
+             }\n\n    \
+             fn update(\n        \
+             &self,\n        \
+             _state: &mut Self::State,\n        \
+             event: cosmic::iced::widget::canvas::Event,\n        \
+             bounds: cosmic::iced::Rectangle,\n        \
+             cursor: cosmic::iced::mouse::Cursor,\n    \
+             ) -> (\n        \
+             cosmic::iced::widget::canvas::event::Status,\n        \
+             Option<Message>,\n    \
+             ) {\n        \
+             use cosmic::iced::widget::canvas::Event;\n        \
+             use cosmic::iced::mouse;\n        \
+             if matches!(\n            \
+             event,\n            \
+             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))\n        \
+             ) && cursor.is_over(bounds)\n        \
+             {\n            \
+             (\n                \
+             cosmic::iced::widget::canvas::event::Status::Captured,\n                \
+             Some(self.message.clone()),\n            \
+             )\n        \
+             } else {\n            \
+             (\n                \
+             cosmic::iced::widget::canvas::event::Status::Ignored,\n                \
+             None,\n            \
+             )\n        \
              }\n    \
              }\n\
              }\n",
@@ -2897,6 +3104,140 @@ fn gen_widget_expr(
         ControlKind::GridView | ControlKind::TreeView | ControlKind::ListView => {
             gen_data_view_widget(form, g)
         }
+        ControlKind::DrawingArea => {
+            let bg = color_expr(&c.bg)
+                .unwrap_or_else(|| "cosmic::iced::Color::from_rgb(0.1804, 0.1804, 0.1804)".to_string());
+            format!(
+                "widget::Canvas::new(DrawingAreaCanvas {{ message: Message::{variant}, label: {:?}.to_string(), bg: {bg} }})\n                    \
+                 .width(Length::Fill)\n                    \
+                 .height(Length::Fill)",
+                c.name
+            )
+        }
+        ControlKind::HBox | ControlKind::VBox => "widget::container(widget::text(\"\"))\n                    \
+             .width(Length::Fill)\n                    \
+             .height(Length::Fill)"
+            .to_string(),
+        ControlKind::Splitter => {
+            // Two pane surfaces + divider at the designed
+            // ratio; children layer absolute over their
+            // pane. Runtime drag is not wired in libcosmic
+            // (no split widget) — stated, not faked: the
+            // Change handler fires only if ratio is set in
+            // code. Pane sizes use the designed w/h.
+            let ratio = c.ratio.clamp(0.05, 0.95);
+            if c.split_vertical {
+                let first = (c.h as f64 * ratio).round() as u32;
+                let second = c.h.saturating_sub(first + 6);
+                format!(
+                    "/* NOTE: {} Splitter divider is fixed at the designed ratio in the generated program (libcosmic has no draggable split widget); drag it in the designer. */ widget::column(vec![widget::container(widget::text(\"\")).width(Length::Fill).height(Length::Fixed({first}.0)).into(), widget::divider::horizontal::default().into(), widget::container(widget::text(\"\")).width(Length::Fill).height(Length::Fixed({second}.0)).into()])\n                    \
+                     .width(Length::Fill)\n                    \
+                     .height(Length::Fill)",
+                    c.name
+                )
+            } else {
+                let first = (c.w as f64 * ratio).round() as u32;
+                let second = c.w.saturating_sub(first + 6);
+                format!(
+                    "/* NOTE: {} Splitter divider is fixed at the designed ratio in the generated program (libcosmic has no draggable split widget); drag it in the designer. */ widget::row(vec![widget::container(widget::text(\"\")).width(Length::Fixed({first}.0)).height(Length::Fill).into(), widget::divider::vertical::default().into(), widget::container(widget::text(\"\")).width(Length::Fixed({second}.0)).height(Length::Fill).into()])\n                    \
+                     .width(Length::Fill)\n                    \
+                     .height(Length::Fill)",
+                    c.name
+                )
+            }
+        }
+        ControlKind::Spring => "widget::container(widget::text(\"\"))\n                    \
+             .width(Length::Fill)\n                    \
+             .height(Length::Fill)"
+            .to_string(),
+        ControlKind::ComboBox => {
+            // Editable entry + completion list: typing
+            // fires Change with the text; picking a
+            // completion sets the text and fires Change.
+            let input = if c.enabled {
+                format!("\n                    .on_input(Message::{variant})")
+            } else {
+                String::new()
+            };
+            let completions = crate::form::combo_completions(&c.items, "");
+            let buttons = completions
+                .iter()
+                .map(|item| {
+                    let press = if c.enabled {
+                        format!(".on_press(Message::{variant}({item:?}.to_string()))")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "widget::button::text({item:?}){press}.width(Length::Fill).into()"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",\n                        ");
+            if buttons.is_empty() {
+                format!(
+                    "widget::text_input(\"\", &self.{field}){input}\n                    \
+                     .width(Length::Fill)"
+                )
+            } else {
+                format!(
+                    "widget::column(vec![widget::text_input(\"\", &self.{field}){input}.width(Length::Fill).into(), {buttons}])\n                    \
+                     .spacing(2)\n                    \
+                     .width(Length::Fill)"
+                )
+            }
+        }
+        ControlKind::ValueBox => {
+            let step = if c.step > 0.0 { c.step } else { 1.0 };
+            let shown = format_value(c.clamped_value(), &c.format);
+            format!(
+                "widget::spin_button(\n                        \
+                 {shown:?}.to_string(),\n                        \
+                 self.{field}, {step:?}, {lo:?}, {hi:?}, Message::{variant},\n                    \
+                 )"
+            )
+        }
+        ControlKind::MaskBox => {
+            let input = if c.enabled {
+                format!("\n                    .on_input(Message::{variant})")
+            } else {
+                String::new()
+            };
+            format!(
+                "widget::text_input({:?}, &self.{field}){input}\n                    \
+                 .width(Length::Fill)",
+                mask_skeleton(&c.mask)
+            )
+        }
+        ControlKind::TimeBox => {
+            let input = if c.enabled {
+                format!("\n                    .on_input(Message::{variant})")
+            } else {
+                String::new()
+            };
+            let step = extra_variant(g, "Step");
+            let (minus, plus) = if c.enabled {
+                (
+                    format!(".on_press(Message::{step}(-15))"),
+                    format!(".on_press(Message::{step}(15))"),
+                )
+            } else {
+                (String::new(), String::new())
+            };
+            let note = if parse_time(&c.text).is_none() {
+                format!(
+                    "/* NOTE: {} authored time {:?} is not HH:MM — steppers reset to 12:00. */ ",
+                    c.name, c.text
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "{note}widget::row(vec![widget::text_input(\"HH:MM\", &self.{field}){input}.width(Length::Fill).into(), widget::button::text(\"−\"){minus}.into(), widget::button::text(\"+\"){plus}.into()])\n                    \
+                 .spacing(4)\n                    \
+                 .width(Length::Fill)"
+            )
+        }
         ControlKind::PasswordBox => {
             let visible = &g.extra_fields[0].0;
             let visibility = extra_variant(g, "Visibility");
@@ -2985,24 +3326,46 @@ fn gen_widget_expr(
                  }}"
             ),
         )
-    } else if !c.arrangement.is_none() {
-        // Gambas Arrangement: children flow in a row/column
-        // with Spacing, inset by Padding, over the
-        // container's own base widget. Sizes stay designed.
-        let flow = match c.arrangement {
-            Arrangement::Horizontal => "row",
-            _ => "column",
+    } else if !c.arrangement.is_none() || matches!(c.kind, ControlKind::HBox | ControlKind::VBox) {
+        // Gambas Arrangement / HBox / VBox: children flow
+        // in a row/column with Spacing, inset by Padding,
+        // over the container's own base widget. Sizes stay
+        // designed, except Spring which fills leftover.
+        let flow = match c.kind {
+            ControlKind::HBox => "row",
+            ControlKind::VBox => "column",
+            _ => match c.arrangement {
+                Arrangement::Horizontal => "row",
+                _ => "column",
+            },
         };
         let mut items = String::new();
         for child in child_indices {
             let child_control = gen[child].control;
             let child_widget = gen_widget_expr(form, gen, children, child, emitted);
+            let (width, height) = if child_control.kind == ControlKind::Spring {
+                if flow == "row" {
+                    (
+                        "Length::Fill".to_string(),
+                        format!("Length::Fixed({}.0)", child_control.h),
+                    )
+                } else {
+                    (
+                        format!("Length::Fixed({}.0)", child_control.w),
+                        "Length::Fill".to_string(),
+                    )
+                }
+            } else {
+                (
+                    format!("Length::Fixed({}.0)", child_control.w),
+                    format!("Length::Fixed({}.0)", child_control.h),
+                )
+            };
             items.push_str(&format!(
                 "                    widget::container({child_widget})\n                        \
-                 .width(Length::Fixed({}.0))\n                        \
-                 .height(Length::Fixed({}.0))\n                        \
-                 .into(),\n",
-                child_control.w, child_control.h
+                 .width({width})\n                        \
+                 .height({height})\n                        \
+                 .into(),\n"
             ));
         }
         wrap_tooltip(
@@ -5419,5 +5782,52 @@ mod ui_codegen_tests {
         let mut empty = Form::new("FMain", 640, 480);
         empty.add_control(ControlKind::Label, 10, 10);
         assert!(!form_to_rust_code(&empty).contains("TAB_ORDER"));
+    }
+
+    #[test]
+    fn gap_batch2_cosmic_codegen() {
+        let mut form = Form::new("FMain", 1000, 700);
+        for kind in [
+            ControlKind::DrawingArea,
+            ControlKind::HBox,
+            ControlKind::VBox,
+            ControlKind::Splitter,
+            ControlKind::Spring,
+            ControlKind::ComboBox,
+            ControlKind::ValueBox,
+            ControlKind::MaskBox,
+            ControlKind::TimeBox,
+        ] {
+            form.add_control(kind, 10, 10);
+        }
+        let code = form_to_rust_code(&form);
+        syn::parse_str::<syn::File>(&code).expect("generated code parses");
+        for needle in [
+            "struct DrawingAreaCanvas",
+            "fn drawing_area1_draw()",
+            "fn combo_box1_change(value: &str)",
+            "fn value_box1_change(value: f64)",
+            "fn mask_box1_change(value: &str)",
+            "fn time_box1_change(value: &str)",
+            "fn splitter1_change(ratio: f64)",
+            "mask_prefix_ok",
+            "step_time",
+            "fixed at the designed ratio",
+            "\"One\"",
+        ] {
+            assert!(code.contains(needle), "missing {needle}:\n{code}");
+        }
+        let stubs: Vec<String> = form_handler_stubs(&form)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            stubs.contains(&"drawing_area1_draw".to_string()),
+            "{stubs:?}"
+        );
+        assert!(
+            stubs.contains(&"combo_box1_change".to_string()),
+            "{stubs:?}"
+        );
     }
 }

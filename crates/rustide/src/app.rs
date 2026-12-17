@@ -67,11 +67,11 @@ use rustide_core::flex_preview::{
     PreviewState, ViewportPreset,
 };
 use rustide_core::form::{
-    format_columns, format_hex_color, format_nodes, format_number, format_rows, hsv_to_rgb,
-    items_add, items_move, items_remove, parse_columns, parse_hex_color, parse_iso_date,
-    parse_items, parse_nodes, parse_rows, rgb_to_hsv, stored_path_for, visible_tree_rows,
-    Arrangement, BorderStyle, Control, ControlKind, DropOutcome, EffectiveFont, Form,
-    SelectionMode,
+    format_columns, format_hex_color, format_nodes, format_number, format_rows, format_value,
+    hsv_to_rgb, items_add, items_move, items_remove, mask_skeleton, parse_columns, parse_hex_color,
+    parse_iso_date, parse_items, parse_nodes, parse_rows, parse_time, rgb_to_hsv, stored_path_for,
+    visible_tree_rows, Arrangement, BorderStyle, Control, ControlKind, DropOutcome, EffectiveFont,
+    Form, SelectionMode,
 };
 use rustide_core::git::{
     self, BlameLine, Branch, CommitInfo, DiffFile, DiffLineKind, FileStat, GitError, GitSnapshot,
@@ -2214,6 +2214,12 @@ pub enum Message {
     PropNodesChanged(String),
     PropShowHeaderToggled(bool),
     PropSelectionModePicked(SelectionMode),
+    // Gap controls batch 2 (2026-12-16): MaskBox mask,
+    // ValueBox format, Splitter ratio + orientation.
+    PropMaskChanged(String),
+    PropFormatChanged(String),
+    PropRatioChanged(String),
+    PropSplitVerticalToggled(bool),
     PropSwatchColor(String),
     // Tier 1 stage 3: Fg + colour swatches, form
     // properties (nothing selected), Events list.
@@ -3669,6 +3675,270 @@ fn paint_form_control(
                     frame,
                     font,
                     label,
+                    x + 8.0,
+                    y + h / 2.0,
+                    text_size,
+                    color,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        // Gap controls batch 2 (2026-12-16) Gambas-look
+        // paint. Identity state colours: softer purple
+        // active marks, greyed outline non-active.
+        ControlKind::DrawingArea => {
+            frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            let softer = hex_color("#CF7DFF");
+            canvas_line(
+                frame,
+                x + 4.0,
+                y + 4.0,
+                x + w - 4.0,
+                y + h - 4.0,
+                softer,
+                1.5,
+            );
+            canvas_line(
+                frame,
+                x + w - 4.0,
+                y + 4.0,
+                x + 4.0,
+                y + h - 4.0,
+                softer,
+                1.0,
+            );
+            frame.stroke(
+                &Path::circle(
+                    Point::new(x + w / 2.0, y + h / 2.0),
+                    (h / 5.0).clamp(6.0, 28.0),
+                ),
+                Stroke::default().with_color(softer).with_width(2.0),
+            );
+            if show_text {
+                canvas_text_font(
+                    frame,
+                    font,
+                    "✎ Draw".to_string(),
+                    x + 8.0,
+                    y + text_size,
+                    small_size,
+                    fg,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::HBox | ControlKind::VBox => {
+            frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            // Direction ticks along the flow axis.
+            let softer = hex_color("#CF7DFF");
+            if c.kind == ControlKind::HBox {
+                canvas_line(frame, x + 8.0, y + 10.0, x + w - 8.0, y + 10.0, softer, 2.0);
+                canvas_text_font(
+                    frame,
+                    font,
+                    "HBox →".to_string(),
+                    x + 8.0,
+                    y + 10.0 + text_size,
+                    small_size,
+                    muted,
+                    alignment::Horizontal::Left,
+                );
+            } else {
+                canvas_line(frame, x + 10.0, y + 8.0, x + 10.0, y + h - 8.0, softer, 2.0);
+                canvas_text_font(
+                    frame,
+                    font,
+                    "VBox ↓".to_string(),
+                    x + 16.0,
+                    y + text_size,
+                    small_size,
+                    muted,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::Splitter => {
+            frame.fill(&rect, Fill::from(hex_color(panel_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            let ratio = c.ratio.clamp(0.05, 0.95) as f32;
+            let softer = hex_color("#CF7DFF");
+            if c.split_vertical {
+                let dy = y + h * ratio;
+                canvas_fill_rect(
+                    frame,
+                    x + 2.0,
+                    dy - 3.0,
+                    w - 4.0,
+                    6.0,
+                    hex_color(palette.hover),
+                );
+                canvas_bevel(frame, x + 2.0, dy - 3.0, w - 4.0, 6.0, true, palette);
+                canvas_line(
+                    frame,
+                    x + w / 2.0 - 12.0,
+                    dy,
+                    x + w / 2.0 + 12.0,
+                    dy,
+                    softer,
+                    2.0,
+                );
+            } else {
+                let dx = x + w * ratio;
+                canvas_fill_rect(
+                    frame,
+                    dx - 3.0,
+                    y + 2.0,
+                    6.0,
+                    h - 4.0,
+                    hex_color(palette.hover),
+                );
+                canvas_bevel(frame, dx - 3.0, y + 2.0, 6.0, h - 4.0, true, palette);
+                canvas_line(
+                    frame,
+                    dx,
+                    y + h / 2.0 - 12.0,
+                    dx,
+                    y + h / 2.0 + 12.0,
+                    softer,
+                    2.0,
+                );
+            }
+            if show_text {
+                canvas_text_font(
+                    frame,
+                    font,
+                    "Pane 1".to_string(),
+                    x + 8.0,
+                    y + text_size,
+                    small_size,
+                    muted,
+                    alignment::Horizontal::Left,
+                );
+                let (px, py) = if c.split_vertical {
+                    (x + 8.0, y + h * ratio + text_size + 6.0)
+                } else {
+                    (x + w * ratio + 10.0, y + text_size)
+                };
+                canvas_text_font(
+                    frame,
+                    font,
+                    "Pane 2".to_string(),
+                    px,
+                    py,
+                    small_size,
+                    muted,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::Spring => {
+            // Dashed greyed outline + coil zigzag: a
+            // spacer, not a widget with content.
+            let grey = hex_color("#5A5A5A");
+            canvas_stroke_rect(
+                frame,
+                x + 2.0,
+                y + 2.0,
+                (w - 4.0).max(0.0),
+                (h - 4.0).max(0.0),
+                grey,
+                1.0,
+            );
+            let coils = 6;
+            let mut points = Vec::new();
+            for i in 0..=coils * 2 {
+                let px = x + 6.0 + (w - 12.0).max(0.0) * i as f32 / (coils * 2) as f32;
+                let py = if i % 2 == 0 { y + h * 0.3 } else { y + h * 0.7 };
+                points.push((px, py));
+            }
+            for pair in points.windows(2) {
+                canvas_line(
+                    frame,
+                    pair[0].0,
+                    pair[0].1,
+                    pair[1].0,
+                    pair[1].1,
+                    hex_color("#CF7DFF"),
+                    1.5,
+                );
+            }
+        }
+        ControlKind::ComboBox => {
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_mini_button(frame, font, "▾", x, y, w, h, scale, palette, fg);
+            if show_text {
+                let (label, color) = if c.text.is_empty() {
+                    ("Type or pick…".to_string(), muted)
+                } else {
+                    (c.text.clone(), fg)
+                };
+                canvas_text_font(
+                    frame,
+                    font,
+                    label,
+                    x + 8.0,
+                    y + h / 2.0,
+                    text_size,
+                    color,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::ValueBox => {
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_mini_button(frame, font, "↕", x, y, w, h, scale, palette, fg);
+            if show_text {
+                canvas_text_font(
+                    frame,
+                    font,
+                    format_value(c.clamped_value(), &c.format),
+                    x + w - 34.0,
+                    y + h / 2.0,
+                    text_size,
+                    fg,
+                    alignment::Horizontal::Right,
+                );
+            }
+        }
+        ControlKind::MaskBox => {
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            if show_text {
+                let (label, color) = if c.text.is_empty() {
+                    (mask_skeleton(&c.mask), muted)
+                } else {
+                    (c.text.clone(), fg)
+                };
+                canvas_text_font(
+                    frame,
+                    font,
+                    label,
+                    x + 8.0,
+                    y + h / 2.0,
+                    text_size,
+                    color,
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
+        ControlKind::TimeBox => {
+            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
+            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_mini_button(frame, font, "◷", x, y, w, h, scale, palette, accent);
+            if show_text {
+                let color = if parse_time(&c.text).is_some() {
+                    fg
+                } else {
+                    hex_color("#FF6B6B")
+                };
+                canvas_text_font(
+                    frame,
+                    font,
+                    c.text.clone(),
                     x + 8.0,
                     y + h / 2.0,
                     text_size,
@@ -14565,6 +14835,10 @@ impl Application for App {
             | Message::PropNodesChanged(_)
             | Message::PropShowHeaderToggled(_)
             | Message::PropSelectionModePicked(_)
+            | Message::PropMaskChanged(_)
+            | Message::PropFormatChanged(_)
+            | Message::PropRatioChanged(_)
+            | Message::PropSplitVerticalToggled(_)
             | Message::PropSwatchColor(_)
             | Message::PropFgChanged(_)
             | Message::PropSwatchBg(_)
@@ -18777,6 +19051,42 @@ impl Application for App {
                 }
                 if let Some(c) = self.selected_control_mut() {
                     c.selection_mode = mode;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropMaskChanged(v) => {
+                self.prop_edit_begin("mask");
+                if let Some(c) = self.selected_control_mut() {
+                    c.mask = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropFormatChanged(v) => {
+                self.prop_edit_begin("format");
+                if let Some(c) = self.selected_control_mut() {
+                    c.format = v;
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropRatioChanged(v) => {
+                self.prop_edit_begin("ratio");
+                if let Some(c) = self.selected_control_mut() {
+                    if let Ok(ratio) = v.trim().parse::<f64>() {
+                        c.ratio = ratio.clamp(0.05, 0.95);
+                    }
+                    self.form_dirty = true;
+                }
+                Task::none()
+            }
+            Message::PropSplitVerticalToggled(v) => {
+                if self.selected_control.is_some() {
+                    self.discrete_edit_begin();
+                }
+                if let Some(c) = self.selected_control_mut() {
+                    c.split_vertical = v;
                     self.form_dirty = true;
                 }
                 Task::none()
@@ -27312,7 +27622,7 @@ impl App {
                             Message::PropMaxChanged,
                         ));
                     }
-                    if c.kind == ControlKind::SpinBox {
+                    if matches!(c.kind, ControlKind::SpinBox | ControlKind::ValueBox) {
                         items.push(self.prop_field(
                             "Step",
                             c.step != defaults.step,
@@ -27321,6 +27631,74 @@ impl App {
                             Message::PropStepChanged,
                         ));
                     }
+                }
+                if c.kind == ControlKind::ValueBox {
+                    items.push(self.prop_field(
+                        "Format (e.g. #,##0.00 or 0%)",
+                        c.format != defaults.format,
+                        "#,##0.00",
+                        c.format.clone(),
+                        Message::PropFormatChanged,
+                    ));
+                    items.push(widget::text(format!(
+                        "Shows {} — decimals from the format, , groups thousands, trailing % appends percent.",
+                        format_value(c.clamped_value(), &c.format)
+                    )).into());
+                }
+                if c.kind == ControlKind::MaskBox {
+                    items.push(self.prop_field(
+                        "Mask (# digit, A letter, * any)",
+                        c.mask != defaults.mask,
+                        "###-##-####",
+                        c.mask.clone(),
+                        Message::PropMaskChanged,
+                    ));
+                    items.push(widget::text(format!(
+                        "Skeleton {} — typing that breaks the mask is refused in the generated program.",
+                        mask_skeleton(&c.mask)
+                    )).into());
+                }
+                if c.kind == ControlKind::TimeBox {
+                    items.push(widget::text(
+                        "Text is HH:MM (24-hour). Generated COSMIC steppers move 15 minutes; Qt uses an input mask; GTK/tok-ui limits are warned on Generate.",
+                    ).into());
+                }
+                if c.kind == ControlKind::ComboBox {
+                    items.push(widget::text(
+                        "Editable: type freely or pick a completion item below. Change receives the text.",
+                    ).into());
+                }
+                if c.kind == ControlKind::DrawingArea {
+                    items.push(widget::text(
+                        "Paint surface: Bg is the surface colour. Generated COSMIC/GTK/Qt paint the frame and fire Draw on click; tok-ui has no paint primitive yet (warned).",
+                    ).into());
+                }
+                if c.kind == ControlKind::Spring {
+                    items.push(widget::text(
+                        "Spacer: inside an HBox/VBox (or arranged Panel/Frame) it absorbs the leftover space and pushes siblings apart.",
+                    ).into());
+                }
+                if c.kind == ControlKind::Splitter {
+                    items.push(self.prop_field(
+                        "Ratio (0.05–0.95, first pane share)",
+                        c.ratio != defaults.ratio,
+                        "0.5",
+                        format_number(c.ratio),
+                        Message::PropRatioChanged,
+                    ));
+                    items.push(
+                        widget::row(vec![
+                            widget::text("Vertical split (panes stacked)").into(),
+                            widget::checkbox(c.split_vertical)
+                                .on_toggle(Message::PropSplitVerticalToggled)
+                                .into(),
+                        ])
+                        .spacing(6)
+                        .into(),
+                    );
+                    items.push(widget::text(
+                        "Drop controls on either pane (Parent page 0/1). GTK Paned and Qt SplitView drag at runtime; COSMIC divider is fixed at the designed ratio (stated in generated code).",
+                    ).into());
                 }
                 if c.kind.has_selected() {
                     items.push(self.prop_field(
@@ -27500,7 +27878,31 @@ impl App {
                     .spacing(4)
                     .into(),
                 );
-                if c.kind.is_container() {
+                if c.kind.is_layout_box() && c.kind != ControlKind::Splitter {
+                    items.push(
+                        widget::text(format!(
+                        "{} flows children {} — Spacing/Padding apply, designer reflows on edit.",
+                        c.kind.label(),
+                        if c.kind == ControlKind::HBox { "in a row" } else { "in a column" }
+                    ))
+                        .into(),
+                    );
+                    items.push(self.prop_field(
+                        "Spacing",
+                        c.spacing != defaults.spacing,
+                        "8",
+                        c.spacing.to_string(),
+                        Message::PropSpacingChanged,
+                    ));
+                    items.push(self.prop_field(
+                        "Padding",
+                        c.padding != defaults.padding,
+                        "8",
+                        c.padding.to_string(),
+                        Message::PropPaddingChanged,
+                    ));
+                }
+                if c.kind.is_container() && !c.kind.is_layout_box() {
                     items.push(
                         widget::text("Arrangement")
                             .font(self.bold_if(!c.arrangement.is_none()))
@@ -27618,7 +28020,7 @@ impl App {
                                 "Parent: Form — a Timer is non-visual and cannot be embedded."
                                     .to_string()
                             }
-                            None => "Parent: Form — drag onto a Panel/Frame/Tabs to embed, or pick one:".to_string(),
+                            None => "Parent: Form — drag onto a Panel/Frame/Tabs/HBox/VBox/Splitter to embed, or pick one:".to_string(),
                         })
                         .into(),
                     );
@@ -29885,7 +30287,7 @@ mod tests {
         ));
         assert_eq!(app.designer_toolkit(), Toolkit::Gtk);
         assert_eq!(app.designer_toolkit().badge_label(), "GTK");
-        assert_eq!(app.designer_toolkit().supported_kinds().len(), 29);
+        assert_eq!(app.designer_toolkit().supported_kinds().len(), 36);
         // Toggle default off, fresh open resets it.
         assert!(!app.all_tools_show_unsupported);
         let _ = app.update(Message::OpenAllTools);
@@ -29925,7 +30327,7 @@ mod tests {
         let _ = app.update(Message::ProjectToolkitSelected(Toolkit::Qt));
         app.project_properties_save();
         assert_eq!(app.designer_toolkit(), Toolkit::Qt);
-        assert_eq!(app.designer_toolkit().supported_kinds().len(), 30);
+        assert_eq!(app.designer_toolkit().supported_kinds().len(), 39);
         // DateBox unsupported on Qt: armed tool disarmed.
         assert_eq!(app.toolbox_pending, None);
         assert!(logged(&app, "GUI toolkit switched GTK -> Qt"));
@@ -34296,5 +34698,61 @@ mod tests {
         } else {
             assert!(notice.contains("rustfmt"), "{notice}");
         }
+    }
+
+    #[test]
+    fn gap_batch2_property_edits_and_panel_builds() {
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 1000, 700));
+        app.designer_active = DesignerActive::Form(0);
+        let mut tree = cosmic::iced::core::widget::Tree::empty();
+        for kind in [
+            ControlKind::DrawingArea,
+            ControlKind::HBox,
+            ControlKind::VBox,
+            ControlKind::Splitter,
+            ControlKind::Spring,
+            ControlKind::ComboBox,
+            ControlKind::ValueBox,
+            ControlKind::MaskBox,
+            ControlKind::TimeBox,
+        ] {
+            let _ = app.update(Message::CanvasPlace(kind, 100.0, 80.0));
+            build_frame(&mut tree, app.properties_view(260.0));
+        }
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 9);
+        // Mask edit + undo.
+        let mask_id = app
+            .form
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .find(|c| c.kind == ControlKind::MaskBox)
+            .unwrap()
+            .id
+            .clone();
+        app.set_selection(Some(mask_id));
+        let _ = app.update(Message::PropMaskChanged("AA-##".into()));
+        assert_eq!(app.selected_control().unwrap().mask, "AA-##");
+        let _ = app.update(Message::FormUndo);
+        assert_eq!(app.selected_control().unwrap().mask, "###-##-####");
+        // Splitter ratio clamps + orientation toggles.
+        let split_id = app
+            .form
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .find(|c| c.kind == ControlKind::Splitter)
+            .unwrap()
+            .id
+            .clone();
+        app.set_selection(Some(split_id));
+        let _ = app.update(Message::PropRatioChanged("2.5".into()));
+        assert_eq!(app.selected_control().unwrap().ratio, 0.95);
+        let _ = app.update(Message::PropSplitVerticalToggled(true));
+        assert!(app.selected_control().unwrap().split_vertical);
+        build_frame(&mut tree, app.properties_view(260.0));
     }
 }

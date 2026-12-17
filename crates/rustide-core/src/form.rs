@@ -43,6 +43,18 @@ pub enum ControlKind {
     GridView,
     TreeView,
     ListView,
+    // Gap controls batch 2 (Erin chose more gap
+    // controls, 2026-12-16): Gambas drawing/layout/
+    // editable-input controls.
+    DrawingArea,
+    HBox,
+    VBox,
+    Splitter,
+    Spring,
+    ComboBox,
+    ValueBox,
+    MaskBox,
+    TimeBox,
 }
 
 impl ControlKind {
@@ -81,6 +93,15 @@ impl ControlKind {
             ControlKind::GridView => (360, 200),
             ControlKind::TreeView => (280, 220),
             ControlKind::ListView => (340, 200),
+            ControlKind::DrawingArea => (320, 220),
+            ControlKind::HBox => (320, 80),
+            ControlKind::VBox => (200, 240),
+            ControlKind::Splitter => (360, 220),
+            ControlKind::Spring => (80, 24),
+            ControlKind::ComboBox => (200, 36),
+            ControlKind::ValueBox => (160, 36),
+            ControlKind::MaskBox => (200, 36),
+            ControlKind::TimeBox => (140, 36),
         }
     }
 
@@ -118,6 +139,15 @@ impl ControlKind {
             // Never an authored initial password.
             ControlKind::PasswordBox => "",
             ControlKind::GridView | ControlKind::TreeView | ControlKind::ListView => "",
+            ControlKind::DrawingArea
+            | ControlKind::HBox
+            | ControlKind::VBox
+            | ControlKind::Splitter
+            | ControlKind::Spring => "",
+            ControlKind::ComboBox => "One",
+            ControlKind::ValueBox => "",
+            ControlKind::MaskBox => "",
+            ControlKind::TimeBox => "12:00",
         }
     }
 
@@ -133,7 +163,7 @@ impl ControlKind {
 
     /// Every toolbox kind, in toolbox order (grouped by
     /// [`ControlKind::category`]).
-    pub const ALL: [ControlKind; 31] = [
+    pub const ALL: [ControlKind; 40] = [
         ControlKind::Button,
         ControlKind::Label,
         ControlKind::TextBox,
@@ -141,6 +171,9 @@ impl ControlKind {
         ControlKind::TextArea,
         ControlKind::PasswordBox,
         ControlKind::DateBox,
+        ControlKind::ComboBox,
+        ControlKind::MaskBox,
+        ControlKind::TimeBox,
         ControlKind::FileChooser,
         ControlKind::CheckBox,
         ControlKind::Toggler,
@@ -150,13 +183,19 @@ impl ControlKind {
         ControlKind::ColorButton,
         ControlKind::Slider,
         ControlKind::SpinBox,
+        ControlKind::ValueBox,
         ControlKind::ProgressBar,
         ControlKind::Spinner,
         ControlKind::Image,
         ControlKind::Divider,
+        ControlKind::DrawingArea,
         ControlKind::Panel,
         ControlKind::Frame,
         ControlKind::ScrollArea,
+        ControlKind::HBox,
+        ControlKind::VBox,
+        ControlKind::Splitter,
+        ControlKind::Spring,
         ControlKind::Tabs,
         ControlKind::MenuButton,
         ControlKind::Toolbar,
@@ -203,6 +242,7 @@ impl ControlKind {
                 ControlKind::Divider,
                 ControlKind::Spinner,
                 ControlKind::ProgressBar,
+                ControlKind::DrawingArea,
             ],
         ),
         (
@@ -217,6 +257,10 @@ impl ControlKind {
                 ControlKind::DateBox,
                 ControlKind::ColorButton,
                 ControlKind::FileChooser,
+                ControlKind::ComboBox,
+                ControlKind::ValueBox,
+                ControlKind::MaskBox,
+                ControlKind::TimeBox,
             ],
         ),
         (
@@ -236,6 +280,10 @@ impl ControlKind {
                 ControlKind::Frame,
                 ControlKind::Tabs,
                 ControlKind::ScrollArea,
+                ControlKind::HBox,
+                ControlKind::VBox,
+                ControlKind::Splitter,
+                ControlKind::Spring,
             ],
         ),
         (
@@ -293,6 +341,15 @@ impl ControlKind {
             ControlKind::GridView => "Data grid: columns, rows, cell selection",
             ControlKind::TreeView => "Hierarchical tree, expand and collapse nodes",
             ControlKind::ListView => "Multi-column list with header, row selection",
+            ControlKind::DrawingArea => "Paint surface, Draw event paints it",
+            ControlKind::HBox => "Horizontal layout box, children flow in a row",
+            ControlKind::VBox => "Vertical layout box, children flow in a column",
+            ControlKind::Splitter => "Two panes with a draggable divider",
+            ControlKind::Spring => "Flexible spacer that pushes siblings apart",
+            ControlKind::ComboBox => "Editable combo entry with completion list",
+            ControlKind::ValueBox => "Formatted numeric entry with range",
+            ControlKind::MaskBox => "Text entry constrained by an input mask",
+            ControlKind::TimeBox => "Time entry HH:MM with steppers",
         }
     }
 
@@ -333,6 +390,9 @@ impl ControlKind {
             | ControlKind::TextArea
             | ControlKind::PasswordBox
             | ControlKind::DateBox
+            | ControlKind::ComboBox
+            | ControlKind::MaskBox
+            | ControlKind::TimeBox
             | ControlKind::FileChooser => "Input",
             ControlKind::CheckBox
             | ControlKind::Toggler
@@ -340,12 +400,16 @@ impl ControlKind {
             | ControlKind::Dropdown
             | ControlKind::ListBox
             | ControlKind::ColorButton => "Choice",
-            ControlKind::Slider | ControlKind::SpinBox => "Numeric",
+            ControlKind::Slider | ControlKind::SpinBox | ControlKind::ValueBox => "Numeric",
             ControlKind::ProgressBar | ControlKind::Spinner => "Status",
-            ControlKind::Image | ControlKind::Divider => "Display",
+            ControlKind::Image | ControlKind::Divider | ControlKind::DrawingArea => "Display",
             ControlKind::Panel
             | ControlKind::Frame
             | ControlKind::ScrollArea
+            | ControlKind::HBox
+            | ControlKind::VBox
+            | ControlKind::Splitter
+            | ControlKind::Spring
             | ControlKind::Tabs => "Containers",
             ControlKind::MenuButton | ControlKind::Toolbar | ControlKind::StatusBar => {
                 "Bars & Menus"
@@ -390,6 +454,15 @@ impl ControlKind {
             ControlKind::GridView => "▥",
             ControlKind::TreeView => "⤷☰",
             ControlKind::ListView => "☰▤",
+            ControlKind::DrawingArea => "✎▢",
+            ControlKind::HBox => "▭▭▭",
+            ControlKind::VBox => "☷",
+            ControlKind::Splitter => "◫",
+            ControlKind::Spring => "⇔",
+            ControlKind::ComboBox => "⌨▾",
+            ControlKind::ValueBox => "#.00",
+            ControlKind::MaskBox => "▦-▦",
+            ControlKind::TimeBox => "◷:",
         }
     }
 
@@ -397,7 +470,10 @@ impl ControlKind {
     /// (dropdown / radio / list options, tab page titles).
     pub fn default_items(self) -> Vec<String> {
         match self {
-            ControlKind::Dropdown | ControlKind::RadioGroup | ControlKind::ListBox => {
+            ControlKind::Dropdown
+            | ControlKind::RadioGroup
+            | ControlKind::ListBox
+            | ControlKind::ComboBox => {
                 vec!["One".into(), "Two".into(), "Three".into()]
             }
             ControlKind::Tabs => vec!["First".into(), "Second".into()],
@@ -414,6 +490,7 @@ impl ControlKind {
             ControlKind::Dropdown
                 | ControlKind::RadioGroup
                 | ControlKind::ListBox
+                | ControlKind::ComboBox
                 | ControlKind::Tabs
                 | ControlKind::MenuButton
                 | ControlKind::Toolbar
@@ -511,6 +588,11 @@ impl ControlKind {
                 | ControlKind::GridView
                 | ControlKind::TreeView
                 | ControlKind::ListView
+                | ControlKind::DrawingArea
+                | ControlKind::ComboBox
+                | ControlKind::ValueBox
+                | ControlKind::MaskBox
+                | ControlKind::TimeBox
         )
     }
 
@@ -522,7 +604,22 @@ impl ControlKind {
     pub fn is_container(self) -> bool {
         matches!(
             self,
-            ControlKind::Panel | ControlKind::Frame | ControlKind::Tabs
+            ControlKind::Panel
+                | ControlKind::Frame
+                | ControlKind::Tabs
+                | ControlKind::HBox
+                | ControlKind::VBox
+                | ControlKind::Splitter
+        )
+    }
+
+    /// Layout container with an implied flow direction
+    /// (gap batch 2): HBox rows, VBox columns, Splitter
+    /// two panes. Arrangement property is redundant here.
+    pub fn is_layout_box(self) -> bool {
+        matches!(
+            self,
+            ControlKind::HBox | ControlKind::VBox | ControlKind::Splitter
         )
     }
 
@@ -530,7 +627,10 @@ impl ControlKind {
     pub fn has_value(self) -> bool {
         matches!(
             self,
-            ControlKind::Slider | ControlKind::ProgressBar | ControlKind::SpinBox
+            ControlKind::Slider
+                | ControlKind::ProgressBar
+                | ControlKind::SpinBox
+                | ControlKind::ValueBox
         )
     }
 
@@ -547,6 +647,7 @@ impl ControlKind {
                 | ControlKind::GridView
                 | ControlKind::TreeView
                 | ControlKind::ListView
+                | ControlKind::ComboBox
         )
     }
 
@@ -564,6 +665,8 @@ impl ControlKind {
                 | ControlKind::Spinner
                 | ControlKind::Image
                 | ControlKind::Divider
+                | ControlKind::DrawingArea
+                | ControlKind::Spring
                 | ControlKind::Timer
         )
     }
@@ -602,6 +705,15 @@ impl ControlKind {
             ControlKind::GridView => "GridView",
             ControlKind::TreeView => "TreeView",
             ControlKind::ListView => "ListView",
+            ControlKind::DrawingArea => "DrawingArea",
+            ControlKind::HBox => "HBox",
+            ControlKind::VBox => "VBox",
+            ControlKind::Splitter => "Splitter",
+            ControlKind::Spring => "Spring",
+            ControlKind::ComboBox => "ComboBox",
+            ControlKind::ValueBox => "ValueBox",
+            ControlKind::MaskBox => "MaskBox",
+            ControlKind::TimeBox => "TimeBox",
         }
     }
 
@@ -641,6 +753,13 @@ impl ControlKind {
             }
             ControlKind::GridView | ControlKind::ListView => &["Select", "Activate", "Click"],
             ControlKind::TreeView => &["Select", "Activate", "Expand", "Collapse"],
+            ControlKind::DrawingArea => &["Draw", "Click", "MouseEnter", "MouseLeave"],
+            ControlKind::HBox | ControlKind::VBox | ControlKind::Spring => &["Click"],
+            ControlKind::Splitter => &["Change", "Click"],
+            ControlKind::ComboBox => &["Change", "Activate", "Click", "GotFocus", "LostFocus"],
+            ControlKind::ValueBox | ControlKind::MaskBox | ControlKind::TimeBox => {
+                &["Change", "Activate", "GotFocus", "LostFocus"]
+            }
         }
     }
 }
@@ -982,6 +1101,31 @@ pub struct Control {
     pub show_header: bool,
     #[serde(default, skip_serializing_if = "SelectionMode::is_single")]
     pub selection_mode: SelectionMode,
+    /// Gap controls batch 2 (2026-12-16): MaskBox input
+    /// mask (`#` digit, `A` letter, `*` any, rest literal,
+    /// e.g. `###-##-####`), ValueBox display format
+    /// (e.g. `#,##0.00`, `%` suffix), Splitter pane ratio
+    /// 0..1 and orientation. All serde-default +
+    /// skip-when-default so older forms load/re-save
+    /// without churn. ComboBox reuses items/text/selected,
+    /// ValueBox value/min/max/step, TimeBox text HH:MM,
+    /// DrawingArea bg, HBox/VBox spacing/padding.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mask: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub format: String,
+    #[serde(default = "default_ratio", skip_serializing_if = "is_default_ratio")]
+    pub ratio: f64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub split_vertical: bool,
+}
+
+fn default_ratio() -> f64 {
+    0.5
+}
+
+fn is_default_ratio(value: &f64) -> bool {
+    *value == 0.5
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -1070,6 +1214,8 @@ impl Control {
             },
             value: if kind == ControlKind::ProgressBar {
                 50.0
+            } else if kind == ControlKind::ValueBox {
+                12.5
             } else {
                 0.0
             },
@@ -1100,13 +1246,33 @@ impl Control {
             border: BorderStyle::None,
             shortcut: String::new(),
             arrangement: Arrangement::None,
-            spacing: 0,
-            padding: 0,
+            spacing: if matches!(kind, ControlKind::HBox | ControlKind::VBox) {
+                8
+            } else {
+                0
+            },
+            padding: if matches!(kind, ControlKind::HBox | ControlKind::VBox) {
+                8
+            } else {
+                0
+            },
             columns: kind.default_columns(),
             rows: kind.default_rows(),
             nodes: kind.default_nodes(),
             show_header: true,
             selection_mode: SelectionMode::Single,
+            mask: if kind == ControlKind::MaskBox {
+                "###-##-####".to_string()
+            } else {
+                String::new()
+            },
+            format: if kind == ControlKind::ValueBox {
+                "#,##0.00".to_string()
+            } else {
+                String::new()
+            },
+            ratio: 0.5,
+            split_vertical: false,
         }
     }
 
@@ -1174,7 +1340,12 @@ pub fn default_bg(kind: ControlKind) -> String {
         | ControlKind::StatusBar
         | ControlKind::GridView
         | ControlKind::TreeView
-        | ControlKind::ListView => "#2E2E2E".to_string(),
+        | ControlKind::ListView
+        | ControlKind::DrawingArea
+        | ControlKind::HBox
+        | ControlKind::VBox
+        | ControlKind::Splitter
+        | ControlKind::Spring => "#2E2E2E".to_string(),
         ControlKind::Slider | ControlKind::ProgressBar => "#A1C0EB".to_string(),
         _ => "#4A4A4A".to_string(),
     }
@@ -1318,6 +1489,113 @@ pub fn parse_iso_date(text: &str) -> Option<(i32, u32, u32)> {
         return None;
     }
     Some((year, month, day))
+}
+
+/// Parse a TimeBox time strictly `HH:MM` (24-hour,
+/// optional `:SS`). `None` for anything else.
+pub fn parse_time(text: &str) -> Option<(u32, u32, u32)> {
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    if parts
+        .iter()
+        .any(|p| p.len() != 2 || !p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let h: u32 = parts[0].parse().ok()?;
+    let m: u32 = parts[1].parse().ok()?;
+    let sec: u32 = if parts.len() == 3 {
+        parts[2].parse().ok()?
+    } else {
+        0
+    };
+    (h < 24 && m < 60 && sec < 60).then_some((h, m, sec))
+}
+
+/// Does `text` satisfy a MaskBox mask? `#` digit, `A`
+/// letter, `*` any non-space, other mask chars literal.
+/// Length must match exactly.
+pub fn mask_matches(mask: &str, text: &str) -> bool {
+    let mut chars = text.chars();
+    for m in mask.chars() {
+        let Some(c) = chars.next() else { return false };
+        let ok = match m {
+            '#' => c.is_ascii_digit(),
+            'A' => c.is_ascii_alphabetic(),
+            '*' => !c.is_whitespace(),
+            literal => c == literal,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    chars.next().is_none()
+}
+
+/// Mask placeholder skeleton: slots as `_`, literals kept.
+pub fn mask_skeleton(mask: &str) -> String {
+    mask.chars()
+        .map(|m| if matches!(m, '#' | 'A' | '*') { '_' } else { m })
+        .collect()
+}
+
+/// Format a ValueBox value per its format string:
+/// decimals = digits after `.` in the format, `,`
+/// groups thousands, trailing `%` appends percent.
+/// Empty format = plain number.
+pub fn format_value(value: f64, format: &str) -> String {
+    if format.trim().is_empty() {
+        return format_number(value);
+    }
+    let decimals = format
+        .split('.')
+        .nth(1)
+        .map(|tail| tail.chars().take_while(|c| *c == '0' || *c == '#').count())
+        .unwrap_or(0);
+    let raw = format!("{:.*}", decimals, value);
+    let (sign, digits) = match raw.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", raw.as_str()),
+    };
+    let (int, frac) = match digits.split_once('.') {
+        Some((i, f)) => (i.to_string(), format!(".{f}")),
+        None => (digits.to_string(), String::new()),
+    };
+    let grouped = if format.contains(',') {
+        let mut out = String::new();
+        for (i, c) in int.chars().enumerate() {
+            if i > 0 && (int.len() - i) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        out
+    } else {
+        int
+    };
+    let percent = if format.trim_end().ends_with('%') {
+        "%"
+    } else {
+        ""
+    };
+    format!("{sign}{grouped}{frac}{percent}")
+}
+
+/// Completion candidates for a ComboBox: items starting
+/// with the typed text (case-insensitive), typed text
+/// itself excluded. Empty text = all items.
+pub fn combo_completions(items: &[String], text: &str) -> Vec<String> {
+    let needle = text.trim().to_lowercase();
+    items
+        .iter()
+        .filter(|item| {
+            needle.is_empty()
+                || (item.to_lowercase().starts_with(&needle) && item.to_lowercase() != needle)
+        })
+        .cloned()
+        .collect()
 }
 
 /// FileChooser filter text -> portal glob patterns.
@@ -2430,7 +2708,7 @@ impl Form {
         }
         if !parent_control.kind.is_container() {
             return Err(format!(
-                "{} is a {} — only Panel, Frame and Tabs can hold controls",
+                "{} is a {} — only Panel, Frame, Tabs, HBox, VBox and Splitter can hold controls",
                 parent_control.name,
                 parent_control.kind.label()
             ));
@@ -2485,6 +2763,8 @@ impl Form {
             Some(p) if p.kind == ControlKind::Tabs && !p.items.is_empty() => {
                 page.min(p.items.len() - 1)
             }
+            // Splitter panes ride tab_page: 0 first, 1 second.
+            Some(p) if p.kind == ControlKind::Splitter => page.min(1),
             _ => 0,
         };
         let already = self
@@ -2639,6 +2919,14 @@ impl Form {
                 }
                 let page = if target.kind == ControlKind::Tabs {
                     target.selected_index().unwrap_or(0)
+                } else if target.kind == ControlKind::Splitter {
+                    // Pane by drop point vs the divider.
+                    let ratio = target.ratio.clamp(0.05, 0.95) as f32;
+                    if target.split_vertical {
+                        usize::from(fy >= target.y as f32 + target.h as f32 * ratio)
+                    } else {
+                        usize::from(fx >= target.x as f32 + target.w as f32 * ratio)
+                    }
                 } else {
                     0
                 };
@@ -3028,6 +3316,13 @@ impl Form {
                         c.name,
                         c.arrangement.label()
                     ));
+                } else if c.kind.is_layout_box() {
+                    warnings.push(format!(
+                        "{} Arrangement {} is redundant — {} already flows its children; Spacing/Padding apply",
+                        c.name,
+                        c.arrangement.label(),
+                        c.kind.label()
+                    ));
                 } else if !c.kind.is_container() {
                     warnings.push(format!(
                         "{} Arrangement {} is ignored — only Panel/Frame arrange their children",
@@ -3035,7 +3330,10 @@ impl Form {
                         c.arrangement.label()
                     ));
                 }
-            } else if (c.spacing > 0 || c.padding > 0) && c.kind.is_container() {
+            } else if (c.spacing > 0 || c.padding > 0)
+                && c.kind.is_container()
+                && !c.kind.is_layout_box()
+            {
                 warnings.push(format!(
                     "{} Spacing/Padding have no effect while Arrangement is None",
                     c.name
@@ -3069,6 +3367,46 @@ impl Form {
                     c.name
                 ));
             }
+            if c.kind == ControlKind::TimeBox && parse_time(&c.text).is_none() {
+                warnings.push(format!(
+                    "{} time '{}' is not HH:MM (24-hour) — generated code keeps the text and warns",
+                    c.name, c.text
+                ));
+            }
+            if c.kind == ControlKind::MaskBox {
+                if c.mask.trim().is_empty() {
+                    warnings.push(format!(
+                        "{} has no Mask — it behaves as a plain TextBox until a mask is set",
+                        c.name
+                    ));
+                } else if !c.text.is_empty() && !mask_matches(&c.mask, &c.text) {
+                    warnings.push(format!(
+                        "{} text '{}' does not match mask '{}' ({})",
+                        c.name,
+                        c.text,
+                        c.mask,
+                        mask_skeleton(&c.mask)
+                    ));
+                }
+            }
+            if c.kind == ControlKind::ValueBox && c.max <= c.min {
+                warnings.push(format!(
+                    "{} range {}..{} is empty — value clamps to {}",
+                    c.name, c.min, c.max, c.min
+                ));
+            }
+            if c.kind == ControlKind::Splitter && !(0.05..=0.95).contains(&c.ratio) {
+                warnings.push(format!(
+                    "{} Ratio {} is outside 0.05..0.95 — one pane will be nearly hidden",
+                    c.name, c.ratio
+                ));
+            }
+            if c.kind == ControlKind::ComboBox && c.items.is_empty() {
+                warnings.push(format!(
+                    "{} has no completion items — add them in Properties > Items",
+                    c.name
+                ));
+            }
             if c.kind.is_non_visual() && !c.tooltip.trim().is_empty() {
                 warnings.push(format!(
                     "{} ToolTip will not show — a Timer has no visible widget",
@@ -3092,9 +3430,13 @@ impl Form {
         let Some(container) = self.control(container_id).cloned() else {
             return false;
         };
-        if container.arrangement.is_none()
-            || !matches!(container.kind, ControlKind::Panel | ControlKind::Frame)
-        {
+        let direction = match container.kind {
+            ControlKind::HBox => Arrangement::Horizontal,
+            ControlKind::VBox => Arrangement::Vertical,
+            ControlKind::Panel | ControlKind::Frame => container.arrangement,
+            _ => return false,
+        };
+        if direction.is_none() {
             return false;
         }
         let child_ids: Vec<String> = self
@@ -3107,6 +3449,36 @@ impl Form {
         let spacing = container.spacing as i32;
         let (mut cursor_x, mut cursor_y) = (container.x + pad, container.y + pad);
         let mut moved = false;
+        // Spring children absorb the leftover main-axis
+        // space (split evenly), Gambas-style.
+        let springs = child_ids
+            .iter()
+            .filter(|id| {
+                self.control(id)
+                    .is_some_and(|c| c.kind == ControlKind::Spring)
+            })
+            .count() as i32;
+        let spring_extra = if springs > 0 {
+            let fixed: i32 = child_ids
+                .iter()
+                .filter_map(|id| self.control(id))
+                .filter(|c| c.kind != ControlKind::Spring)
+                .map(|c| match direction {
+                    Arrangement::Horizontal => c.w as i32,
+                    _ => c.h as i32,
+                })
+                .sum();
+            let gaps = spacing * (child_ids.len().saturating_sub(1) as i32);
+            let room = match direction {
+                Arrangement::Horizontal => container.w as i32,
+                _ => container.h as i32,
+            } - pad * 2
+                - fixed
+                - gaps;
+            (room / springs).max(8)
+        } else {
+            0
+        };
         for id in child_ids {
             let Some(child) = self.control_mut(&id) else {
                 continue;
@@ -3116,7 +3488,20 @@ impl Form {
                 child.y = cursor_y;
                 moved = true;
             }
-            match container.arrangement {
+            if child.kind == ControlKind::Spring && spring_extra > 0 {
+                match direction {
+                    Arrangement::Horizontal if child.w != spring_extra as u32 => {
+                        child.w = spring_extra as u32;
+                        moved = true;
+                    }
+                    Arrangement::Vertical if child.h != spring_extra as u32 => {
+                        child.h = spring_extra as u32;
+                        moved = true;
+                    }
+                    _ => {}
+                }
+            }
+            match direction {
                 Arrangement::Horizontal => cursor_x += child.w as i32 + spacing,
                 Arrangement::Vertical => cursor_y += child.h as i32 + spacing,
                 Arrangement::None => {}
@@ -3156,12 +3541,20 @@ impl Form {
                         c.name
                     )),
                     Some(parent) if !parent.kind.is_container() => errors.push(format!(
-                        "control '{}' is embedded in '{}', a {} — only Panel, Frame and Tabs can hold controls",
+                        "control '{}' is embedded in '{}', a {} — only Panel, Frame, Tabs, HBox, VBox and Splitter can hold controls",
                         c.name,
                         parent.name,
                         parent.kind.label()
                     )),
                     Some(parent) => {
+                        if parent.kind == ControlKind::Splitter && c.tab_page >= 2 {
+                            errors.push(format!(
+                                "control '{}' is on pane {} of '{}', a Splitter has 2 panes",
+                                c.name,
+                                c.tab_page + 1,
+                                parent.name
+                            ));
+                        }
                         if parent.kind == ControlKind::Tabs
                             && c.tab_page >= parent.items.len().max(1)
                         {
@@ -3487,8 +3880,8 @@ mod tests {
                 .collect()
         };
         // Empty / blank query: everything, groups intact.
-        assert_eq!(flat("").len(), 31);
-        assert_eq!(flat("   ").len(), 31);
+        assert_eq!(flat("").len(), 40);
+        assert_eq!(flat("   ").len(), 40);
         assert_eq!(ControlKind::all_tools_filtered("").len(), 7);
         // Label match, case-insensitive.
         assert_eq!(flat("timer"), [ControlKind::Timer]);
@@ -3503,7 +3896,8 @@ mod tests {
             [
                 ControlKind::TextBox,
                 ControlKind::TextArea,
-                ControlKind::SearchBox
+                ControlKind::SearchBox,
+                ControlKind::MaskBox
             ]
         );
         assert!(flat("text zzz").is_empty());
@@ -3512,7 +3906,7 @@ mod tests {
         let containers = ControlKind::all_tools_filtered("containers");
         assert_eq!(containers.len(), 1);
         assert_eq!(containers[0].0, "Containers");
-        assert_eq!(containers[0].1.len(), 4);
+        assert_eq!(containers[0].1.len(), 8);
         // No match at all: no groups (window shows its
         // "no tools match" line instead of bare headings).
         assert!(ControlKind::all_tools_filtered("zzzz").is_empty());
@@ -3527,8 +3921,8 @@ mod tests {
     }
 
     #[test]
-    fn toolbox_has_all_thirty_one_kinds_grouped() {
-        assert_eq!(ControlKind::ALL.len(), 31);
+    fn toolbox_has_all_forty_kinds_grouped() {
+        assert_eq!(ControlKind::ALL.len(), 40);
         let mut seen = std::collections::HashSet::new();
         for kind in ControlKind::ALL {
             assert!(seen.insert(kind.label()), "duplicate {}", kind.label());
@@ -3630,7 +4024,7 @@ mod tests {
         }
         let json = form.to_json().unwrap();
         let back = Form::from_json(&json).unwrap();
-        assert_eq!(back.controls.len(), 31);
+        assert_eq!(back.controls.len(), 40);
         for (a, b) in form.controls.iter().zip(&back.controls) {
             assert_eq!(a.kind, b.kind);
             assert_eq!(a.placeholder, b.placeholder);
@@ -4085,7 +4479,10 @@ mod tests {
         assert!(f.embed(&panel, &panel, 0).is_err());
         // Non-container parent refused.
         let err = f.embed(&label, &button, 0).unwrap_err();
-        assert!(err.contains("only Panel, Frame and Tabs"), "{err}");
+        assert!(
+            err.contains("only Panel, Frame, Tabs, HBox, VBox and Splitter"),
+            "{err}"
+        );
         // Already embedded there: no-op, not an error.
         assert_eq!(f.embed(&button, &frame, 0), Ok(false));
         // Un-embed keeps absolute position.
@@ -4549,6 +4946,104 @@ mod tests {
         let warnings = f.property_warnings();
         assert!(
             warnings.iter().any(|w| w.contains("only a Button")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn gap_batch2_helpers_layout_and_round_trip() {
+        // Helpers: time, mask, value format, completion.
+        assert_eq!(parse_time("09:30"), Some((9, 30, 0)));
+        assert_eq!(parse_time("24:00"), None);
+        assert_eq!(parse_time("9:30"), None);
+        assert!(mask_matches("###-AA", "123-ab"));
+        assert!(!mask_matches("###-AA", "12a-ab"));
+        assert_eq!(mask_skeleton("###-AA"), "___-__");
+        assert_eq!(format_value(1234.5, "#,##0.00"), "1,234.50");
+        assert_eq!(format_value(42.0, "0%"), "42%");
+        assert_eq!(format_value(-1.23456, "0.00"), "-1.23");
+        let items = vec!["One".to_string(), "Ones".to_string(), "Two".to_string()];
+        assert_eq!(combo_completions(&items, "one"), vec!["Ones".to_string()]);
+        assert_eq!(combo_completions(&items, "").len(), 3);
+
+        // Defaults + round-trip, old JSON without new fields.
+        let mut f = Form::new("FMain", 900, 600);
+        for kind in [
+            ControlKind::DrawingArea,
+            ControlKind::HBox,
+            ControlKind::VBox,
+            ControlKind::Splitter,
+            ControlKind::Spring,
+            ControlKind::ComboBox,
+            ControlKind::ValueBox,
+            ControlKind::MaskBox,
+            ControlKind::TimeBox,
+        ] {
+            f.add_control(kind, 10, 10);
+        }
+        let json = f.to_json().unwrap();
+        let back = Form::from_json(&json).unwrap();
+        assert_eq!(back.controls.len(), 9);
+        assert_eq!(back.controls[7].mask, "###-##-####");
+        assert_eq!(back.controls[6].format, "#,##0.00");
+        assert_eq!(back.controls[8].text, "12:00");
+        // Strip new fields: still loads with defaults.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for control in value["controls"].as_array_mut().unwrap() {
+            let object = control.as_object_mut().unwrap();
+            object.remove("mask");
+            object.remove("format");
+            object.remove("ratio");
+            object.remove("split_vertical");
+        }
+        let stripped = value.to_string();
+        let old = Form::from_json(&stripped).unwrap();
+        assert!(old.controls[7].mask.is_empty());
+
+        // HBox reflow with Spring absorbing leftover.
+        let mut f = Form::new("FMain", 900, 600);
+        let hbox = f.add_control(ControlKind::HBox, 0, 0).id.clone();
+        f.control_mut(&hbox).unwrap().w = 400;
+        let a = f.add_control(ControlKind::Button, 0, 0).id.clone();
+        let spring = f.add_control(ControlKind::Spring, 0, 0).id.clone();
+        let b = f.add_control(ControlKind::Button, 0, 0).id.clone();
+        for id in [&a, &spring, &b] {
+            f.embed(id, &hbox, 0).unwrap();
+        }
+        assert!(f.apply_arrangement(&hbox));
+        let spring_w = f.control(&spring).unwrap().w;
+        assert!(spring_w > 80, "spring expanded: {spring_w}");
+        assert_eq!(f.control(&a).unwrap().x, 8, "padding");
+        assert!(f.control(&b).unwrap().x > f.control(&spring).unwrap().x);
+
+        // Splitter panes by drop point + validate.
+        let mut f = Form::new("FMain", 900, 600);
+        let split = f.add_control(ControlKind::Splitter, 0, 0).id.clone();
+        let btn = f.add_control(ControlKind::Button, 300, 10).id.clone();
+        match f.drop_outcome_at(&btn, 300.0, 50.0) {
+            DropOutcome::Embed { parent, page } => {
+                assert_eq!(parent, split);
+                assert_eq!(page, 1, "right of divider = pane 2");
+            }
+            other => panic!("{other:?}"),
+        }
+        f.embed(&btn, &split, 5).unwrap();
+        assert_eq!(f.control(&btn).unwrap().tab_page, 1, "pane clamped");
+        assert!(f.validate().is_ok(), "{:?}", f.validate());
+
+        // Warnings visible, never silent.
+        let mut f = Form::new("FMain", 640, 480);
+        let t = f.add_control(ControlKind::TimeBox, 10, 10).id.clone();
+        f.control_mut(&t).unwrap().text = "25:99".into();
+        let m = f.add_control(ControlKind::MaskBox, 10, 60).id.clone();
+        f.control_mut(&m).unwrap().text = "abc".into();
+        let warnings = f.property_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("not HH:MM")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("does not match mask")),
             "{warnings:?}"
         );
     }

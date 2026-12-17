@@ -60,7 +60,7 @@ pub const KEY_POINTS: &[HelpSection] = &[
         title: "Designer",
         points: &[
             "Toolbox left (twelve most common, two across): click a control, then click the canvas to place it. All Tools… opens the project toolkit's controls, grouped + searchable.",
-            "Toolkit is automatic from the project (badge in designer title bar): GTK = just GTK tools (29), Qt = 30, COSMIC = all 31, TOK-UI = 24 (tok-ui primitives; TextArea/Dropdown/PasswordBox/SpinBox/DateBox/ColorButton/FileChooser have none yet). Show unsupported reveals greyed kinds with reasons. Switch in Project Properties.",
+            "Toolkit is automatic from the project (badge in designer title bar): GTK = just GTK tools (36), Qt = 39, COSMIC = all 40, TOK-UI = 30 (tok-ui primitives; TextArea/Dropdown/PasswordBox/SpinBox/DateBox/ColorButton/FileChooser/DrawingArea/Splitter/MaskBox have none yet). Show unsupported reveals greyed kinds with reasons. Switch in Project Properties.",
             "Drag to move, handles to resize; snap to grid + controls with alignment guides. Ctrl-click multi-selects, arrows nudge.",
             "Double-click a control to jump to its event handler in code (stub inserted if missing).",
             "Properties right: control selected = its properties (incl. ToolTip, Tag, Border, Shortcut, Arrangement); nothing selected = the form itself. Bold label = changed from default.",

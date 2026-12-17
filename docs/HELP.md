@@ -61,11 +61,12 @@ This is the full help. It is the source for the online wiki page
   closes the window; Esc or Close closes it without arming.
 - **Toolkit is automatic** (Gambas-style): the badge in the designer
   title bar shows the project GUI toolkit — a GTK project's form is a
-  GTK form and its Toolbox/All Tools show just GTK tools (29 of 31;
-  FileChooser/MenuButton have no GTK mapping yet), Qt shows 30
-  (DateBox unmapped), COSMIC all 31, TOK-UI 24 (TextArea, Dropdown,
-  PasswordBox, SpinBox, DateBox, ColorButton and FileChooser have
-  no tok-ui primitive yet; the side panel shows ten common tools).
+  GTK form and its Toolbox/All Tools show just GTK tools (36 of 40;
+  FileChooser/MenuButton/MaskBox/TimeBox have no GTK mapping yet),
+  Qt shows 39 (DateBox unmapped), COSMIC all 40, TOK-UI 30
+  (TextArea, Dropdown, PasswordBox, SpinBox, DateBox, ColorButton,
+  FileChooser, DrawingArea, Splitter and MaskBox have no tok-ui
+  primitive yet; the side panel shows ten common tools).
   tok-ui is flow layout, so generated rows group controls by
   designed y and exact canvas positions are approximated — the
   Generate warnings say so. **Show unsupported** in All Tools
@@ -100,8 +101,17 @@ This is the full help. It is the source for the online wiki page
   control hierarchy, and the menu editor for form menus.
 - **Generate program → src/bin** writes a standalone program for the
   form. Run (below) regenerates what it needs automatically.
-- Containers (Panel/Frame/ScrollArea/Tabs) really contain: drop a
-  control onto one to embed it; drag it out to un-embed.
+- Containers (Panel/Frame/Tabs/HBox/VBox/Splitter) really contain:
+  drop a control onto one to embed it; drag it out to un-embed.
+  HBox/VBox flow children in a row/column (Spacing/Padding, Spring
+  absorbs leftover space); Splitter has two panes (drop side picks
+  the pane, Ratio + Vertical split in Properties).
+- **Drawing & layout** (All Tools): DrawingArea (paint surface, Bg
+  colour, Draw event on click), HBox, VBox, Splitter, Spring.
+- **Editable inputs**: ComboBox (type freely or pick a completion
+  item), ValueBox (formatted number, Format like `#,##0.00`),
+  MaskBox (Mask like `###-##-####`; # digit, A letter, * any),
+  TimeBox (HH:MM text, steppers in the generated program).
 - **Data & views** (All Tools): GridView (columns + rows, cell
   selection), TreeView (nested nodes, expand/collapse) and ListView
   (multi-column, row selection). Properties edits Columns

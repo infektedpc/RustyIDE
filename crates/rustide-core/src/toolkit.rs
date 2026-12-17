@@ -19,7 +19,10 @@
 //! the on-box build is the remaining proof.
 
 use crate::codegen::{snake_ident, GENERATED_PROGRAM_MARKER};
-use crate::form::{flatten_tree_nodes, BorderStyle, Control, ControlKind, Form, SelectionMode};
+use crate::form::{
+    flatten_tree_nodes, format_value, mask_skeleton, BorderStyle, Control, ControlKind, Form,
+    SelectionMode,
+};
 use crate::project::ProjectKind;
 use std::collections::HashSet;
 
@@ -139,6 +142,21 @@ impl Toolkit {
             }
             (Toolkit::TokUi, ControlKind::ColorButton) => {
                 "tok-ui has no colour picker primitive yet — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::Gtk, ControlKind::MaskBox) => {
+                "GTK has no input-mask widget (Entry validation wiring is Stage 2) — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::Gtk, ControlKind::TimeBox) => {
+                "GTK has no time-entry widget in gtk4-rs Stage 1 — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::TokUi, ControlKind::DrawingArea) => {
+                "tok-ui has no custom-paint primitive yet — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::TokUi, ControlKind::Splitter) => {
+                "tok-ui flow layout has no draggable split primitive yet — Generate emits a named placeholder".to_string()
+            }
+            (Toolkit::TokUi, ControlKind::MaskBox) => {
+                "tok-ui input has no mask validation yet — Generate emits a named placeholder rather than accepting unmasked text".to_string()
             }
             (Toolkit::TokUi, ControlKind::FileChooser) => {
                 "tok-ui has no file picker primitive yet (runtime services own files) — Generate emits a named placeholder".to_string()
@@ -276,12 +294,22 @@ pub fn control_mapping(kind: ControlKind, toolkit: Toolkit) -> Option<&'static s
         (Toolkit::Gtk, Toolbar) => "gtk4::Box of Buttons",
         (Toolkit::Gtk, StatusBar) => "gtk4::Label (status text)",
         (Toolkit::Gtk, Timer) => "glib::timeout_add_local",
+        (Toolkit::Gtk, DrawingArea) => "gtk4::DrawingArea",
+        (Toolkit::Gtk, HBox) => "gtk4::Box (horizontal)",
+        (Toolkit::Gtk, VBox) => "gtk4::Box (vertical)",
+        (Toolkit::Gtk, Splitter) => "gtk4::Paned",
+        (Toolkit::Gtk, Spring) => "gtk4::Label (expanding spacer)",
+        (Toolkit::Gtk, ComboBox) => "gtk4::ComboBoxText (entry + completion)",
+        (Toolkit::Gtk, ValueBox) => "gtk4::SpinButton (formatted)",
         (Toolkit::Gtk, GridView) => "gtk4::TreeView (grid model)",
         (Toolkit::Gtk, TreeView) => "gtk4::TreeView (tree model)",
         (Toolkit::Gtk, ListView) => "gtk4::TreeView (list model)",
         // Async FileDialog / popover menu model wiring is
         // Stage 2; placeholder + warning until then.
-        (Toolkit::Gtk, FileChooser) | (Toolkit::Gtk, MenuButton) => return None,
+        (Toolkit::Gtk, FileChooser)
+        | (Toolkit::Gtk, MenuButton)
+        | (Toolkit::Gtk, MaskBox)
+        | (Toolkit::Gtk, TimeBox) => return None,
         // Qt Quick Controls (QML).
         (Toolkit::Qt, Button) => "Button",
         (Toolkit::Qt, Label) => "Label",
@@ -310,6 +338,15 @@ pub fn control_mapping(kind: ControlKind, toolkit: Toolkit) -> Option<&'static s
         (Toolkit::Qt, Toolbar) => "Row of Buttons",
         (Toolkit::Qt, StatusBar) => "Label (status text)",
         (Toolkit::Qt, Timer) => "Timer",
+        (Toolkit::Qt, DrawingArea) => "Canvas",
+        (Toolkit::Qt, HBox) => "RowLayout",
+        (Toolkit::Qt, VBox) => "ColumnLayout",
+        (Toolkit::Qt, Splitter) => "SplitView",
+        (Toolkit::Qt, Spring) => "Item (Layout.fillWidth spacer)",
+        (Toolkit::Qt, ComboBox) => "ComboBox (editable)",
+        (Toolkit::Qt, ValueBox) => "SpinBox (formatted)",
+        (Toolkit::Qt, MaskBox) => "TextField (inputMask)",
+        (Toolkit::Qt, TimeBox) => "TextField (inputMask 99:99)",
         (Toolkit::Qt, GridView) => "TableView",
         (Toolkit::Qt, TreeView) => "ListView (tree delegate)",
         (Toolkit::Qt, ListView) => "ListView (column delegate)",
@@ -340,6 +377,12 @@ pub fn control_mapping(kind: ControlKind, toolkit: Toolkit) -> Option<&'static s
         (Toolkit::TokUi, Toolbar) => "row of button",
         (Toolkit::TokUi, StatusBar) => "dock + label",
         (Toolkit::TokUi, Timer) => "setInterval (tok-js handler file)",
+        (Toolkit::TokUi, HBox) => "row",
+        (Toolkit::TokUi, VBox) => "col",
+        (Toolkit::TokUi, Spring) => "spacer",
+        (Toolkit::TokUi, ComboBox) => "input + list (completion items)",
+        (Toolkit::TokUi, ValueBox) => "input (formatted value, no stepper)",
+        (Toolkit::TokUi, TimeBox) => "input (HH:MM text, no picker)",
         (Toolkit::TokUi, GridView) => "grid of label (header bold)",
         (Toolkit::TokUi, TreeView) => "list + item (indented)",
         (Toolkit::TokUi, ListView) => "grid of label (header bold)",
@@ -349,6 +392,9 @@ pub fn control_mapping(kind: ControlKind, toolkit: Toolkit) -> Option<&'static s
         | (Toolkit::TokUi, Dropdown)
         | (Toolkit::TokUi, DateBox)
         | (Toolkit::TokUi, ColorButton)
+        | (Toolkit::TokUi, DrawingArea)
+        | (Toolkit::TokUi, Splitter)
+        | (Toolkit::TokUi, MaskBox)
         | (Toolkit::TokUi, FileChooser) => return None,
         // COSMIC (existing generator; table completeness).
         (Toolkit::Cosmic, _) => "libcosmic widget (codegen.rs)",
@@ -383,6 +429,10 @@ fn qml_font_applies(kind: ControlKind) -> bool {
             | FileChooser
             | MenuButton
             | DateBox
+            | ComboBox
+            | ValueBox
+            | MaskBox
+            | TimeBox
             | TreeView
             | ListView
     )
@@ -510,6 +560,25 @@ pub fn generation_warnings(form: &Form, toolkit: Toolkit) -> Vec<String> {
                 if control.kind == ControlKind::CheckBox {
                     warnings.push(format!(
                         "{} CheckBox generates as a tok-ui toggle (on/off switch look, same checked state).",
+                        control.name
+                    ));
+                }
+                if control.kind == ControlKind::ValueBox {
+                    warnings.push(format!(
+                        "{} ValueBox generates as a tok-ui input showing {} — no stepper or range validation in the runtime yet.",
+                        control.name,
+                        format_value(control.clamped_value(), &control.format)
+                    ));
+                }
+                if control.kind == ControlKind::TimeBox {
+                    warnings.push(format!(
+                        "{} TimeBox generates as a tok-ui input with HH:MM text — no time picker or validation in the runtime yet.",
+                        control.name
+                    ));
+                }
+                if control.kind == ControlKind::ComboBox {
+                    warnings.push(format!(
+                        "{} ComboBox completion items generate as a static tok-ui list under the input — picking does not fill the entry yet.",
                         control.name
                     ));
                 }
@@ -725,7 +794,7 @@ fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
         "//! {marker} {form_name} for GTK 4 — do not edit; the designer regenerates it.\n\
          //! Build needs system GTK 4 dev libraries (`libgtk-4-dev`).\n{warnings}\n\
          use gtk4::prelude::*;\n\
-         use gtk4::{{Application, ApplicationWindow, Box as GtkBox, Button, Calendar, CellRendererText, CheckButton, ColorDialog, ColorDialogButton, DropDown, Entry, Fixed, Frame, HeaderBar, Label, ListBox, ListStore, Notebook, Orientation, PasswordEntry, Picture, ProgressBar, Scale, ScrolledWindow, SearchEntry, Separator, SpinButton, Spinner, Switch, TextView, TreeStore, TreeView, TreeViewColumn}};\n\n\
+         use gtk4::{{Application, ApplicationWindow, Box as GtkBox, Button, Calendar, CellRendererText, CheckButton, ColorDialog, ColorDialogButton, ComboBoxText, DrawingArea, DropDown, Entry, EntryCompletion, Fixed, Frame, GestureClick, HeaderBar, Label, ListBox, ListStore, Notebook, Orientation, Paned, PasswordEntry, Picture, ProgressBar, Scale, ScrolledWindow, SearchEntry, Separator, SpinButton, Spinner, Switch, TextView, TreeStore, TreeView, TreeViewColumn}};\n\n\
          {tags_const}{entry}\n\
          fn build_ui(app: &Application) {{\n    let fixed = Fixed::new();\n{body}    let window = ApplicationWindow::builder().application(app).title({title:?}).default_width({w}).default_height({h}).child(&fixed).build();\n    window.set_titlebar(Some(&HeaderBar::new()));\n    window.present();\n}}\n\n{stubs}",
         marker = GENERATED_PROGRAM_MARKER,
@@ -1076,7 +1145,95 @@ fn gtk_widget(c: &Control, var: &str, handler: &str) -> String {
                 "    let {var} = ScrolledWindow::new();\n    {var}.set_child(Some(&{var}_view));\n"
             );
         }
-        FileChooser | MenuButton => {
+        DrawingArea => {
+            let (r, g, b) = crate::form::parse_hex_color(&c.bg)
+                .map(|(r, g, b)| (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0))
+                .unwrap_or((0.18, 0.18, 0.18));
+            s += &format!("    let {var} = DrawingArea::new();\n");
+            s += &format!(
+                "    {var}.set_draw_func(|_, cr, width, height| {{ cr.set_source_rgb({r:?}, {g:?}, {b:?}); let _ = cr.paint(); cr.set_source_rgb(0.8118, 0.4902, 1.0); cr.set_line_width(2.0); cr.rectangle(1.0, 1.0, width as f64 - 2.0, height as f64 - 2.0); let _ = cr.stroke(); cr.move_to(0.0, 0.0); cr.line_to(width as f64, height as f64); let _ = cr.stroke(); }});\n"
+            );
+            if connect {
+                s += &format!(
+                    "    {{ let gesture = GestureClick::new(); gesture.connect_pressed(|_, _, _, _| {handler}()); {var}.add_controller(gesture); }}\n"
+                );
+            }
+        }
+        HBox | VBox => {
+            let orientation = if c.kind == HBox {
+                "Orientation::Horizontal"
+            } else {
+                "Orientation::Vertical"
+            };
+            s += &format!(
+                "    let {var} = GtkBox::new({orientation}, {});\n",
+                c.spacing
+            );
+        }
+        Splitter => {
+            let orientation = if c.split_vertical {
+                "Orientation::Vertical"
+            } else {
+                "Orientation::Horizontal"
+            };
+            let extent = if c.split_vertical { c.h } else { c.w };
+            let position = (extent as f64 * c.ratio.clamp(0.05, 0.95)).round() as i32;
+            s += &format!("    let {var} = Paned::new({orientation});\n");
+            s += &format!("    {var}.set_start_child(Some(&Frame::new(None)));\n");
+            s += &format!("    {var}.set_end_child(Some(&Frame::new(None)));\n");
+            s += &format!("    {var}.set_position({position});\n");
+            if connect {
+                s += &format!(
+                    "    {var}.connect_position_notify(|paned| {handler}(paned.position() as f64 / {extent}.0));\n"
+                );
+            }
+        }
+        Spring => {
+            s += &format!(
+                "    let {var} = Label::new(None);\n    {var}.set_hexpand(true);\n    {var}.set_vexpand(true);\n"
+            );
+        }
+        ComboBox => {
+            s += &format!("    let {var} = ComboBoxText::new_with_entry();\n");
+            for item in &c.items {
+                s += &format!("    {var}.append_text({item:?});\n");
+            }
+            s += "    { let store = ListStore::new(&[String::static_type()]);\n";
+            for item in &c.items {
+                s += &format!("      store.insert_with_values(None, &[(0, &{item:?})]);\n");
+            }
+            s += &format!(
+                "      let completion = EntryCompletion::new(); completion.set_model(Some(&store)); completion.set_text_column(0); if let Some(entry) = {var}.first_child().and_downcast::<Entry>() {{ entry.set_text({text:?}); entry.set_completion(Some(&completion)); }} }}\n"
+            );
+            if connect {
+                s += &format!(
+                    "    {var}.connect_changed(|combo| {handler}(combo.active_text().as_deref().unwrap_or(\"\")));\n"
+                );
+            }
+        }
+        ValueBox => {
+            let decimals = c
+                .format
+                .split('.')
+                .nth(1)
+                .map(|tail| {
+                    tail.chars()
+                        .take_while(|ch| *ch == '0' || *ch == '#')
+                        .count()
+                })
+                .unwrap_or(0);
+            s += &format!(
+                "    let {var} = SpinButton::with_range({:?}, {:?}, {:?});\n    {var}.set_digits({decimals} as u32);\n    {var}.set_value({:?});\n",
+                c.min,
+                c.max.max(c.min + 1.0),
+                if c.step > 0.0 { c.step } else { 1.0 },
+                c.clamped_value()
+            );
+            if connect {
+                s += &format!("    {var}.connect_value_changed(|sp| {handler}(sp.value()));\n");
+            }
+        }
+        FileChooser | MenuButton | MaskBox | TimeBox => {
             let placeholder = format!(
                 "[{}: {} not supported in GTK Stage 1]",
                 c.name,
@@ -1132,9 +1289,15 @@ pub fn form_to_qml(form: &Form) -> GeneratedToolkitForm {
             | ControlKind::TextArea
             | ControlKind::PasswordBox
             | ControlKind::ColorButton
+            | ControlKind::ComboBox
+            | ControlKind::MaskBox
+            | ControlKind::TimeBox
             | ControlKind::FileChooser => "value",
             ControlKind::CheckBox | ControlKind::Toggler => "checked",
-            ControlKind::Slider | ControlKind::SpinBox => "value",
+            ControlKind::Slider
+            | ControlKind::SpinBox
+            | ControlKind::ValueBox
+            | ControlKind::Splitter => "value",
             ControlKind::Dropdown
             | ControlKind::RadioGroup
             | ControlKind::ListBox
@@ -1435,6 +1598,85 @@ fn qml_widget(form: &Form, c: &Control, id: &str, handler: &str) -> String {
                 qml_string(&c.name)
             )
         }
+        DrawingArea => format!(
+            "Canvas {{ id: {id}; {geo}onPaint: {{ var ctx = getContext(\"2d\"); ctx.fillStyle = {}; ctx.fillRect(0, 0, width, height); ctx.strokeStyle = \"#CF7DFF\"; ctx.lineWidth = 2; ctx.strokeRect(1, 1, width - 2, height - 2); ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(width, height); ctx.stroke(); ctx.fillStyle = \"#FFFFFF\"; ctx.fillText({}, 8, 16); }} MouseArea {{ anchors.fill: parent; onClicked: {handler}() }} }}",
+            qml_string(&c.bg),
+            qml_string(&c.name)
+        ),
+        HBox => format!(
+            "RowLayout {{ id: {id}; {geo}spacing: {} }}",
+            c.spacing
+        ),
+        VBox => format!(
+            "ColumnLayout {{ id: {id}; {geo}spacing: {} }}",
+            c.spacing
+        ),
+        Splitter => {
+            let orientation = if c.split_vertical {
+                "Qt.Vertical"
+            } else {
+                "Qt.Horizontal"
+            };
+            let extent = if c.split_vertical { c.h } else { c.w } as f64;
+            let first = (extent * c.ratio.clamp(0.05, 0.95)).round();
+            let size_prop = if c.split_vertical {
+                "SplitView.preferredHeight"
+            } else {
+                "SplitView.preferredWidth"
+            };
+            format!(
+                "SplitView {{ id: {id}; {geo}orientation: {orientation}; onResizingChanged: if (!resizing) {handler}({id}First.{size_prop} / {extent}); Pane {{ id: {id}First; {size_prop}: {first} }} Pane {{ }} }}"
+            )
+        }
+        Spring => format!(
+            "Item {{ id: {id}; {geo}Layout.fillWidth: true; Layout.fillHeight: true }}"
+        ),
+        ComboBox => {
+            let items: Vec<String> = c.items.iter().map(|i| qml_string(i)).collect();
+            format!(
+                "ComboBox {{ id: {id}; {geo}editable: true; model: [{}]; currentIndex: {}; editText: {text}; onEditTextChanged: {handler}(editText); onActivated: {handler}(currentText) }}",
+                items.join(", "),
+                c.selected_index().map(|i| i as i32).unwrap_or(-1)
+            )
+        }
+        ValueBox => {
+            let decimals = c
+                .format
+                .split('.')
+                .nth(1)
+                .map(|tail| tail.chars().take_while(|ch| *ch == '0' || *ch == '#').count())
+                .unwrap_or(0);
+            let factor = 10f64.powi(decimals as i32);
+            format!(
+                "SpinBox {{ id: {id}; {geo}from: {}; to: {}; value: {}; stepSize: {}; editable: true; textFromValue: function(value) {{ return (value / {factor}).toLocaleString(Qt.locale(), 'f', {decimals}) }}; valueFromText: function(text) {{ return Math.round(Number.fromLocaleString(Qt.locale(), text) * {factor}) }}; onValueChanged: {handler}(value / {factor}) }}",
+                (c.min * factor).round() as i64,
+                (c.max.max(c.min + 1.0) * factor).round() as i64,
+                (c.clamped_value() * factor).round() as i64,
+                ((if c.step > 0.0 { c.step } else { 1.0 }) * factor).round().max(1.0) as i64
+            )
+        }
+        MaskBox => {
+            // Gambas mask -> Qt inputMask: # digit, A letter,
+            // * any; Qt needs ;_ placeholder char suffix.
+            let qt_mask: String = c
+                .mask
+                .chars()
+                .map(|m| match m {
+                    '#' => '9',
+                    'A' => 'A',
+                    '*' => 'X',
+                    literal => literal,
+                })
+                .collect();
+            format!(
+                "TextField {{ id: {id}; {geo}text: {text}; inputMask: {}; placeholderText: {}; onTextChanged: {handler}(text) }}",
+                qml_string(&format!("{qt_mask};_")),
+                qml_string(&mask_skeleton(&c.mask))
+            )
+        }
+        TimeBox => format!(
+            "TextField {{ id: {id}; {geo}text: {text}; inputMask: \"99:99;_\"; placeholderText: \"HH:MM\"; onTextChanged: {handler}(text) }}"
+        ),
         DateBox => format!(
             "Label {{ id: {id}; {geo}text: {} }}",
             qml_string(&format!("[{}: DateBox not supported in Qt Stage 1]", c.name))
@@ -1696,7 +1938,41 @@ fn tui_node(c: &Control, indent: &str) -> String {
             c.name,
             c.effective_interval_ms()
         ),
-        TextArea | PasswordBox | SpinBox | Dropdown | DateBox | ColorButton | FileChooser => {
+        HBox => format!(
+            "{indent}row id={id} gap={} w={w} h={h} {{\n{indent}  label {text} dim\n{indent}}}",
+            c.spacing
+        ),
+        VBox => format!(
+            "{indent}col id={id} gap={} w={w} h={h} {{\n{indent}  label {text} dim\n{indent}}}",
+            c.spacing
+        ),
+        Spring => format!("{indent}spacer id={id}"),
+        ComboBox => {
+            let mut s = format!(
+                "{indent}col id={id} gap=1 {{\n{indent}  input {} id={id}Input w={w}\n{indent}  list w={w} {{\n",
+                tui_string(&c.text)
+            );
+            for (i, item) in c.items.iter().enumerate() {
+                s.push_str(&format!(
+                    "{indent}    item {}{}\n",
+                    tui_string(item),
+                    if c.selected_index() == Some(i) {
+                        " sel"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            s.push_str(&format!("{indent}  }}\n{indent}}}"));
+            s
+        }
+        ValueBox => format!(
+            "{indent}input {} id={id} w={w}",
+            tui_string(&format_value(c.clamped_value(), &c.format))
+        ),
+        TimeBox => format!("{indent}input {} id={id} w={w}", tui_string(&c.text)),
+        TextArea | PasswordBox | SpinBox | Dropdown | DateBox | ColorButton | FileChooser
+        | DrawingArea | Splitter | MaskBox => {
             format!(
                 "{indent}label {} id={id} dim",
                 tui_string(&format!(
@@ -1877,17 +2153,17 @@ mod tests {
             .collect();
         assert_eq!(
             gtk_unsupported.len(),
-            2,
-            "GTK Stage 1 gaps: FileChooser, MenuButton"
+            4,
+            "GTK gaps: FileChooser, MenuButton, MaskBox, TimeBox"
         );
         let qt_unsupported: Vec<_> = ControlKind::ALL
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Qt).is_none())
             .collect();
         assert_eq!(qt_unsupported.len(), 1, "Qt Stage 1 gap: DateBox");
-        // tok-ui honest count: 24/31 (7 kinds have no
+        // tok-ui honest count: 30/40 (10 kinds have no
         // primitive yet — see unsupported_reason).
-        assert_eq!(Toolkit::TokUi.supported_kinds().len(), 24);
+        assert_eq!(Toolkit::TokUi.supported_kinds().len(), 30);
         assert_eq!(
             control_mapping(ControlKind::Button, Toolkit::TokUi),
             Some("button")
@@ -1925,7 +2201,7 @@ mod tests {
         );
         // Unsupported kinds: placeholder + warning, never dropped.
         assert!(generated.code.contains("not supported in GTK Stage 1"));
-        assert_eq!(generated.warnings.len(), 2, "{:?}", generated.warnings);
+        assert_eq!(generated.warnings.len(), 4, "{:?}", generated.warnings);
         assert!(generated.code.contains("WARNING:"));
     }
 
@@ -1989,7 +2265,7 @@ mod tests {
 
     #[test]
     fn gap_controls_gtk_and_qml() {
-        // Mapping counts honest: GTK 29/31, Qt 30/31.
+        // Mapping counts honest: GTK 36/40, Qt 39/40.
         let gtk_mapped = ControlKind::ALL
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Gtk).is_some())
@@ -1998,7 +2274,7 @@ mod tests {
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Qt).is_some())
             .count();
-        assert_eq!((gtk_mapped, qt_mapped), (29, 30));
+        assert_eq!((gtk_mapped, qt_mapped), (36, 39));
         let mut form = Form::new("FMain", 900, 600);
         for kind in [
             ControlKind::GridView,
@@ -2123,10 +2399,10 @@ mod tests {
         assert_eq!(Toolkit::Gtk.badge_label(), "GTK");
         assert_eq!(Toolkit::Qt.badge_label(), "Qt");
         assert_eq!(Toolkit::Cosmic.badge_label(), "COSMIC");
-        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 29);
-        assert_eq!(Toolkit::Qt.supported_kinds().len(), 30);
-        assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 31);
-        assert_eq!(Toolkit::TokUi.supported_kinds().len(), 24);
+        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 36);
+        assert_eq!(Toolkit::Qt.supported_kinds().len(), 39);
+        assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 40);
+        assert_eq!(Toolkit::TokUi.supported_kinds().len(), 30);
         // tok-ui common panel: 10 of 12 (TextArea and
         // Dropdown have no primitive yet, so they hide).
         assert_eq!(Toolkit::TokUi.common_kinds().len(), 10);
@@ -2281,5 +2557,86 @@ mod tests {
         assert!(missing.is_empty(), "{missing}");
         let missing = tok_ui_js_missing_stubs(&form, "// empty\n");
         assert!(missing.contains("function button1_click()"), "{missing}");
+    }
+
+    #[test]
+    fn gap_batch2_toolkit_codegen_and_counts() {
+        assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 40);
+        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 36);
+        assert_eq!(Toolkit::Qt.supported_kinds().len(), 39);
+        assert_eq!(Toolkit::TokUi.supported_kinds().len(), 30);
+        let mut form = Form::new("FMain", 1000, 700);
+        for kind in [
+            ControlKind::DrawingArea,
+            ControlKind::HBox,
+            ControlKind::VBox,
+            ControlKind::Splitter,
+            ControlKind::Spring,
+            ControlKind::ComboBox,
+            ControlKind::ValueBox,
+            ControlKind::MaskBox,
+            ControlKind::TimeBox,
+        ] {
+            form.add_control(kind, 10, 10);
+        }
+        let gtk = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&gtk.code).expect("GTK parses");
+        for needle in [
+            "DrawingArea::new",
+            "set_draw_func",
+            "Paned::new",
+            "ComboBoxText::new_with_entry",
+            "EntryCompletion::new",
+            "set_digits(2 as u32)",
+            "not supported in GTK Stage 1",
+        ] {
+            assert!(gtk.code.contains(needle), "GTK missing {needle}");
+        }
+        assert_eq!(gtk.warnings.len(), 2, "{:?}", gtk.warnings);
+        let qml = form_to_qml(&form);
+        for needle in [
+            "Canvas {",
+            "RowLayout",
+            "ColumnLayout",
+            "SplitView",
+            "editable: true",
+            "inputMask:",
+            "99:99;_",
+        ] {
+            assert!(
+                qml.code.contains(needle),
+                "QML missing {needle}:\n{}",
+                qml.code
+            );
+        }
+        assert_eq!(
+            qml.code.matches('{').count(),
+            qml.code.matches('}').count(),
+            "QML braces balanced"
+        );
+        assert!(qml.warnings.is_empty(), "{:?}", qml.warnings);
+        let tui = form_to_tui(&form);
+        for needle in [
+            "row id=",
+            "col id=",
+            "spacer",
+            "not supported in tok-ui yet",
+        ] {
+            assert!(
+                tui.code.contains(needle),
+                "tui missing {needle}:\n{}",
+                tui.code
+            );
+        }
+        // DrawingArea/Splitter/MaskBox placeholders warned.
+        assert_eq!(
+            tui.warnings
+                .iter()
+                .filter(|w| w.contains("no tok-ui mapping") || w.contains("placeholder"))
+                .count(),
+            3,
+            "{:?}",
+            tui.warnings
+        );
     }
 }
