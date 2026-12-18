@@ -59,14 +59,14 @@ pub const KEY_POINTS: &[HelpSection] = &[
     HelpSection {
         title: "Designer",
         points: &[
-            "Toolbox left in designer pane: categories + search + two-across grid, grouped, hover for description. Click a control, then click canvas.",
+            "Right pane only: Toolbox | Properties | Links tabs. Links: control -> event -> handler, ⚠ unlinked (click creates stub in .class), touched controls as chips. Toolbox tab: categories + search + two-across grid, grouped, hover for description. Click a control, then click canvas. F6 Toolbox tab, F4 Properties tab; selecting a control keeps the current tab.",
             "Toolkit is automatic from the project (badge in designer title bar): GTK = just GTK tools (45), Qt = 48, COSMIC = all 50, TOK-UI = 37 (tok-ui primitives; WebView/FontChooser/ColorChooser among those with none yet). Show unsupported reveals greyed kinds with reasons. Switch in Project Properties.",
             "Drag to move, handles to resize; snap to grid + controls with alignment guides. Ctrl-click multi-selects, arrows nudge.",
             "Double-click a control to jump to its event handler in code (stub inserted if missing).",
-            "Properties right: control selected = its properties (incl. ToolTip, Tag, Border, Shortcut, Arrangement); nothing selected = the form itself. Bold label = changed from default.",
+            "Properties tab (right pane): control selected = its properties (incl. ToolTip, Tag, Border, Shortcut, Arrangement); nothing selected = the form itself. Bold label = changed from default.",
             "Rows under the canvas: Delete/Duplicate/Copy/Cut/Paste/Lock/Generate, Z-order, Grid snap/Undo/Redo/zoom Fit.",
             "Drop a control onto Panel/Frame/ScrollArea/Tabs to embed it; drag out to un-embed.",
-            "Data & views in All Tools: GridView/TreeView/ListView/WebView/FileView/DirView/IconView — URL/folder/items in Properties. WebView is the Pluto embed seam on COSMIC (warned).",
+            "Data & views in the Toolbox tab: GridView/TreeView/ListView/WebView/FileView/DirView/IconView — URL/folder/items in Properties. WebView is the Pluto embed seam on COSMIC (warned).",
             "Gambas look: raised buttons, sunken entries, caption frames, compound mini-buttons — designer paint only.",
         ],
     },
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn about_data_is_complete_and_honest() {
         assert_eq!(ABOUT_NAME, "RustyIDE");
-        assert!(!ABOUT_VERSION.is_empty());
+        assert_eq!(ABOUT_VERSION, "0.2.0");
         assert_eq!(ABOUT_YEAR, "2026");
         assert_eq!(ABOUT_LICENSE, "MIT OR Apache-2.0");
         let credits = ABOUT_CREDITS.join("\n");

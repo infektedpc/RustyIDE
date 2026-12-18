@@ -615,6 +615,19 @@ fn cosmic_theme_for_font(theme: ThemeId, choice: FontChoice) -> cosmic::Theme {
         built.font = cosmic::cosmic_theme::FontConfig::new("Tok Mono");
         built.mono_font = cosmic::cosmic_theme::FontConfig::new("Tok Mono");
     }
+    // Corner roundness (Erin, 2026-12-17: step away from
+    // the pill/capsule look): libcosmic defaults are
+    // capsule (radius_xl 160, radius_m 16); ours are
+    // xs 2 / s 4 / m 4 / l 6 / xl 4, so standard buttons,
+    // toolbox items and dialogs are ~4px, not pills.
+    built.corner_radii = cosmic::cosmic_theme::CornerRadii {
+        radius_0: [0.0; 4],
+        radius_xs: [2.0; 4],
+        radius_s: [4.0; 4],
+        radius_m: [4.0; 4],
+        radius_l: [6.0; 4],
+        radius_xl: [4.0; 4],
+    };
     let hover = palette_srgba(palette.hover);
     built.button.hover = hover;
     built.text_button.hover = hover;
@@ -675,8 +688,35 @@ impl WorkspaceTab {
     pub fn is_designer(&self) -> bool {
         matches!(self, WorkspaceTab::Form(_) | WorkspaceTab::Flex)
     }
+    /// The designer right pane (Toolbox|Properties tabs)
+    /// shows only on designer tabs; a `.class`/file tab is
+    /// full-width code with no right pane (Erin,
+    /// 2026-12-17: "under code the toolbox goes away").
     pub fn toolbox_visible(&self) -> bool {
         self.is_designer()
+    }
+}
+
+/// Which tab the designer right pane shows (Erin,
+/// 2026-12-17, Gambas photo): Toolbox and Properties live
+/// in the SAME pane, tabs on the right side only — canvas
+/// centre, nothing designer-related on the left of it.
+/// Selecting a control keeps the current tab; F4/F6 (and
+/// the tabs themselves) switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightPaneTab {
+    Toolbox,
+    Properties,
+    Links,
+}
+
+impl RightPaneTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            RightPaneTab::Toolbox => "Toolbox",
+            RightPaneTab::Properties => "Properties",
+            RightPaneTab::Links => "Links",
+        }
     }
 }
 
@@ -1893,6 +1933,12 @@ pub enum Message {
     // closing it never quits the IDE. Picking a tool arms
     // placement in the designer and closes this window.
     OpenAllTools,
+    /// Switch the designer right pane's Toolbox|Properties
+    /// tab (Erin, 2026-12-17).
+    RightPaneTabSelected(RightPaneTab),
+    /// Links tab handler row: jump to the handler in
+    /// `.class`, creating its stub first when unlinked.
+    LinkHandlerClicked(String, String),
     ToolboxCategorySelected(Option<String>),
     OpenFormClass(PathBuf),
     AllToolsWindowOpened(window::Id),
@@ -5912,6 +5958,10 @@ pub struct App {
     all_tools_show_unsupported: bool,
     designer_form_tabs: Vec<PathBuf>,
     active_tab: WorkspaceTab,
+    /// Designer right-pane tab (Toolbox|Properties, Erin
+    /// 2026-12-17). Selection never changes it; F4/F6 and
+    /// the tab buttons do.
+    right_pane_tab: RightPaneTab,
     toolbox_category: Option<String>,
     designer_active: DesignerActive,
     /// The designer "+" add menu (New window form / New
@@ -6227,6 +6277,14 @@ pub struct App {
     settings_overwrite_armed: bool,
     /// Last save result shown inside the dialog.
     settings_notice: Option<String>,
+    /// Window state (Erin, 2026-12-17): saved geometry
+    /// restored once on the main window's Opened event;
+    /// resize/move/maximize changes mark it dirty and
+    /// Poll persists after a quiet 600 ms (never a file
+    /// write per configure event).
+    window_restored: bool,
+    window_state_dirty_since: Option<Instant>,
+    last_maximized: bool,
     show_settings_dialog: bool,
     /// New-key entry; empty means "keep the stored key".
     settings_key_input: String,
@@ -7352,6 +7410,92 @@ impl App {
                 self.settings_notice = Some(note.clone());
                 self.log(format!("Settings: {note}"));
             }
+        }
+    }
+
+    /// Restore saved window state on the main window's
+    /// first Opened event (Erin, 2026-12-17): maximized
+    /// first time / when closed maximized; otherwise the
+    /// remembered size + position. Position is
+    /// best-effort: Wayland compositors ignore client
+    /// placement (xdg-shell has no set-position), X11
+    /// honours move_to.
+    fn restore_window_state(&mut self, id: window::Id) -> Task<Message> {
+        if self.window_restored {
+            return Task::none();
+        }
+        self.window_restored = true;
+        let state = self.settings.window;
+        self.last_maximized = state.maximized;
+        if state.maximized {
+            return cosmic::iced::window::maximize(id, true);
+        }
+        let mut tasks: Vec<Task<Message>> = Vec::new();
+        if let (Some(w), Some(h)) = (state.width, state.height) {
+            tasks.push(cosmic::iced::window::resize(
+                id,
+                Size::new(w as f32, h as f32),
+            ));
+        }
+        if let (Some(x), Some(y)) = (state.x, state.y) {
+            tasks.push(cosmic::iced::window::move_to(
+                id,
+                Point::new(x as f32, y as f32),
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Record un-maximized geometry from resize/move
+    /// events; persisted debounced by Poll. Maximized
+    /// geometry is never recorded over the remembered
+    /// restore size/position.
+    fn note_window_geometry(&mut self, size: Option<Size>, pos: Option<Point>) {
+        if self.core.window.is_maximized || !self.window_restored {
+            return;
+        }
+        let mut changed = false;
+        if let Some(size) = size {
+            let (w, h) = (size.width.round() as u32, size.height.round() as u32);
+            if self.settings.window.width != Some(w) || self.settings.window.height != Some(h) {
+                self.settings.window.width = Some(w);
+                self.settings.window.height = Some(h);
+                changed = true;
+            }
+        }
+        if let Some(pos) = pos {
+            let (x, y) = (pos.x.round() as i32, pos.y.round() as i32);
+            if self.settings.window.x != Some(x) || self.settings.window.y != Some(y) {
+                self.settings.window.x = Some(x);
+                self.settings.window.y = Some(y);
+                changed = true;
+            }
+        }
+        if changed {
+            self.window_state_dirty_since = Some(Instant::now());
+        }
+    }
+
+    /// Poll tick: maximized flips (libcosmic tracks
+    /// core.window.is_maximized; winit has no maximize
+    /// event) and debounced geometry persist.
+    fn poll_window_state(&mut self) {
+        if !self.window_restored {
+            return;
+        }
+        let maximized = self.core.window.is_maximized;
+        if maximized != self.last_maximized {
+            self.last_maximized = maximized;
+            self.settings.window.maximized = maximized;
+            self.window_state_dirty_since = Some(Instant::now());
+        }
+        if self
+            .window_state_dirty_since
+            .is_some_and(|since| since.elapsed() >= Duration::from_millis(600))
+        {
+            self.window_state_dirty_since = None;
+            self.settings.window.normalize();
+            self.persist_settings_change();
         }
     }
 
@@ -9217,6 +9361,52 @@ impl App {
         }
     }
 
+    /// Designer right pane visible at all: designer tab
+    /// active. The Links tab is always available there;
+    /// Toolbox/Properties tabs can be disabled in
+    /// Settings/View individually. Code tabs never show it.
+    fn right_pane_visible(&self) -> bool {
+        self.active_tab.toolbox_visible()
+    }
+
+    /// The right-pane tab actually shown: the chosen tab,
+    /// unless Settings/View disabled it, in which case the
+    /// other tab (the pane itself hides only when both are
+    /// disabled).
+    fn effective_right_pane_tab(&self) -> RightPaneTab {
+        match self.right_pane_tab {
+            RightPaneTab::Properties if !self.settings.show_properties => {
+                if self.settings.show_toolbox {
+                    RightPaneTab::Toolbox
+                } else {
+                    RightPaneTab::Links
+                }
+            }
+            RightPaneTab::Toolbox if !self.settings.show_toolbox => {
+                if self.settings.show_properties {
+                    RightPaneTab::Properties
+                } else {
+                    RightPaneTab::Links
+                }
+            }
+            tab => tab,
+        }
+    }
+
+    /// Show a right-pane tab (F4 Properties / F6 Toolbox,
+    /// tab buttons, context-menu Properties, All Tools):
+    /// switches the tab and re-enables it if Settings/View
+    /// had it off, so the shortcut never lands on a hidden
+    /// pane. Selecting a control does NOT call this.
+    fn show_right_pane_tab(&mut self, tab: RightPaneTab) {
+        self.right_pane_tab = tab;
+        match tab {
+            RightPaneTab::Toolbox => self.settings.show_toolbox = true,
+            RightPaneTab::Properties => self.settings.show_properties = true,
+            RightPaneTab::Links => {}
+        }
+    }
+
     fn show_designer_pane(&mut self) {
         self.sidebar = Sidebar::Explorer;
         self.explorer_collapsed = false;
@@ -9416,8 +9606,10 @@ impl App {
     /// full grouped list shows; raising keeps the filter
     /// the user was typing. The search box takes focus.
     fn ensure_all_tools_window(&mut self) -> Task<Message> {
-        // Integrated toolbox: show the designer pane and
-        // focus its search; no All Tools window.
+        // Integrated toolbox: show the designer pane on
+        // its right-pane Toolbox tab and focus search; no
+        // All Tools window.
+        self.show_right_pane_tab(RightPaneTab::Toolbox);
         self.open_designer_tab();
         cosmic::iced::widget::operation::focus(WidgetId::new(ALL_TOOLS_SEARCH_ID))
     }
@@ -10661,18 +10853,15 @@ impl App {
             keyboard::Key::Named(keyboard::key::Named::Escape) if in_all_tools => {
                 return self.update(Message::AllToolsCloseRequested);
             }
-            // Tier 1 designer shortcuts: F4 Properties panel,
-            // F6 Toolbox panel (same Settings fields as the
-            // View menu), F12 form <-> code switch.
+            // Designer shortcuts: F4 Properties tab, F6
+            // Toolbox tab of the right pane (Erin,
+            // 2026-12-17 — switch tabs, never hide the pane
+            // from under the user), F12 form <-> code.
             keyboard::Key::Named(keyboard::key::Named::F4) if in_designer => {
-                return self.update(Message::SettingsShowPropertiesToggled(
-                    !self.settings.show_properties,
-                ));
+                return self.update(Message::RightPaneTabSelected(RightPaneTab::Properties));
             }
             keyboard::Key::Named(keyboard::key::Named::F6) if in_designer => {
-                return self.update(Message::SettingsShowToolboxToggled(
-                    !self.settings.show_toolbox,
-                ));
+                return self.update(Message::RightPaneTabSelected(RightPaneTab::Toolbox));
             }
             // F12 is context-sensitive (Tier 2 Stage 8): in
             // the designer window it switches form -> code
@@ -14280,7 +14469,7 @@ impl App {
             cosmic::widget::button::Style {
                 background: background.map(|hex| cosmic::iced::Background::Color(hex_color(hex))),
                 text_color: Some(hex_color(text)),
-                border_radius: 7.0.into(),
+                border_radius: 4.0.into(),
                 ..Default::default()
             }
         };
@@ -14532,7 +14721,7 @@ impl App {
             cosmic::widget::button::Style {
                 background: bg.map(cosmic::iced::Background::Color),
                 text_color: Some(hex_color(palette.text)),
-                border_radius: 8.0.into(),
+                border_radius: 4.0.into(),
                 border_width: width,
                 border_color: hex_color(border),
                 ..Default::default()
@@ -15064,6 +15253,7 @@ impl Application for App {
             designer_window_width: 1100.0,
             designer_form_tabs: Vec::new(),
             active_tab: WorkspaceTab::Flex,
+            right_pane_tab: RightPaneTab::Toolbox,
             toolbox_category: None,
             designer_active: DesignerActive::Flex,
             designer_add_menu_open: false,
@@ -15180,6 +15370,9 @@ impl Application for App {
             settings_error: None,
             settings_overwrite_armed: false,
             settings_notice: None,
+            window_restored: false,
+            window_state_dirty_since: None,
+            last_maximized: false,
             show_settings_dialog: false,
             settings_key_input: String::new(),
             settings_key_visible: false,
@@ -15611,6 +15804,7 @@ impl Application for App {
         }
         match message {
             Message::Poll => {
+                self.poll_window_state();
                 // Debounced flex codegen: write the form to disk
                 // once the user has been quiet for 150 ms.
                 if self
@@ -15734,18 +15928,45 @@ impl Application for App {
                 // designer_view) — tracked width only feeds
                 // tab-fit budgets, so a stale/missing Resized
                 // after un-maximise cannot corrupt layout.
-                let win_size = match *ev {
-                    cosmic::iced::Event::Window(window::Event::Resized(size)) => Some(size),
-                    cosmic::iced::Event::Window(window::Event::Opened { size, .. }) => Some(size),
-                    _ => None,
-                };
-                if let Some(size) = win_size {
-                    if Some(id) == self.designer_window {
-                        self.designer_window_width = size.width;
-                    } else {
+                // Window state (Erin, 2026-12-17): restore
+                // once on Opened, remember un-maximized
+                // size/position on Resized/Moved, persist
+                // immediately on close (Poll debounce is
+                // the backstop). Wayland may never send
+                // Moved / a position — then only size +
+                // maximized are remembered, honestly.
+                match *ev {
+                    cosmic::iced::Event::Window(window::Event::Opened { position, size }) => {
                         self.main_window_width = size.width;
+                        let task = self.restore_window_state(id);
+                        if !self.settings.window.maximized {
+                            self.note_window_geometry(Some(size), position);
+                        }
+                        return task;
                     }
-                    return Task::none();
+                    cosmic::iced::Event::Window(window::Event::Resized(size)) => {
+                        if Some(id) == self.designer_window {
+                            self.designer_window_width = size.width;
+                        } else {
+                            self.main_window_width = size.width;
+                            self.note_window_geometry(Some(size), None);
+                        }
+                        return Task::none();
+                    }
+                    cosmic::iced::Event::Window(window::Event::Moved(pos)) => {
+                        if Some(id) != self.designer_window {
+                            self.note_window_geometry(None, Some(pos));
+                        }
+                        return Task::none();
+                    }
+                    cosmic::iced::Event::Window(window::Event::CloseRequested)
+                        if self.window_state_dirty_since.is_some() =>
+                    {
+                        self.window_state_dirty_since = None;
+                        self.settings.window.maximized = self.core.window.is_maximized;
+                        self.persist_settings_change();
+                    }
+                    _ => {}
                 }
                 if let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
@@ -16490,11 +16711,17 @@ impl Application for App {
             }
             Message::SettingsShowToolboxToggled(v) => {
                 self.settings.show_toolbox = v;
+                if v {
+                    self.right_pane_tab = RightPaneTab::Toolbox;
+                }
                 self.persist_settings_change();
                 Task::none()
             }
             Message::SettingsShowPropertiesToggled(v) => {
                 self.settings.show_properties = v;
+                if v {
+                    self.right_pane_tab = RightPaneTab::Properties;
+                }
                 self.persist_settings_change();
                 Task::none()
             }
@@ -16988,6 +17215,14 @@ impl Application for App {
             // search, pick-to-arm, close. Never duplicates,
             // never quits the IDE.
             Message::OpenAllTools => self.ensure_all_tools_window(),
+            Message::RightPaneTabSelected(tab) => {
+                self.show_right_pane_tab(tab);
+                Task::none()
+            }
+            Message::LinkHandlerClicked(control_id, event) => {
+                self.open_event_stub_for(&control_id, &event);
+                Task::none()
+            }
             Message::ToolboxCategorySelected(category) => {
                 self.toolbox_category = category;
                 Task::none()
@@ -18554,16 +18789,15 @@ impl Application for App {
                             CtxAction::EmbedIn(parent) => self.designer_set_parent(Some(parent)),
                             CtxAction::Unembed => self.designer_set_parent(None),
                             CtxAction::Properties => {
-                                self.settings.show_properties = true;
+                                self.show_right_pane_tab(RightPaneTab::Properties);
                                 match self.selected_control() {
                                     Some(c) => self.log(format!(
-                                        "Properties: {} ({}) — panel on the right.",
+                                        "Properties: {} ({}) — right-pane Properties tab.",
                                         c.name,
                                         c.kind.label()
                                     )),
-                                    None => self.log(
-                                        "Properties panel shown — click a control to edit it.",
-                                    ),
+                                    None => self
+                                        .log("Properties tab shown — click a control to edit it."),
                                 }
                             }
                             CtxAction::SelectAll => {
@@ -20415,7 +20649,7 @@ impl Application for App {
                     )
                     .padding([1, 5])
                     .class(cosmic::theme::Container::custom(move |_theme| {
-                        surface_style(palette, palette.accent, 9.0, false)
+                        surface_style(palette, palette.accent, 4.0, false)
                     }))
                     .into(),
                 );
@@ -20428,7 +20662,7 @@ impl Application for App {
             .width(Length::Fill)
             .class(cosmic::theme::Container::custom(move |_theme| {
                 if active {
-                    tint_style(palette, palette.accent, 0.18, 10.0)
+                    tint_style(palette, palette.accent, 0.18, 4.0)
                 } else {
                     cosmic::iced::widget::container::Style::default()
                 }
@@ -20823,12 +21057,12 @@ impl App {
             Message::SettingsGridSnapToggled,
         ));
         items.push(toggle_row(
-            "Designer Toolbox column",
+            "Designer Toolbox tab (right pane)",
             settings.show_toolbox,
             Message::SettingsShowToolboxToggled,
         ));
         items.push(toggle_row(
-            "Designer Properties column",
+            "Designer Properties tab (right pane)",
             settings.show_properties,
             Message::SettingsShowPropertiesToggled,
         ));
@@ -21804,7 +22038,7 @@ impl App {
         )
         .padding([4, 9])
         .class(cosmic::theme::Container::custom(move |_theme| {
-            tint_style(palette, bg, alpha, 20.0)
+            tint_style(palette, bg, alpha, 4.0)
         }))
         .into()
     }
@@ -21823,7 +22057,8 @@ impl App {
     /// (Terminal/Tasks/Breakpoints/…) and designer
     /// under-canvas rows (Delete/…/Generate, Z-order,
     /// Grid snap/Undo/Redo/Fit) — compact, squarer
-    /// corners (6px radius), menu-like, not big round
+    /// corners (4px radius, Erin 2026-12-17: no pill/
+    /// capsule look), menu-like, not big round
     /// pills. Active/toggled gets raised fill + blue
     /// outline; `None` message renders disabled
     /// (Undo/Redo with empty history).
@@ -21883,7 +22118,7 @@ impl App {
                         cosmic::iced::Color::TRANSPARENT
                     },
                     width: if active || !grey_unselected { 1.5 } else { 1.0 },
-                    radius: 6.0.into(),
+                    radius: 4.0.into(),
                 },
                 ..Default::default()
             }
@@ -21917,7 +22152,7 @@ impl App {
             cosmic::widget::button::Style {
                 background: background.map(|hex| cosmic::iced::Background::Color(hex_color(hex))),
                 text_color: Some(hex_color(text)),
-                border_radius: 6.0.into(),
+                border_radius: 4.0.into(),
                 ..Default::default()
             }
         };
@@ -21964,7 +22199,7 @@ impl App {
                         cosmic::iced::Color::TRANSPARENT
                     },
                     width: 1.5,
-                    radius: 6.0.into(),
+                    radius: 4.0.into(),
                 },
                 ..Default::default()
             }
@@ -21975,7 +22210,7 @@ impl App {
     /// The pill container both tab rows sit in (designer
     /// title bar, code tab strip)
     /// (mockup `.tabs-wrap`/`.dtabs-wrap`): `surface_alt`
-    /// fill, 1px border, radius 9, padding 3, tabs then the
+    /// fill, 1px border, radius 6, padding 3, tabs then the
     /// "+" add button — the "+" is immediately after the
     /// last tab when all tabs fit, and stays reachable at
     /// the end of the visible row when they overflow.
@@ -22002,7 +22237,7 @@ impl App {
                     background: background
                         .map(|hex| cosmic::iced::Background::Color(hex_color(hex))),
                     text_color: Some(hex_color(text)),
-                    border_radius: 6.0.into(),
+                    border_radius: 4.0.into(),
                     ..Default::default()
                 }
             };
@@ -22091,7 +22326,7 @@ impl App {
             .padding(3)
             .width(Length::Shrink)
             .class(cosmic::theme::Container::custom(move |_theme| {
-                surface_style(palette, palette.surface_alt, 9.0, true)
+                surface_style(palette, palette.surface_alt, 6.0, true)
             }))
             .into()
     }
@@ -22115,7 +22350,7 @@ impl App {
             cosmic::widget::button::Style {
                 background: background.map(|hex| cosmic::iced::Background::Color(hex_color(hex))),
                 text_color: Some(hex_color(text)),
-                border_radius: 6.0.into(),
+                border_radius: 4.0.into(),
                 ..Default::default()
             }
         };
@@ -26109,77 +26344,109 @@ impl App {
             .into()
     }
 
-    /// Designer body row [Toolbox | centre | Properties],
-    /// built inside a `responsive` so `layout_width` is the
-    /// width the layout actually allocated this frame.
+    /// Designer body row [canvas centre | right pane]
+    /// (Erin, 2026-12-17, Gambas photo): Toolbox and
+    /// Properties are tabs in the SAME pane, on the right
+    /// side only — nothing designer-related left of the
+    /// canvas (Explorer is the main window's, unchanged).
+    /// Fixed right pane + Fill centre, one construction in
+    /// view() (the responsive-body perf backout stands).
     fn designer_body(&self) -> Element<'_, Message> {
         let flex_active = self.designer_active == DesignerActive::Flex;
-        let (left_width, right_width) = (SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
-        // PERF BACKOUT (Erin, 2026-12-16: "fine before this
-        // fix", then freezing/slow): the responsive body
-        // (26d257c) rebuilt the ENTIRE designer body —
-        // Toolbox, canvas, Properties — inside layout(),
-        // because iced Responsive::layout calls its view
-        // closure every layout pass and defers diff. With
-        // the 100 ms Poll rebuilding both windows' views,
-        // that doubled designer construction and broke
-        // widget-state diffing during resize. Back to the
-        // known-good shape: Fixed sides + Fill centre, one
-        // construction in view(), layout does arithmetic.
-        // Spill re-approach only with on-box proof (debug
-        // bounds logging below), not stacked fixes.
-
-        // Body: [toolbox | canvas | properties] in absolute mode,
-        // [schema picker | flex canvas | flex inspector] in Flex.
-        let (left, centre, right): (
-            Element<'_, Message>,
-            Element<'_, Message>,
-            Element<'_, Message>,
-        ) = if flex_active {
-            (
-                self.flex_left_view(left_width),
-                widget::container(flex_design_view(
-                    &self.flex_schema,
-                    &self.flex_source_label(),
-                    self.flex_preview,
-                    &self.flex_preview_state,
-                    self.flex_viewport,
-                    self.flex_selected.as_deref(),
-                    self.palette(),
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-                widget::container(if self.flex_preview {
-                    flex_preview_inspector_view(&self.flex_preview_state)
-                } else {
-                    flex_inspector_view(&self.flex_schema, self.flex_selected.as_deref())
-                })
-                .width(Length::Fixed(right_width))
-                .height(Length::Fill)
-                .into(),
-            )
+        let centre: Element<'_, Message> = if flex_active {
+            widget::container(flex_design_view(
+                &self.flex_schema,
+                &self.flex_source_label(),
+                self.flex_preview,
+                &self.flex_preview_state,
+                self.flex_viewport,
+                self.flex_selected.as_deref(),
+                self.palette(),
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
         } else {
-            (
-                self.toolbox_view(left_width),
-                self.design_view(),
-                self.properties_view(right_width),
-            )
+            self.design_view()
         };
-        // View menu / Settings panel toggles: Toolbox and
-        // Properties columns hide independently; canvas takes
-        // the freed width.
-        let mut body_items: Vec<Element<'_, Message>> = Vec::new();
-        if self.settings.show_toolbox {
-            body_items.push(left);
-        }
-        body_items.push(centre);
-        if self.settings.show_properties {
-            body_items.push(right);
+        // Settings/View can hide the whole right pane
+        // (both tabs off); canvas takes the freed width.
+        // Code tabs never reach here — `view` shows the
+        // full-width editor instead, right pane gone.
+        let mut body_items: Vec<Element<'_, Message>> = vec![centre];
+        if self.right_pane_visible() {
+            body_items.push(self.right_pane_view(SIDE_RIGHT_WIDTH));
         }
         widget::row(body_items)
             .spacing(0)
             .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// The designer right pane: Toolbox|Properties tabs
+    /// (content-sized, blue outline on the selected tab,
+    /// greyed non-active — identity state rule) over the
+    /// active tab's content. Toolbox tab = integrated
+    /// search/categories/grid/tooltips/toolkit filter
+    /// (Flex: the schema picker, its toolbox equivalent);
+    /// Properties tab = properties/events/hierarchy
+    /// (Flex: the inspector). A tab disabled in
+    /// Settings/View is not shown; F4/F6 re-enable +
+    /// switch. Selecting a control never switches tabs.
+    fn right_pane_view(&self, width: f32) -> Element<'_, Message> {
+        let palette = self.palette();
+        let flex_active = self.designer_active == DesignerActive::Flex;
+        let active = self.effective_right_pane_tab();
+        let mut tabs: Vec<Element<'_, Message>> = Vec::new();
+        for tab in [
+            RightPaneTab::Toolbox,
+            RightPaneTab::Properties,
+            RightPaneTab::Links,
+        ] {
+            let enabled = match tab {
+                RightPaneTab::Toolbox => self.settings.show_toolbox,
+                RightPaneTab::Properties => self.settings.show_properties,
+                RightPaneTab::Links => true,
+            };
+            if enabled {
+                tabs.push(self.pill_tab(
+                    vec![nowrap_text(tab.label().to_string()).into()],
+                    active == tab,
+                    Message::RightPaneTabSelected(tab),
+                    None,
+                ));
+            }
+        }
+        let tab_row = widget::container(
+            widget::row(tabs)
+                .spacing(4)
+                .align_y(cosmic::iced::Alignment::Center)
+                .width(Length::Shrink),
+        )
+        .padding([8, 8, 4, 8])
+        .width(Length::Fixed(width))
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 0.0, false)
+        }));
+        let content: Element<'_, Message> = match (active, flex_active) {
+            (RightPaneTab::Toolbox, true) => self.flex_left_view(width),
+            (RightPaneTab::Toolbox, false) => self.toolbox_view(width),
+            (RightPaneTab::Properties, true) => widget::container(if self.flex_preview {
+                flex_preview_inspector_view(&self.flex_preview_state)
+            } else {
+                flex_inspector_view(&self.flex_schema, self.flex_selected.as_deref())
+            })
+            .width(Length::Fixed(width))
+            .height(Length::Fill)
+            .into(),
+            (RightPaneTab::Properties, false) => self.properties_view(width),
+            (RightPaneTab::Links, _) => self.links_view(width),
+        };
+        widget::column(vec![tab_row.into(), content])
+            .spacing(0)
+            .padding(0)
+            .width(Length::Fixed(width))
             .height(Length::Fill)
             .into()
     }
@@ -26191,7 +26458,7 @@ impl App {
     /// -> un-maximise cannot overlap the panels.
     fn designer_pane_view(&self) -> Element<'_, Message> {
         let flex_active = self.designer_active == DesignerActive::Flex;
-        let (left_width, right_width) = (SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
+        let right_width = SIDE_RIGHT_WIDTH;
         let body = self.designer_body();
         // Designer status bar: control count + sync state.
         let (count_label, sync_label) = if flex_active {
@@ -26317,19 +26584,12 @@ impl App {
             }
             widget::row(items).spacing(16)
         });
-        // Status bar in three sections matching the body
-        // columns above it — count under the Toolbox,
-        // group centred under the canvas, sync under
-        // Properties — so the group's centre is the
-        // canvas column's centre at any window size.
-        // Hidden panels collapse their section to zero,
-        // exactly as the body row above does.
-        let left_section = if self.settings.show_toolbox {
-            left_width
-        } else {
-            0.0
-        };
-        let right_section = if self.settings.show_properties {
+        // Status bar matching the body columns above it
+        // (Erin, 2026-12-17 right-pane shape): group
+        // centred under the canvas, sync under the right
+        // pane, count overlaid at the canvas's left edge
+        // so it cannot throw the group's centre off.
+        let right_section = if self.right_pane_visible() {
             right_width
         } else {
             0.0
@@ -26340,21 +26600,28 @@ impl App {
             hex_color(self.palette().diff_add)
         };
         let status = widget::container(
-            widget::row(vec![
+            cosmic::iced::widget::stack(vec![
+                widget::row(vec![
+                    widget::container(group).width(Length::Fill).into(),
+                    widget::container(
+                        nowrap_text(sync_label).class(cosmic::theme::Text::Color(sync_colour)),
+                    )
+                    .padding([0, 6, 0, 0])
+                    .width(Length::Fixed(right_section))
+                    .align_x(cosmic::iced::alignment::Horizontal::Right)
+                    .into(),
+                ])
+                .align_y(cosmic::iced::Alignment::Center)
+                .into(),
                 widget::container(nowrap_text(count_label))
                     .padding([0, 0, 0, 6])
-                    .width(Length::Fixed(left_section))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(cosmic::iced::alignment::Horizontal::Left)
+                    .align_y(cosmic::iced::alignment::Vertical::Center)
                     .into(),
-                widget::container(group).width(Length::Fill).into(),
-                widget::container(
-                    nowrap_text(sync_label).class(cosmic::theme::Text::Color(sync_colour)),
-                )
-                .padding([0, 6, 0, 0])
-                .width(Length::Fixed(right_section))
-                .align_x(cosmic::iced::alignment::Horizontal::Right)
-                .into(),
             ])
-            .align_y(cosmic::iced::Alignment::Center),
+            .width(Length::Fill),
         )
         .padding([6, 0])
         .width(Length::Fill)
@@ -26502,10 +26769,6 @@ impl App {
             self.all_tools_show_unsupported,
         );
         let mut items: Vec<Element<'_, Message>> = vec![
-            widget::container(self.caps_head("Toolbox"))
-                .padding([10, 10, 4, 10])
-                .width(Length::Fill)
-                .into(),
             widget::text(format!(
                 "{} tools — just this toolkit's, to lessen the mess.",
                 toolkit.badge_label()
@@ -26606,7 +26869,7 @@ impl App {
                             widget::tooltip(
                                 button,
                                 widget::text(kind.description()).size(12),
-                                widget::tooltip::Position::Right,
+                                widget::tooltip::Position::Left,
                             )
                             .into(),
                         );
@@ -26630,7 +26893,7 @@ impl App {
                                     toolkit.badge_label()
                                 ))
                                 .size(12),
-                                widget::tooltip::Position::Right,
+                                widget::tooltip::Position::Left,
                             )
                             .into(),
                         );
@@ -28184,13 +28447,174 @@ impl App {
     /// panel edge is the separation. Absolute mode only; the
     /// flex inspector (`flex_inspector_view`) is hosted directly
     /// by `designer_view`.
+    /// Source text handlers are scanned in: the form's
+    /// `.class` file plus `src/main.rs` (old projects),
+    /// editor buffer winning for whichever is open.
+    fn class_source(&self) -> String {
+        let mut out = String::new();
+        if let Some(project) = &self.project {
+            let form_path = self
+                .form_path
+                .clone()
+                .unwrap_or_else(|| project.path.join("forms/FMain.form.json"));
+            for candidate in [
+                form_class::class_path(&project.path, &form_path),
+                project.main_rs_path(),
+            ] {
+                if self.editor_path.as_deref() == Some(candidate.as_path()) {
+                    out.push_str(&self.editor.text());
+                } else if let Ok(text) = fs::read_to_string(&candidate) {
+                    out.push_str(&text);
+                }
+                out.push('\n');
+            }
+        } else {
+            out = self.editor.text();
+        }
+        out
+    }
+
+    /// Links tab (Erin, 2026-12-17): control -> event ->
+    /// handler graph/list derived from the form model +
+    /// `.class` scan (`rustide_core::links`), no stored
+    /// format. Click a control node to select it; click a
+    /// handler to jump to it in `.class`; unlinked events
+    /// are dashed ⚠ rows — clicking creates the stub and
+    /// jumps. Touched controls (statically obvious
+    /// mentions in the handler body) are chips that
+    /// select that control.
+    fn links_view(&self, width: f32) -> Element<'_, Message> {
+        let palette = self.palette();
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        if self.designer_active == DesignerActive::Flex {
+            items.push(
+                widget::text(
+                    "Links are for .form controls — switch to a form tab to see its control -> event -> handler links.",
+                )
+                .size(12)
+                .into(),
+            );
+        } else if let Some(form) = &self.form {
+            let links = rustide_core::links::derive_links(form, &self.class_source());
+            let linked = links.iter().filter(|l| l.linked).count();
+            items.push(
+                widget::text(format!(
+                    "{} linked · {} unlinked — click a ⚠ row to create its handler stub in .class.",
+                    linked,
+                    links.len() - linked
+                ))
+                .size(11)
+                .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                .into(),
+            );
+            let mut current: Option<&str> = None;
+            for link in &links {
+                if current != Some(link.control_id.as_str()) {
+                    current = Some(link.control_id.as_str());
+                    let selected =
+                        self.selected_control.as_deref() == Some(link.control_id.as_str());
+                    items.push(
+                        widget::button::custom(
+                            nowrap_text(format!("▣ {}", link.control_name)).size(13),
+                        )
+                        .class(if selected {
+                            cosmic::theme::Button::Suggested
+                        } else {
+                            cosmic::theme::Button::Standard
+                        })
+                        .padding([4, 8])
+                        .width(Length::Fill)
+                        .on_press(Message::CanvasSelect(Some(link.control_id.clone())))
+                        .into(),
+                    );
+                }
+                // Handler row: solid ✓ when linked, dashed
+                // ┄ ⚠ when not (iced borders have no dash
+                // style, so the dash rides in the label and
+                // the row keeps the greyed non-active look).
+                let label = if link.linked {
+                    format!("{} → {}() ✓", link.event, link.handler)
+                } else {
+                    format!("┄ {} → {}() ⚠", link.event, link.handler)
+                };
+                items.push(
+                    widget::container(
+                        widget::button::custom(nowrap_text(label).size(12))
+                            .class(cosmic::theme::Button::Text)
+                            .padding([3, 6])
+                            .width(Length::Fill)
+                            .on_press(Message::LinkHandlerClicked(
+                                link.control_id.clone(),
+                                link.event.clone(),
+                            )),
+                    )
+                    .padding([0, 0, 0, 14])
+                    .width(Length::Fill)
+                    .into(),
+                );
+                if !link.touched.is_empty() {
+                    let mut chips: Vec<Element<'_, Message>> = vec![widget::text("↳ touches:")
+                        .size(11)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
+                        .into()];
+                    for (id, name) in &link.touched {
+                        chips.push(
+                            widget::button::custom(nowrap_text(name.clone()).size(11))
+                                .class(cosmic::theme::Button::Standard)
+                                .padding([2, 6])
+                                .on_press(Message::CanvasSelect(Some(id.clone())))
+                                .into(),
+                        );
+                    }
+                    items.push(
+                        widget::container(
+                            widget::row(chips)
+                                .spacing(4)
+                                .align_y(cosmic::iced::Alignment::Center),
+                        )
+                        .padding([0, 0, 2, 28])
+                        .width(Length::Fill)
+                        .into(),
+                    );
+                }
+            }
+            if form.controls.is_empty() {
+                items.push(
+                    widget::text("No controls yet — place one from the Toolbox tab.")
+                        .size(12)
+                        .into(),
+                );
+            }
+        } else {
+            items.push(
+                widget::text("No form open — open a .form tab to see its links.")
+                    .size(12)
+                    .into(),
+            );
+        }
+        widget::container(
+            widget::scrollable(
+                widget::column(items)
+                    .spacing(4)
+                    .padding([4, 8, 10, 8])
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .width(Length::Fill),
+        )
+        .width(Length::Fixed(width))
+        .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.surface, 0.0, false)
+        }))
+        .into()
+    }
+
     fn properties_view(&self, width: f32) -> Element<'_, Message> {
         let palette = self.palette();
-        let mut items: Vec<Element<'_, Message>> =
-            vec![widget::container(self.caps_head("Properties"))
-                .padding([12, 12, 6, 12])
-                .width(Length::Fill)
-                .into()];
+        // No "Properties" heading: the right-pane tab
+        // labels it (Erin, 2026-12-17).
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
         // Invalid-input reason (Tier 2): always visible at
         // the top of Properties, never a silent nothing.
         if let Some(notice) = &self.prop_notice {
@@ -30461,6 +30885,13 @@ mod tests {
                 "{} hover",
                 id.label()
             );
+            // No pill/capsule (Erin, 2026-12-17): ~4px.
+            let radii = theme.cosmic().corner_radii;
+            assert_eq!(radii.radius_xs, [2.0; 4], "{} xs", id.label());
+            assert_eq!(radii.radius_s, [4.0; 4], "{} s", id.label());
+            assert_eq!(radii.radius_m, [4.0; 4], "{} m", id.label());
+            assert_eq!(radii.radius_l, [6.0; 4], "{} l", id.label());
+            assert_eq!(radii.radius_xl, [4.0; 4], "{} xl", id.label());
             assert_eq!(
                 theme.cosmic().background(false).base,
                 palette_srgba(id.palette().background),
@@ -30856,6 +31287,7 @@ mod tests {
             designer_window_width: 1100.0,
             designer_form_tabs: Vec::new(),
             active_tab: WorkspaceTab::Flex,
+            right_pane_tab: RightPaneTab::Toolbox,
             toolbox_category: None,
             designer_active: DesignerActive::Flex,
             designer_add_menu_open: false,
@@ -30982,6 +31414,9 @@ mod tests {
             settings_error: None,
             settings_overwrite_armed: false,
             settings_notice: None,
+            window_restored: false,
+            window_state_dirty_since: None,
+            last_maximized: false,
             show_settings_dialog: false,
             settings_key_input: String::new(),
             settings_key_visible: false,
@@ -31278,6 +31713,98 @@ fn main() {}
         let _ = app.update(Message::ToolboxCategorySelected(Some("Basic".into())));
         assert_eq!(app.toolbox_category.as_deref(), Some("Basic"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn right_pane_tabs_toolbox_properties_right_side_only() {
+        // Erin, 2026-12-17 (Gambas photo): Toolbox and
+        // Properties in the same pane, tabs on the right
+        // side only; code pane hides the pane entirely;
+        // selecting a control keeps the current tab.
+        let mut app = test_app();
+        app.form = Some(sample_form());
+        app.designer_active = DesignerActive::Form(0);
+        app.active_tab = WorkspaceTab::Form(PathBuf::from("/tmp/forms/FMain.form.json"));
+        assert!(app.right_pane_visible());
+        assert_eq!(app.effective_right_pane_tab(), RightPaneTab::Toolbox);
+        // Tab switch + selection keeps the tab.
+        let _ = app.update(Message::RightPaneTabSelected(RightPaneTab::Properties));
+        assert_eq!(app.effective_right_pane_tab(), RightPaneTab::Properties);
+        let id = app.form.as_ref().unwrap().controls[0].id.clone();
+        let _ = app.update(Message::CanvasSelect(Some(id)));
+        assert_eq!(app.right_pane_tab, RightPaneTab::Properties);
+        let _ = app.update(Message::CanvasSelect(None));
+        assert_eq!(app.right_pane_tab, RightPaneTab::Properties);
+        // Code pane: right pane gone entirely.
+        app.active_tab = WorkspaceTab::Class(PathBuf::from("/tmp/src/f_main.rs"));
+        assert!(!app.right_pane_visible());
+        app.active_tab = WorkspaceTab::File(PathBuf::from("/tmp/src/main.rs"));
+        assert!(!app.right_pane_visible());
+        app.active_tab = WorkspaceTab::Form(PathBuf::from("/tmp/forms/FMain.form.json"));
+        assert!(app.right_pane_visible());
+        // Disabling the active tab falls back to the other;
+        // disabling both hides the pane; F4-style select
+        // re-enables + switches.
+        let _ = app.update(Message::SettingsShowPropertiesToggled(false));
+        assert_eq!(app.effective_right_pane_tab(), RightPaneTab::Toolbox);
+        assert!(app.right_pane_visible());
+        let _ = app.update(Message::SettingsShowToolboxToggled(false));
+        // Links tab is always there: pane stays, on Links.
+        assert!(app.right_pane_visible());
+        assert_eq!(app.effective_right_pane_tab(), RightPaneTab::Links);
+        let _ = app.update(Message::RightPaneTabSelected(RightPaneTab::Properties));
+        assert!(app.settings.show_properties);
+        assert!(app.right_pane_visible());
+        assert_eq!(app.effective_right_pane_tab(), RightPaneTab::Properties);
+        // Enabling via View/Settings switches to that tab.
+        let _ = app.update(Message::SettingsShowToolboxToggled(true));
+        assert_eq!(app.right_pane_tab, RightPaneTab::Toolbox);
+        // Links tab selectable like the others.
+        let _ = app.update(Message::RightPaneTabSelected(RightPaneTab::Links));
+        assert_eq!(app.effective_right_pane_tab(), RightPaneTab::Links);
+        assert_eq!(RightPaneTab::Links.label(), "Links");
+        // OpenAllTools lands on the Toolbox tab.
+        let _ = app.update(Message::RightPaneTabSelected(RightPaneTab::Properties));
+        let _ = app.update(Message::OpenAllTools);
+        assert_eq!(app.right_pane_tab, RightPaneTab::Toolbox);
+        assert!(app.active_tab.is_designer());
+    }
+
+    #[test]
+    fn window_state_restore_and_remember() {
+        // Erin, 2026-12-17: maximized first open, then
+        // remember position+size; closed maximized
+        // reopens maximized.
+        let mut app = test_app();
+        assert!(app.settings.window.maximized, "first open maximized");
+        // Geometry before restore is ignored (opening
+        // configure must not overwrite remembered size).
+        app.note_window_geometry(Some(Size::new(800.0, 600.0)), None);
+        assert_eq!(app.settings.window.width, None);
+        let _ = app.restore_window_state(window::Id::unique());
+        assert!(app.window_restored);
+        assert!(app.last_maximized);
+        // Un-maximized resize/move are remembered.
+        app.core.window.is_maximized = false;
+        app.note_window_geometry(
+            Some(Size::new(1440.0, 900.0)),
+            Some(Point::new(120.0, 80.0)),
+        );
+        assert_eq!(app.settings.window.width, Some(1440));
+        assert_eq!(app.settings.window.height, Some(900));
+        assert_eq!(app.settings.window.x, Some(120));
+        assert_eq!(app.settings.window.y, Some(80));
+        assert!(app.window_state_dirty_since.is_some());
+        // Maximized geometry never overwrites restore size.
+        app.core.window.is_maximized = true;
+        app.note_window_geometry(Some(Size::new(1920.0, 1080.0)), None);
+        assert_eq!(app.settings.window.width, Some(1440));
+        // Poll records the maximized flip for next open.
+        app.poll_window_state();
+        assert!(app.settings.window.maximized);
+        app.core.window.is_maximized = false;
+        app.poll_window_state();
+        assert!(!app.settings.window.maximized);
     }
 
     #[test]
@@ -32792,12 +33319,17 @@ fn main() {}
         app.editor_path = Some(PathBuf::from("/tmp/src/f_main.rs"));
         let id = window::Id::unique();
         let none = keyboard::Modifiers::empty();
+        // F4/F6 switch right-pane tabs (Erin, 2026-12-17),
+        // never hide the pane.
+        assert_eq!(app.right_pane_tab, RightPaneTab::Toolbox);
         let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::F4), none);
-        assert!(!app.settings.show_properties);
+        assert_eq!(app.right_pane_tab, RightPaneTab::Properties);
+        assert!(app.settings.show_properties && app.right_pane_visible());
         let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::F4), none);
-        assert!(app.settings.show_properties);
+        assert_eq!(app.right_pane_tab, RightPaneTab::Properties);
         let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::F6), none);
-        assert!(!app.settings.show_toolbox);
+        assert_eq!(app.right_pane_tab, RightPaneTab::Toolbox);
+        assert!(app.settings.show_toolbox && app.right_pane_visible());
         // F12 in the designer window -> code (main window
         // raised, designer stays open); F12 in main with no
         // file open -> back to the designer (raise, same
@@ -33688,6 +34220,20 @@ fn main() {}
 
     #[test]
     fn view_frames_never_leave_stateless_state_nodes() {
+        // The full view tree recurses deep enough to
+        // overflow the default 2 MiB test-thread stack
+        // intermittently (parallel runs, 2026-12-17);
+        // run the body on a big-stack thread.
+        if std::thread::current().name() != Some("view-frames-big-stack") {
+            std::thread::Builder::new()
+                .name("view-frames-big-stack".to_string())
+                .stack_size(64 * 1024 * 1024)
+                .spawn(view_frames_never_leave_stateless_state_nodes)
+                .expect("spawn big-stack test thread")
+                .join()
+                .expect("view_frames body panicked");
+            return;
+        }
         // Regression test for Joel's 2026-12-13 startup panic
         // ("Downcast on stateless state" in TextEditor layout):
         // cosmic's TextEditor wrapper duplicated CODE_EDITOR_ID
@@ -33868,6 +34414,18 @@ fn main() {}
         app.designer_add_menu_open = false;
         build_frame(&mut designer_tree, app.designer_pane_view());
         build_frame(&mut designer_tree, app.designer_pane_view());
+        // Right-pane Toolbox|Properties tab switches
+        // (Erin, 2026-12-17) on the same tree.
+        for tab in [
+            RightPaneTab::Properties,
+            RightPaneTab::Toolbox,
+            RightPaneTab::Properties,
+        ] {
+            app.right_pane_tab = tab;
+            build_frame(&mut designer_tree, app.designer_pane_view());
+            build_frame(&mut designer_tree, app.designer_pane_view());
+        }
+        app.right_pane_tab = RightPaneTab::Toolbox;
         // Main-window frames across designer open/close/
         // relaunch on one tree (Erin, 2026-12-15): the main
         // window is always the code window and the editor

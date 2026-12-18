@@ -77,6 +77,54 @@ fn default_tab_width() -> u16 {
     TAB_WIDTH_DEFAULT
 }
 
+/// Main-window state remembered between opens (Erin,
+/// 2026-12-17): open maximized the first time, then
+/// remember position + size; closed maximized reopens
+/// maximized. Position is best-effort — Wayland
+/// compositors do not let clients place windows, so
+/// x/y restore is honoured on X11 and ignored where the
+/// compositor decides placement.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowState {
+    /// Start maximized (default true: first open).
+    #[serde(default = "default_true")]
+    pub maximized: bool,
+    /// Last un-maximized position (logical px), if known.
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    /// Last un-maximized size (logical px), if known.
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            maximized: true,
+            x: None,
+            y: None,
+            width: None,
+            height: None,
+        }
+    }
+}
+
+impl WindowState {
+    /// Clamp hand-edited sizes into a sane range.
+    pub fn normalize(&mut self) {
+        if let Some(w) = self.width {
+            self.width = Some(w.clamp(640, 7680));
+        }
+        if let Some(h) = self.height {
+            self.height = Some(h.clamp(400, 4320));
+        }
+    }
+}
+
 /// All IDE settings, serialised as the root of
 /// `settings.ron`. Field order matters for old files only in
 /// that the original AI fields keep their names; new fields
@@ -155,6 +203,11 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub show_properties: bool,
 
+    /// Main-window position/size/maximized (Erin,
+    /// 2026-12-17). Default: maximized first open.
+    #[serde(default)]
+    pub window: WindowState,
+
     // --- DB manager ---
     /// Recently opened databases, newest first. These were
     /// session-only before there was a settings store.
@@ -184,6 +237,7 @@ impl Default for Settings {
             designer_grid_snap: false,
             show_toolbox: true,
             show_properties: true,
+            window: WindowState::default(),
             db_recents: Vec::new(),
         }
     }
@@ -211,6 +265,7 @@ impl Settings {
             }
         });
         self.db_recents.truncate(DB_RECENTS_CAP);
+        self.window.normalize();
     }
 
     /// Remember a database as most-recent (deduped, capped).
@@ -402,6 +457,51 @@ mod tests {
         fs::write(&path, "this is not ron (").unwrap();
         assert!(load_settings_from(&path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "this is not ron (");
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn window_state_defaults_maximized_and_round_trips() {
+        // First open: maximized, no remembered geometry.
+        let default = Settings::default();
+        assert!(default.window.maximized);
+        assert_eq!(default.window.x, None);
+        assert_eq!(default.window.width, None);
+        // Remembered un-maximized geometry round-trips.
+        let path = temp_settings_path("window-state");
+        let settings = Settings {
+            window: WindowState {
+                maximized: false,
+                x: Some(120),
+                y: Some(80),
+                width: Some(1440),
+                height: Some(900),
+            },
+            ..Settings::default()
+        };
+        save_settings_to(&path, &settings).unwrap();
+        assert_eq!(load_settings_from(&path).unwrap(), settings);
+        // Closed maximized reopens maximized.
+        let settings = Settings {
+            window: WindowState {
+                maximized: true,
+                ..settings.window
+            },
+            ..Settings::default()
+        };
+        save_settings_to(&path, &settings).unwrap();
+        let loaded = load_settings_from(&path).unwrap();
+        assert!(loaded.window.maximized);
+        assert_eq!(loaded.window.width, Some(1440));
+        // Hand-edited absurd sizes clamp on load.
+        let mut absurd = WindowState {
+            width: Some(10),
+            height: Some(99999),
+            ..WindowState::default()
+        };
+        absurd.normalize();
+        assert_eq!(absurd.width, Some(640));
+        assert_eq!(absurd.height, Some(4320));
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 

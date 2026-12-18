@@ -76,10 +76,10 @@ fn main() -> cosmic::iced::Result {
     // make it the default font unless Settings says
     // System. A load failure is visible on stderr and
     // in the Terminal log, with system fallback.
-    let choice =
+    let loaded_settings =
         rustide_core::settings::load_settings_from(&rustide_core::settings::settings_path())
-            .map(|s| s.font_choice)
             .unwrap_or_default();
+    let choice = loaded_settings.font_choice;
     app::set_font_choice(choice);
     let loaded = load_tok_mono();
     if !loaded {
@@ -88,7 +88,17 @@ fn main() -> cosmic::iced::Result {
         );
         app::set_font_choice(rustide_core::settings::FontChoice::System);
     }
-    let mut settings = cosmic::app::Settings::default().client_decorations(true);
+    // Window state (Erin, 2026-12-17): initial size from
+    // the remembered un-maximized geometry (maximized /
+    // position restore happens on the Opened event in
+    // app.rs — libcosmic app Settings carries size only).
+    let (win_w, win_h) = match (loaded_settings.window.width, loaded_settings.window.height) {
+        (Some(w), Some(h)) => (w as f32, h as f32),
+        _ => (1280.0, 800.0),
+    };
+    let mut settings = cosmic::app::Settings::default()
+        .client_decorations(true)
+        .size(cosmic::iced::Size::new(win_w, win_h));
     if loaded && choice == rustide_core::settings::FontChoice::TokMono {
         settings = settings.default_font(cosmic::iced::Font::with_name("Tok Mono"));
     }

@@ -21,6 +21,7 @@ pub mod i18n;
 pub mod icon;
 pub mod identity;
 pub mod layout;
+pub mod links;
 pub mod mcp;
 pub mod outline;
 pub mod package;

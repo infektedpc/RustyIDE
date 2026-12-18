@@ -88,7 +88,8 @@ identity colours:
   outline. **Hover**: vibrant. **Non-active**: greyed
   outline only.
 - **Focus**: vibrant-blue ring.
-- Radius **8px** on badges, cards, buttons. Spacing
+- Radius **4px** on badges, cards, buttons, tabs (Erin,
+  2026-12-17: step away from the pill/capsule look). Spacing
   scale **4 / 8 / 16px**. Nothing pill-round except the
   dot; nothing sharp-cornered except sunken wells (3px).
 

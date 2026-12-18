@@ -42,8 +42,10 @@ pub const TOK_UI_ON_HOVER: &str = "#161616";
 /// Text on the softer purple: dark grey (5.2:1).
 pub const TOK_UI_ON_PURPLE: &str = "#2E2E2E";
 
-/// Corner radius (px) for badges/cards/buttons.
-pub const TOK_UI_RADIUS: f32 = 8.0;
+/// Corner radius (px) for badges/cards/buttons/tabs.
+/// Erin, 2026-12-17: step away from the pill/capsule
+/// look — lessen corner roundness to ~4px.
+pub const TOK_UI_RADIUS: f32 = 4.0;
 /// Spacing scale (px): tight / base / roomy.
 pub const TOK_UI_SPACE: [f32; 3] = [4.0, 8.0, 16.0];
 
@@ -136,7 +138,7 @@ mod tests {
             assert!(hex.starts_with('#'));
             assert!(hex[1..].chars().all(|c| c.is_ascii_hexdigit()));
         }
-        assert_eq!(TOK_UI_RADIUS, 8.0);
+        assert_eq!(TOK_UI_RADIUS, 4.0);
         assert_eq!(TOK_UI_SPACE, [4.0, 8.0, 16.0]);
     }
 }

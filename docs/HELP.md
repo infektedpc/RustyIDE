@@ -1,5 +1,7 @@
 # RustyIDE Help
 
+Version 0.2.0 — see `CHANGELOG.md` in the repository.
+
 RustyIDE is a Gambas-style visual Rust IDE, written in Rust with libcosmic
 (Wayland + X11, forced client-side decorations). Forms are `.form.json`
 files, code is real Rust, and Run builds and launches the project.
