@@ -26807,7 +26807,18 @@ impl App {
                 Message::ToolboxCategorySelected(Some(group.to_string())),
             ));
         }
-        items.push(widget::row(chips).spacing(4).width(Length::Fill).into());
+        // Wrap: All + every group cannot fit one line in the
+        // 260px right pane, so chips flow onto extra rows
+        // instead of clipping (Erin pushed one-window as-is
+        // knowing this overflow; fixed right after).
+        items.push(
+            widget::row(chips)
+                .spacing(4)
+                .width(Length::Fill)
+                .wrap()
+                .vertical_spacing(4)
+                .into(),
+        );
         items.push(
             widget::row(vec![
                 widget::checkbox(self.all_tools_show_unsupported)
