@@ -48,17 +48,13 @@ This is the full help. It is the source for the online wiki page
 
 - Tabs across the top: .form/.class/Flex/files, **+** after the last
   tab creates a form+class pair or a code file. Content-sized.
-- **Toolbox** (left, two controls side by side down the side): only
-  the twelve most common controls live on the side panel (Button,
-  Label, TextBox, TextArea, CheckBox, RadioGroup, Dropdown, ListBox,
-  Image, Panel, Frame, Tabs). Click a control, then click the canvas
-  to place it (double-click inserts at the form centre). The
-  **All Tools…** button under them opens a big scrollable window
-  with the project toolkit's controls grouped (Basic / Input / Choice /
-  Containers / Menus & bars / Data & views / Non-visual), each with a
-  short description and a search box at the top that filters as you
-  type. Clicking a tool there arms placement in the designer and
-  closes the window; Esc or Close closes it without arming.
+- **Toolbox** (right pane tab, Gambas-style): category section
+  headers over a dense **icon-only** grid — no text labels; hover an
+  icon and the tooltip + status line name it. Search box and category
+  chips filter live (Basic / Input / Choice / Containers / Menus &
+  bars / Data & views / Non-visual). Click an icon, then click the
+  canvas to place it (double-click inserts at the form centre, Esc
+  disarms). No separate All Tools window.
 - **Toolkit is automatic** (Gambas-style): the badge in the designer
   title bar shows the project GUI toolkit — a GTK project's form is a
   GTK form and its Toolbox/All Tools show just GTK tools (45 of 50;
@@ -70,7 +66,7 @@ This is the full help. It is the source for the online wiki page
   primitive yet; the side panel shows ten common tools).
   tok-ui is flow layout, so generated rows group controls by
   designed y and exact canvas positions are approximated — the
-  Generate warnings say so. **Show unsupported** in All Tools
+  Generate warnings say so. **Show unsupported** in the Toolbox
   reveals the rest greyed with the reason, not placeable. A control
   already on the form that the toolkit cannot map warns in Properties
   and stays put. Switch toolkit in Project Properties > GUI toolkit —

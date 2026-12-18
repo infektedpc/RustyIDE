@@ -2079,8 +2079,16 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
              eprintln!(\"not opening {url:?}: only http(s) URLs open externally\");\n        \
              return;\n    \
              }\n    \
-             if let Err(err) = std::process::Command::new(\"xdg-open\").arg(url).spawn() {\n        \
-             eprintln!(\"could not run xdg-open ({err}); open this URL yourself: {url}\");\n    \
+             #[cfg(target_os = \"windows\")]\n    \
+             let spawned = std::process::Command::new(\"cmd\")\n        \
+             .args([\"/C\", \"start\", \"\", url])\n        \
+             .spawn();\n    \
+             #[cfg(target_os = \"macos\")]\n    \
+             let spawned = std::process::Command::new(\"open\").arg(url).spawn();\n    \
+             #[cfg(not(any(target_os = \"windows\", target_os = \"macos\")))]\n    \
+             let spawned = std::process::Command::new(\"xdg-open\").arg(url).spawn();\n    \
+             if let Err(err) = spawned {\n        \
+             eprintln!(\"could not open browser ({err}); open this URL yourself: {url}\");\n    \
              }\n\
              }\n",
         );

@@ -18,7 +18,6 @@ rustide-core = { path = "../rustide-core" }
 # render identically on both; winit picks the backend from the
 # session). "xdg-portal" enables libcosmic's own file chooser
 # for Open Folder.
-libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "ecc5fe4164e1c9024b932382d24ea41f24147e75", default-features = false, features = ["wgpu", "tokio", "wayland", "x11", "xdg-portal", "multi-window"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Milestone 4: tokio process/stdio for the rust-analyzer LSP
@@ -28,3 +27,13 @@ serde_json = "1"
 # supervisor (dap.rs), and "rt" for the current-thread runtime
 # the ignored live-gdb test builds (dap.rs tests).
 tokio = { version = "1", features = ["process", "io-util", "sync", "macros", "rt"] }
+
+# Platform stage 1 (2026-12-17): wayland/x11/xdg-portal are
+# Linux-only libcosmic features; macOS/Windows get the
+# portable set. Whether libcosmic builds/runs there is a CI
+# question (docs/PLATFORM.md) — not claimed until green.
+[target.'cfg(target_os = "linux")'.dependencies]
+libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "ecc5fe4164e1c9024b932382d24ea41f24147e75", default-features = false, features = ["wgpu", "tokio", "wayland", "x11", "xdg-portal", "multi-window"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "ecc5fe4164e1c9024b932382d24ea41f24147e75", default-features = false, features = ["wgpu", "tokio", "multi-window"] }

@@ -78,6 +78,7 @@ use rustide_core::git::{
     self, BlameLine, Branch, CommitInfo, DiffFile, DiffLineKind, FileStat, GitError, GitSnapshot,
     GitStatus, Remote, StashEntry,
 };
+use rustide_core::helpers::{self, HandlerRename};
 use rustide_core::history::{read_property, CommandHistory, EditCommand, PropertyValue};
 use rustide_core::i18n::{self, Catalog};
 use rustide_core::icon::{self, IconImage, Rgba, ICON_SIZES};
@@ -2187,6 +2188,10 @@ pub enum Message {
     OutlineItemClicked(usize),
     // Designer.
     ToolboxSelected(ControlKind),
+    /// Pointer entered/left a toolbox icon: the status
+    /// line names the hovered tool (icon-only grid, Erin
+    /// 2026-12-17 — tooltip + status, never icon alone).
+    ToolboxHovered(Option<ControlKind>),
     CanvasPlace(ControlKind, f32, f32),
     CanvasSelect(Option<String>),
     /// Press on a control: select it and begin a move
@@ -2381,6 +2386,16 @@ pub enum Message {
     /// Image Browse: xdg-portal chooser, same pattern as
     /// the icon editor's Browse.
     PropImageBrowse,
+    /// Helpers (Erin, 2026-12-17): URL open-test, path
+    /// browse for FileChooser/FileView/DirView, and the
+    /// rename-to-code helper (preview in Properties,
+    /// apply whole-word, undo reverses).
+    PropUrlOpen,
+    PropPathBrowse(bool),
+    PropPathPicked(Option<String>),
+    PropPathPickFailed(String),
+    RenameApplyToCode,
+    RenameUndoCode,
     PropImagePicked(Option<String>),
     PropImagePickFailed(String),
     // Tier 2 menu editor (2026-12-15): the Menus section
@@ -6055,6 +6070,14 @@ pub struct App {
     /// Alignment guides shown during drag/resize (Tier 1).
     designer_guides: Vec<Guide>,
     toolbox_pending: Option<ControlKind>,
+    /// Toolbox icon under the pointer, for the status
+    /// line naming it (icon-only grid).
+    toolbox_hovered: Option<ControlKind>,
+    /// Rename helper: (control id, name before this
+    /// rename run) so Properties can preview handler
+    /// renames; applied pairs kept for one-click undo.
+    rename_origin: Option<(String, String)>,
+    rename_applied: Option<Vec<HandlerRename>>,
     /// Canvas zoom (Tier 2 Stage 6): `None` = Fit (the
     /// pre-Stage-6 transform exactly), `Some(scale)` =
     /// absolute scale, 1.0 = 100%. View state only — never
@@ -11301,8 +11324,8 @@ impl App {
     /// Where the wizard creates the project folder.
     fn wizard_location(&self) -> PathBuf {
         if self.np_location.trim().is_empty() {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            PathBuf::from(home).join("workspace")
+            let home = rustide_core::platform::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            home.join("workspace")
         } else {
             PathBuf::from(self.np_location.trim())
         }
@@ -13946,6 +13969,111 @@ impl App {
         self.open_stub(stub, fn_name);
     }
 
+    /// Rename helper apply/undo (Erin, 2026-12-17):
+    /// rewrite handler names in the `.class` file (and
+    /// `src/main.rs` for old projects), whole-word only,
+    /// editor buffer winning when open. Preview was shown
+    /// in Properties before this runs; undo applies the
+    /// swapped pairs. Every outcome logs — never silent.
+    fn apply_rename_to_code(&mut self, undo: bool) {
+        let renames: Vec<HandlerRename> = if undo {
+            match &self.rename_applied {
+                Some(applied) => applied
+                    .iter()
+                    .map(|r| HandlerRename {
+                        event: r.event.clone(),
+                        old_fn: r.new_fn.clone(),
+                        new_fn: r.old_fn.clone(),
+                        occurrences: r.occurrences,
+                    })
+                    .collect(),
+                None => {
+                    self.log("No applied code rename to undo.");
+                    return;
+                }
+            }
+        } else {
+            let Some((id, old_name)) = self.rename_origin.clone() else {
+                self.log("Rename a control first — the preview appears under Name.");
+                return;
+            };
+            let Some(control) = self
+                .form
+                .as_ref()
+                .and_then(|form| form.control(&id).cloned())
+            else {
+                self.log("Renamed control no longer exists.");
+                return;
+            };
+            helpers::rename_preview(&old_name, &control, &self.class_source())
+                .into_iter()
+                .filter(|r| r.occurrences > 0)
+                .collect()
+        };
+        if renames.is_empty() {
+            self.log("No existing handlers to rename — new stubs will use the new name.");
+            if !undo {
+                self.rename_origin = None;
+            }
+            return;
+        }
+        let Some(project) = &self.project else {
+            self.log("No project open — handlers live in the project's .class file.");
+            return;
+        };
+        let form_path = self
+            .form_path
+            .clone()
+            .unwrap_or_else(|| project.path.join("forms/FMain.form.json"));
+        let mut total = 0usize;
+        for candidate in [
+            form_class::class_path(&project.path, &form_path),
+            project.main_rs_path(),
+        ] {
+            if self.editor_path.as_deref() == Some(candidate.as_path()) {
+                let (text, count) = helpers::apply_handler_renames(&self.editor.text(), &renames);
+                if count > 0 {
+                    self.editor = EditorContent::with_text(&text);
+                    self.editor_dirty = true;
+                    total += count;
+                }
+            } else if let Ok(text) = fs::read_to_string(&candidate) {
+                let (next, count) = helpers::apply_handler_renames(&text, &renames);
+                if count > 0 {
+                    match fs::write(&candidate, next) {
+                        Ok(()) => total += count,
+                        Err(e) => self.log(format!("Could not write {}: {e}", candidate.display())),
+                    }
+                }
+            }
+        }
+        let summary = renames
+            .iter()
+            .map(|r| format!("{} → {}", r.old_fn, r.new_fn))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if undo {
+            self.rename_applied = None;
+            self.log(format!("Code rename undone ({total} refs): {summary}"));
+        } else {
+            self.rename_applied = Some(renames);
+            // Further typing previews from the applied name.
+            if let Some((id, _)) = &self.rename_origin {
+                if let Some(name) = self
+                    .form
+                    .as_ref()
+                    .and_then(|form| form.control(id))
+                    .map(|c| c.name.clone())
+                {
+                    self.rename_origin = Some((id.clone(), name));
+                }
+            }
+            self.log(format!(
+                "Handlers renamed in code ({total} refs): {summary}. Undo in Properties."
+            ));
+        }
+    }
+
     /// Shared stub insertion: open src/main.rs, insert the
     /// stub if missing, jump to it. No project / no
     /// main.rs is a visible log line, not a silent return.
@@ -15286,6 +15414,9 @@ impl Application for App {
             prop_data_draft: None,
             designer_guides: Vec::new(),
             toolbox_pending: None,
+            toolbox_hovered: None,
+            rename_origin: None,
+            rename_applied: None,
             designer_zoom: None,
             designer_pan: (0.0, 0.0),
             show_tab_badges: false,
@@ -15450,8 +15581,8 @@ impl Application for App {
         // Startup demo: never an empty grey window. Scaffold the
         // HelloWorld example under the workspace examples dir on
         // first run, then open it.
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let demo_dir = PathBuf::from(&home)
+        let home = rustide_core::platform::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let demo_dir = home
             .join("workspace")
             .join("rustide")
             .join("examples")
@@ -17243,6 +17374,10 @@ impl Application for App {
                     Task::none()
                 }
             }
+            Message::ToolboxHovered(kind) => {
+                self.toolbox_hovered = kind;
+                Task::none()
+            }
             Message::AllToolsSearchChanged(query) => {
                 self.all_tools_search = query;
                 Task::none()
@@ -17534,12 +17669,10 @@ impl Application for App {
                 // Full help online (Joel, 2026-12-15): open
                 // the wiki in the browser; URL + result are
                 // logged visibly either way.
-                let (program, url) = crate::help::online_help_command();
-                match std::process::Command::new(program).arg(url).spawn() {
-                    Ok(_) => self.log(format!("Online Help: opening {url} in your browser.")),
-                    Err(err) => self.log(format!(
-                        "Online Help: could not run {program} ({err}). Open this URL yourself: {url}"
-                    )),
+                let url = crate::help::ONLINE_HELP_URL;
+                match rustide_core::platform::open_url(url) {
+                    Ok(()) => self.log(format!("Online Help: opening {url} in your browser.")),
+                    Err(err) => self.log(format!("Online Help: {err}")),
                 }
                 Task::none()
             }
@@ -18423,7 +18556,7 @@ impl Application for App {
                         .project
                         .as_ref()
                         .and_then(|p| p.path.parent().map(|p| p.to_path_buf()))
-                        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                        .or_else(rustide_core::platform::home_dir)
                         .unwrap_or_else(|| PathBuf::from("."));
                     parent.join(if name.is_empty() { "repo".into() } else { name })
                 } else {
@@ -19412,6 +19545,24 @@ impl Application for App {
                                 .any(|c| c.id != id && c.name == v.trim())
                     });
                     if valid {
+                        // Rename helper: remember the name
+                        // before this run for the handler
+                        // preview (first keystroke wins).
+                        if self
+                            .rename_origin
+                            .as_ref()
+                            .is_none_or(|(oid, _)| oid != &id)
+                        {
+                            if let Some(old) = self
+                                .form
+                                .as_ref()
+                                .and_then(|form| form.control(&id))
+                                .map(|c| c.name.clone())
+                            {
+                                self.rename_origin = Some((id.clone(), old));
+                                self.rename_applied = None;
+                            }
+                        }
                         self.prop_edit_begin("name");
                         if let Some(form) = &mut self.form {
                             match form.rename_control(&id, &v) {
@@ -20164,6 +20315,84 @@ impl Application for App {
                     }
                 }
                 self.prop_notice = None;
+                Task::none()
+            }
+            Message::PropUrlOpen => {
+                if let Some(control) = self.selected_control().cloned() {
+                    match helpers::url_problem(&control.url) {
+                        Some(problem) => {
+                            self.prop_notice = Some(problem);
+                        }
+                        None if control.url.trim().is_empty() => {
+                            self.prop_notice = Some("URL is empty — nothing to open.".into());
+                        }
+                        None => {
+                            let url = control.url.trim().to_string();
+                            match std::process::Command::new("xdg-open").arg(&url).spawn() {
+                                Ok(_) => self.log(format!("Opening {url} in the browser.")),
+                                Err(e) => {
+                                    self.prop_notice = Some(format!("Could not open {url}: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::PropPathBrowse(folder) => cosmic::task::future(async move {
+                use cosmic::dialog::file_chooser;
+                let dialog = file_chooser::open::Dialog::new().title(if folder {
+                    "Choose folder"
+                } else {
+                    "Choose file"
+                });
+                let response = if folder {
+                    dialog.open_folder().await
+                } else {
+                    dialog.open_file().await
+                };
+                match response {
+                    Ok(response) => match response.url().to_file_path() {
+                        Ok(path) => {
+                            Message::PropPathPicked(Some(path.to_string_lossy().into_owned()))
+                        }
+                        Err(()) => Message::PropPathPickFailed(format!(
+                            "{} is not a local file",
+                            response.url()
+                        )),
+                    },
+                    Err(file_chooser::Error::Cancelled) => Message::PropPathPicked(None),
+                    Err(why) => Message::PropPathPickFailed(format!("{why}")),
+                }
+            }),
+            Message::PropPathPicked(picked) => {
+                if let Some(picked) = picked {
+                    let stored = stored_path_for(
+                        std::path::Path::new(&picked),
+                        self.project.as_ref().map(|p| p.path.as_path()),
+                    );
+                    if self.selected_control.is_some() {
+                        self.discrete_edit_begin();
+                    }
+                    if let Some(c) = self.selected_control_mut() {
+                        c.path = stored.clone();
+                        self.form_dirty = true;
+                    }
+                    self.log(format!("Path set to '{stored}'."));
+                }
+                Task::none()
+            }
+            Message::PropPathPickFailed(why) => {
+                self.prop_notice = Some(format!("Browse failed: {why} — type the path instead."));
+                self.log(format!("Path Browse failed: {why}"));
+                Task::none()
+            }
+            Message::RenameApplyToCode => {
+                self.apply_rename_to_code(false);
+                Task::none()
+            }
+            Message::RenameUndoCode => {
+                self.apply_rename_to_code(true);
                 Task::none()
             }
             Message::PropImageBrowse => cosmic::task::future(async move {
@@ -26740,27 +26969,17 @@ impl App {
         .into()
     }
 
-    /// Toolbox column for the designer: the left panel.
-    /// Only the most-common controls live here now (Erin,
-    /// 2026-12-16 — Gambas has 100+ tools, the side panel
-    /// stays clean): twelve, two side by side down the
-    /// side (Erin, 2026-12-15), then a prominent
-    /// "All Tools…" button opening the big grouped,
-    /// searchable window with every control. Nothing was
-    /// removed — the other sixteen moved into All Tools.
-    /// Real buttons: the one being placed carries a ✓,
-    /// and an armed non-common tool still shows its
-    /// "Placing …" line here so the state is never hidden.
-    /// Click-place, double-click insert and drag-rect are
-    /// unchanged (same `ToolboxSelected` message).
-    /// Absolute mode only — the flex canvas has no
-    /// placement, so it gets the schema picker instead.
+    /// Integrated toolbox (Erin, 2026-12-17: "Damn near
+    /// use the way gambas looks"): category section
+    /// headers, dense icon-only grid (no text labels —
+    /// tooltip = name + description, status line names
+    /// the hovered/armed tool), raised icon buttons,
+    /// sunken when armed, in the right pane. Pluto
+    /// palette + Tok Mono ours; search / categories /
+    /// toolkit filter / show-unsupported / placing state
+    /// kept. Click-place, double-click insert and
+    /// drag-rect unchanged (`ToolboxSelected`).
     fn toolbox_view(&self, width: f32) -> Element<'_, Message> {
-        // Integrated toolbox (Erin, 2026-12-17, Gambas
-        // approach): categories + search + scrollable
-        // two-across grid in the designer pane; no All
-        // Tools window. Toolkit filter/badge/show-
-        // unsupported kept; hover tooltip = description.
         let palette = self.palette();
         let toolkit = self.designer_toolkit();
         let groups = toolkit::all_tools_for_toolkit(
@@ -26782,7 +27001,8 @@ impl App {
                 .width(Length::Fill)
                 .into(),
         ];
-        // Category chips: All + each group.
+        // Category chips: All + each group, wrapping in the
+        // 260px pane instead of clipping.
         let mut chips: Vec<Element<'_, Message>> = Vec::new();
         let chip = |label: String, active: bool, message: Message| -> Element<'_, Message> {
             widget::button::custom(nowrap_text(label).size(11))
@@ -26807,10 +27027,6 @@ impl App {
                 Message::ToolboxCategorySelected(Some(group.to_string())),
             ));
         }
-        // Wrap: All + every group cannot fit one line in the
-        // 260px right pane, so chips flow onto extra rows
-        // instead of clipping (Erin pushed one-window as-is
-        // knowing this overflow; fixed right after).
         items.push(
             widget::row(chips)
                 .spacing(4)
@@ -26830,16 +27046,27 @@ impl App {
             .align_y(cosmic::iced::Alignment::Center)
             .into(),
         );
-        if let Some(kind) = self.toolbox_pending {
-            items.push(
-                widget::text(format!(
-                    "✓ Placing {} — click the canvas, Esc disarms.",
-                    kind.label()
+        // Status line: always present (stable height),
+        // names hovered tool, else armed tool, else hint.
+        items.push(
+            widget::container(
+                widget::text(toolbox_status_text(
+                    self.toolbox_hovered,
+                    self.toolbox_pending,
                 ))
                 .size(12)
-                .into(),
-            );
-        }
+                .class(cosmic::theme::Text::Color(hex_color(
+                    palette.secondary_text,
+                ))),
+            )
+            .padding([4, 6])
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(move |_theme| {
+                // Sunken strip, Gambas panel style.
+                surface_style(palette, palette.background, 4.0, true)
+            }))
+            .into(),
+        );
         if groups.is_empty() {
             items.push(
                 widget::text(format!(
@@ -26855,62 +27082,128 @@ impl App {
             if self.toolbox_category.as_deref().is_some_and(|c| c != group) {
                 continue;
             }
+            // Gambas category section header: raised bar,
+            // small caps, full pane width.
             items.push(
                 widget::container(self.caps_head(group))
-                    .padding([10, 2, 2, 2])
+                    .padding([4, 6])
                     .width(Length::Fill)
+                    .class(cosmic::theme::Container::custom(move |_theme| {
+                        surface_style(palette, palette.hover, 4.0, true)
+                    }))
                     .into(),
             );
-            for pair in rows.chunks(2) {
+            // Dense icon grid: five across the 260px pane.
+            for chunk in rows.chunks(5) {
                 let mut cells: Vec<Element<'_, Message>> = Vec::new();
-                for row in pair {
+                for row in chunk {
                     let kind = row.kind;
-                    if row.supported {
-                        let label = if self.toolbox_pending == Some(kind) {
-                            format!("{} {} ✓", kind.glyph(), kind.label())
+                    let armed = self.toolbox_pending == Some(kind);
+                    // Wide glyphs (88:88, #.00) step down a
+                    // size so every icon fits its cell.
+                    let glyph_size = if kind.glyph().chars().count() > 3 {
+                        12
+                    } else {
+                        17
+                    };
+                    let style = move |bg: &'static str,
+                                      border: &'static str,
+                                      border_w: f32,
+                                      text: &'static str| {
+                        cosmic::widget::button::Style {
+                            background: Some(cosmic::iced::Background::Color(hex_color(bg))),
+                            text_color: Some(hex_color(text)),
+                            border_color: hex_color(border),
+                            border_width: border_w,
+                            border_radius: 4.0.into(),
+                            ..Default::default()
+                        }
+                    };
+                    let cell: Element<'_, Message> = if row.supported {
+                        // Raised idle (grey outline), vibrant
+                        // accent border on hover, sunken +
+                        // softer secondary outline when armed
+                        // (Erin state rule).
+                        let (idle_bg, idle_border, idle_w) = if armed {
+                            (palette.background, palette.secondary_text, 1.5)
                         } else {
-                            format!("{} {}", kind.glyph(), kind.label())
+                            (palette.hover, palette.border, 1.0)
                         };
-                        let button = widget::button::custom(nowrap_text(label).size(12))
-                            .class(cosmic::theme::Button::Standard)
-                            .padding([5, 6])
-                            .width(Length::FillPortion(1))
-                            .on_press(Message::ToolboxSelected(kind));
-                        cells.push(
-                            widget::tooltip(
-                                button,
-                                widget::text(kind.description()).size(12),
-                                widget::tooltip::Position::Left,
+                        let button = widget::button::custom(
+                            widget::container(
+                                nowrap_text(kind.glyph().to_string()).size(glyph_size),
                             )
-                            .into(),
-                        );
+                            .width(Length::Fill)
+                            .align_x(cosmic::iced::alignment::Horizontal::Center),
+                        )
+                        .class(cosmic::theme::Button::Custom {
+                            active: Box::new(move |_focused, _theme| {
+                                style(idle_bg, idle_border, idle_w, palette.text)
+                            }),
+                            hovered: Box::new(move |_focused, _theme| {
+                                style(palette.hover, palette.accent, 1.5, palette.text)
+                            }),
+                            pressed: Box::new(move |_focused, _theme| {
+                                style(
+                                    palette.background,
+                                    palette.secondary_text,
+                                    1.5,
+                                    palette.text,
+                                )
+                            }),
+                            disabled: Box::new(move |_theme| {
+                                style(idle_bg, idle_border, idle_w, palette.muted_text)
+                            }),
+                        })
+                        .padding([7, 2])
+                        .width(Length::FillPortion(1))
+                        .on_press(Message::ToolboxSelected(kind));
+                        widget::tooltip(
+                            button,
+                            widget::text(kind.toolbox_tooltip()).size(12),
+                            widget::tooltip::Position::Left,
+                        )
+                        .into()
                     } else {
                         let reason = toolkit
                             .unsupported_reason(kind)
                             .unwrap_or_else(|| "unsupported".to_string());
-                        cells.push(
-                            widget::tooltip(
+                        // Sunken + muted, not placeable;
+                        // tooltip names it and says why.
+                        widget::tooltip(
+                            widget::container(
                                 widget::container(
-                                    nowrap_text(format!("{} {}", kind.glyph(), kind.label()))
-                                        .size(12)
+                                    nowrap_text(kind.glyph().to_string())
+                                        .size(glyph_size)
                                         .class(cosmic::theme::Text::Color(hex_color(
                                             palette.muted_text,
                                         ))),
                                 )
-                                .padding([5, 6])
-                                .width(Length::FillPortion(1)),
-                                widget::text(format!(
-                                    "Not supported by {}: {reason}",
-                                    toolkit.badge_label()
-                                ))
-                                .size(12),
-                                widget::tooltip::Position::Left,
+                                .width(Length::Fill)
+                                .align_x(cosmic::iced::alignment::Horizontal::Center),
                             )
+                            .padding([7, 2])
+                            .width(Length::FillPortion(1))
+                            .class(cosmic::theme::Container::custom(move |_theme| {
+                                surface_style(palette, palette.background, 4.0, true)
+                            })),
+                            widget::text(toolbox_tooltip_text(
+                                kind,
+                                Some((toolkit.badge_label(), &reason)),
+                            ))
+                            .size(12),
+                            widget::tooltip::Position::Left,
+                        )
+                        .into()
+                    };
+                    cells.push(
+                        cosmic::iced::widget::mouse_area(cell)
+                            .on_enter(Message::ToolboxHovered(Some(kind)))
+                            .on_exit(Message::ToolboxHovered(None))
                             .into(),
-                        );
-                    }
+                    );
                 }
-                if cells.len() == 1 {
+                while cells.len() < 5 {
                     cells.push(widget::Space::new().width(Length::FillPortion(1)).into());
                 }
                 items.push(widget::row(cells).spacing(4).width(Length::Fill).into());
@@ -27809,7 +28102,7 @@ impl App {
         italic_msg: fn(bool) -> Message,
         note: &str,
     ) -> Vec<Element<'_, Message>> {
-        vec![
+        let mut rows: Vec<Element<'_, Message>> = vec![
             self.prop_field(
                 "Font family (empty = theme)",
                 !family.is_empty(),
@@ -27837,7 +28130,54 @@ impl App {
             .spacing(6)
             .into(),
             widget::text(note.to_string()).into(),
-        ]
+        ];
+        // Preset pickers (helpers): one click instead of
+        // typing family/size; typing still works above.
+        rows.push(
+            widget::row(
+                helpers::FONT_FAMILY_PRESETS
+                    .iter()
+                    .map(|preset| {
+                        let preset = *preset;
+                        widget::button::standard(preset)
+                            .on_press(family_msg(preset.to_string()))
+                            .class(if family == preset {
+                                cosmic::theme::Button::Suggested
+                            } else {
+                                cosmic::theme::Button::Standard
+                            })
+                            .into()
+                    })
+                    .collect::<Vec<Element<'_, Message>>>(),
+            )
+            .spacing(4)
+            .wrap()
+            .vertical_spacing(4)
+            .into(),
+        );
+        rows.push(
+            widget::row(
+                helpers::FONT_SIZE_PRESETS
+                    .iter()
+                    .map(|preset| {
+                        let preset = *preset;
+                        widget::button::standard(format!("{preset}pt"))
+                            .on_press(size_msg(preset.to_string()))
+                            .class(if size == preset {
+                                cosmic::theme::Button::Suggested
+                            } else {
+                                cosmic::theme::Button::Standard
+                            })
+                            .into()
+                    })
+                    .collect::<Vec<Element<'_, Message>>>(),
+            )
+            .spacing(4)
+            .wrap()
+            .vertical_spacing(4)
+            .into(),
+        );
+        rows
     }
 
     /// Items list editor rows (Tier 2, replaces pipe-text):
@@ -28736,6 +29076,53 @@ impl App {
                     c.name.clone(),
                     Message::PropNameChanged,
                 ));
+                // Rename helper preview (Erin, 2026-12-17):
+                // handler renames this name change implies,
+                // counted in .class, applied only on click.
+                if let Some((origin_id, old_name)) = &self.rename_origin {
+                    if *origin_id == c.id && *old_name != c.name {
+                        let preview = helpers::rename_preview(old_name, &c, &self.class_source());
+                        let existing: Vec<&HandlerRename> =
+                            preview.iter().filter(|r| r.occurrences > 0).collect();
+                        if existing.is_empty() {
+                            items.push(
+                                widget::text(
+                                    "Rename: no existing handlers — new stubs use the new name.",
+                                )
+                                .size(12)
+                                .into(),
+                            );
+                        } else {
+                            for rename in &existing {
+                                items.push(
+                                    widget::text(format!(
+                                        "Rename in code: {} → {} ({} ref{})",
+                                        rename.old_fn,
+                                        rename.new_fn,
+                                        rename.occurrences,
+                                        if rename.occurrences == 1 { "" } else { "s" }
+                                    ))
+                                    .size(12)
+                                    .into(),
+                                );
+                            }
+                            items.push(
+                                widget::button::standard("Apply rename to code")
+                                    .on_press(Message::RenameApplyToCode)
+                                    .width(Length::Fill)
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                if self.rename_applied.is_some() {
+                    items.push(
+                        widget::button::standard("Undo code rename")
+                            .on_press(Message::RenameUndoCode)
+                            .width(Length::Fill)
+                            .into(),
+                    );
+                }
                 items.push(self.prop_field(
                     "ToolTip",
                     !c.tooltip.is_empty(),
@@ -28826,6 +29213,12 @@ impl App {
                         c.path.clone(),
                         Message::PropPathChanged,
                     ));
+                    items.push(
+                        widget::button::standard("Browse…")
+                            .on_press(Message::PropPathBrowse(false))
+                            .width(Length::Fill)
+                            .into(),
+                    );
                     items.push(self.prop_field(
                         "Filter (e.g. *.png, *.jpg — empty = any file)",
                         c.filter != defaults.filter,
@@ -29018,6 +29411,16 @@ impl App {
                         c.url.clone(),
                         Message::PropUrlChanged,
                     ));
+                    if let Some(problem) = helpers::url_problem(&c.url) {
+                        items.push(widget::text(format!("⚠ {problem}")).into());
+                    } else if !c.url.trim().is_empty() {
+                        items.push(
+                            widget::button::standard("Open URL in browser")
+                                .on_press(Message::PropUrlOpen)
+                                .width(Length::Fill)
+                                .into(),
+                        );
+                    }
                     items.push(widget::text(if c.kind == ControlKind::WebView {
                         "Pluto flagship: COSMIC generates the embed seam (address bar + Load handler, warned in code) until Pluto's web view embeds; GTK/Qt/tok-ui have no WebView mapping yet and placeholder-warn."
                     } else {
@@ -29032,6 +29435,12 @@ impl App {
                         c.path.clone(),
                         Message::PropPathChanged,
                     ));
+                    items.push(
+                        widget::button::standard("Browse folder…")
+                            .on_press(Message::PropPathBrowse(true))
+                            .width(Length::Fill)
+                            .into(),
+                    );
                     items.push(widget::text(
                         "Items below are the authored entries shown at design time; Select receives the index, re-click fires Activate in generated code where wired.",
                     ).into());
@@ -30689,6 +31098,37 @@ fn centred_row<'a>(
     .into()
 }
 
+/// Icon-only toolbox tooltip (Erin, 2026-12-17): name +
+/// description; unsupported kinds also name the toolkit
+/// and the reason, since the grid shows no text at all.
+fn toolbox_tooltip_text(kind: ControlKind, unsupported: Option<(&str, &str)>) -> String {
+    match unsupported {
+        Some((badge, reason)) => {
+            format!(
+                "{} — not supported by {badge}: {reason}",
+                kind.toolbox_tooltip()
+            )
+        }
+        None => kind.toolbox_tooltip(),
+    }
+}
+
+/// Icon-only toolbox status line: hovered tool wins,
+/// else the armed (placing) tool, else the hint. Pure,
+/// unit-tested — the name is never icon-only.
+fn toolbox_status_text(hovered: Option<ControlKind>, pending: Option<ControlKind>) -> String {
+    if let Some(kind) = hovered {
+        kind.toolbox_tooltip()
+    } else if let Some(kind) = pending {
+        format!(
+            "✓ Placing {} — click the canvas, Esc disarms.",
+            kind.label()
+        )
+    } else {
+        "Hover an icon for its name; click to place.".to_string()
+    }
+}
+
 #[allow(dead_code)]
 fn toolbox_pairs<T: Copy>(items: &[T]) -> Vec<(T, Option<T>)> {
     items
@@ -31098,6 +31538,77 @@ mod tests {
     }
 
     #[test]
+    fn icon_toolbox_tooltip_and_status_name_the_tool() {
+        // Erin, 2026-12-17: icon-only grid, Gambas-style;
+        // name lives in tooltip + status line.
+        assert_eq!(
+            toolbox_tooltip_text(ControlKind::GridView, None),
+            "GridView — Data grid: columns, rows, cell selection"
+        );
+        assert_eq!(
+            toolbox_tooltip_text(ControlKind::WebView, Some(("GTK", "no WebKit mapping yet"))),
+            "WebView — Embedded web page (Pluto flagship, URL property) \
+             — not supported by GTK: no WebKit mapping yet"
+        );
+        // Hover wins over armed; armed next; hint last.
+        assert_eq!(
+            toolbox_status_text(Some(ControlKind::Timer), Some(ControlKind::Button)),
+            ControlKind::Timer.toolbox_tooltip()
+        );
+        assert_eq!(
+            toolbox_status_text(None, Some(ControlKind::Button)),
+            "✓ Placing Button — click the canvas, Esc disarms."
+        );
+        assert!(toolbox_status_text(None, None).contains("Hover an icon"));
+        // Every kind's tooltip names it (grid has no text).
+        for kind in ControlKind::ALL {
+            assert!(toolbox_tooltip_text(kind, None).starts_with(kind.label()));
+            assert!(toolbox_status_text(Some(kind), None).starts_with(kind.label()));
+        }
+    }
+
+    #[test]
+    fn helpers_rename_preview_url_and_path_pick() {
+        // Erin, 2026-12-17: helpers too.
+        let mut app = test_app();
+        let mut form = Form::new("FMain", 640, 480);
+        let id = form.add_control(ControlKind::Button, 0, 0).id.clone();
+        app.form = Some(form);
+        app.selected_control = Some(id.clone());
+        app.editor = EditorContent::with_text("pub fn button1_click() { button1_click(); }\n");
+        // Rename captures origin; preview counts refs.
+        let _ = app.update(Message::PropNameChanged("Save".to_string()));
+        assert_eq!(app.rename_origin, Some((id.clone(), "Button1".to_string())));
+        let control = app.selected_control().unwrap().clone();
+        let preview = helpers::rename_preview("Button1", &control, &app.class_source());
+        let click = preview.iter().find(|r| r.event == "Click").unwrap();
+        assert_eq!(
+            (click.new_fn.as_str(), click.occurrences),
+            ("save_click", 2)
+        );
+        // Further typing keeps the original origin.
+        let _ = app.update(Message::PropNameChanged("SaveNow".to_string()));
+        assert_eq!(app.rename_origin.as_ref().unwrap().1, "Button1");
+        // URL helper: invalid open is a visible notice.
+        let web_id = app
+            .form
+            .as_mut()
+            .unwrap()
+            .add_control(ControlKind::WebView, 0, 60)
+            .id
+            .clone();
+        app.selected_control = Some(web_id);
+        let _ = app.update(Message::PropUrlChanged("example".to_string()));
+        let _ = app.update(Message::PropUrlOpen);
+        assert!(app.prop_notice.as_deref().unwrap().contains("https://"));
+        // Path pick lands on the selected control.
+        let _ = app.update(Message::PropPathPicked(Some("/tmp/pic.png".to_string())));
+        assert_eq!(app.selected_control().unwrap().path, "/tmp/pic.png");
+        // Font presets lead with Tok Mono.
+        assert_eq!(helpers::FONT_FAMILY_PRESETS[0], "Tok Mono");
+    }
+
+    #[test]
     fn centred_rows_centre_when_they_fit_scroll_on_overflow() {
         // Erin, 2026-12-15: rows centred under the canvas;
         // the scroll wrapper must only take over on
@@ -31331,6 +31842,9 @@ mod tests {
             prop_data_draft: None,
             designer_guides: Vec::new(),
             toolbox_pending: None,
+            toolbox_hovered: None,
+            rename_origin: None,
+            rename_applied: None,
             designer_zoom: None,
             designer_pan: (0.0, 0.0),
             show_tab_badges: false,

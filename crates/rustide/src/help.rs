@@ -59,7 +59,7 @@ pub const KEY_POINTS: &[HelpSection] = &[
     HelpSection {
         title: "Designer",
         points: &[
-            "Right pane only: Toolbox | Properties | Links tabs. Links: control -> event -> handler, ⚠ unlinked (click creates stub in .class), touched controls as chips. Toolbox tab: categories + search + two-across grid, grouped, hover for description. Click a control, then click canvas. F6 Toolbox tab, F4 Properties tab; selecting a control keeps the current tab.",
+            "Right pane only: Toolbox | Properties | Links tabs. Links: control -> event -> handler, ⚠ unlinked (click creates stub in .class), touched controls as chips. Toolbox tab: Gambas-style icon grid under category headers, search + category chips; hover an icon for its name (tooltip + status line). Click a control, then click canvas. F6 Toolbox tab, F4 Properties tab; selecting a control keeps the current tab.",
             "Toolkit is automatic from the project (badge in designer title bar): GTK = just GTK tools (45), Qt = 48, COSMIC = all 50, TOK-UI = 37 (tok-ui primitives; WebView/FontChooser/ColorChooser among those with none yet). Show unsupported reveals greyed kinds with reasons. Switch in Project Properties.",
             "Drag to move, handles to resize; snap to grid + controls with alignment guides. Ctrl-click multi-selects, arrows nudge.",
             "Double-click a control to jump to its event handler in code (stub inserted if missing).",
@@ -147,14 +147,6 @@ pub fn filter_sections(query: &str) -> Vec<&'static HelpSection> {
         .collect()
 }
 
-/// Browser opener command for Online Help. `xdg-open` is
-/// the freedesktop standard on both Wayland and X11
-/// sessions; the caller logs the URL and any failure
-/// visibly in the Terminal (never a silent nothing).
-pub fn online_help_command() -> (&'static str, &'static str) {
-    ("xdg-open", ONLINE_HELP_URL)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,9 +198,11 @@ mod tests {
         for who in ["Joel", "Erin", "Hello nurse", "Dr Useful"] {
             assert!(credits.contains(who), "credits missing {who}");
         }
+        let (program, args) = rustide_core::platform::open_url_command(ONLINE_HELP_URL);
         assert_eq!(
-            online_help_command(),
-            ("xdg-open", "https://github.com/infektedpc/RustyIDE/wiki")
+            args.last().map(String::as_str),
+            Some("https://github.com/infektedpc/RustyIDE/wiki")
         );
+        assert!(!program.is_empty());
     }
 }

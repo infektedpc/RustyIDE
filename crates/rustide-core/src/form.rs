@@ -489,8 +489,10 @@ impl ControlKind {
         }
     }
 
-    /// Small glyph shown before the toolbox label, so the
-    /// items scan by shape as well as by name.
+    /// Toolbox icon glyph (Erin, 2026-12-17: Gambas-style
+    /// icon-only toolbox, name on hover). Every kind has
+    /// its own glyph — pairwise distinct, test-asserted —
+    /// so the dense grid scans by shape alone.
     pub fn glyph(self) -> &'static str {
         match self {
             ControlKind::Button => "▭",
@@ -544,6 +546,13 @@ impl ControlKind {
             ControlKind::LCDLabel => "88:88",
             ControlKind::ButtonBox => "▭▭",
         }
+    }
+
+    /// Hover tooltip for the icon-only toolbox: name +
+    /// description, since the grid itself shows no text
+    /// labels (Erin, 2026-12-17).
+    pub fn toolbox_tooltip(self) -> String {
+        format!("{} — {}", self.label(), self.description())
     }
 
     /// Default item list for a fresh control of this kind
@@ -4133,6 +4142,21 @@ mod tests {
             assert!(!kind.category().is_empty());
             assert!(!kind.glyph().is_empty());
         }
+        // Icon-only toolbox: glyphs pairwise distinct, so
+        // shape alone tells kinds apart; tooltip carries
+        // the name the grid no longer shows.
+        let glyphs: std::collections::HashSet<&str> =
+            ControlKind::ALL.iter().map(|k| k.glyph()).collect();
+        assert_eq!(glyphs.len(), ControlKind::ALL.len());
+        for kind in ControlKind::ALL {
+            let tip = kind.toolbox_tooltip();
+            assert!(tip.starts_with(kind.label()), "{kind:?}: {tip}");
+            assert!(tip.contains(kind.description()), "{kind:?}: {tip}");
+        }
+        assert_eq!(
+            ControlKind::Button.toolbox_tooltip(),
+            "Button — Push button that fires Click"
+        );
         // Categories appear in contiguous runs in toolbox order.
         let cats: Vec<&str> = ControlKind::ALL.iter().map(|k| k.category()).collect();
         let mut runs: Vec<&str> = Vec::new();

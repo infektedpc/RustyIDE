@@ -349,19 +349,14 @@ impl Settings {
     }
 }
 
-/// The IDE settings file: `$XDG_CONFIG_HOME/rustide/settings.ron`,
-/// else `~/.config/rustide/settings.ron`. User-level, never in
-/// a project.
+/// The IDE settings file, native per-OS config dir
+/// (platform stage 1): Linux `$XDG_CONFIG_HOME/rustide/`
+/// or `~/.config/rustide/`, macOS
+/// `~/Library/Application Support/rustide/`, Windows
+/// `%APPDATA%\rustide\`. User-level, never in a project.
 pub fn settings_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("rustide").join("settings.ron");
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join(".config")
-        .join("rustide")
+    crate::platform::config_dir("rustide")
+        .unwrap_or_else(|| PathBuf::from(".config").join("rustide"))
         .join("settings.ron")
 }
 

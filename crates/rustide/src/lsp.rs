@@ -875,13 +875,11 @@ pub fn find_rust_analyzer() -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(&home).join(".cargo").join("bin"));
+    if let Some(home) = rustide_core::platform::home_dir() {
+        dirs.push(home.join(".cargo").join("bin"));
         // rustup toolchain bins (rust-analyzer installed via a
         // toolchain component lands here).
-        if let Ok(entries) =
-            std::fs::read_dir(PathBuf::from(&home).join(".rustup").join("toolchains"))
-        {
+        if let Ok(entries) = std::fs::read_dir(home.join(".rustup").join("toolchains")) {
             for entry in entries.flatten() {
                 dirs.push(entry.path().join("bin"));
             }
