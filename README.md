@@ -712,8 +712,8 @@ Every visible button is wired — there are no decorative controls:
 scripts/run-gate.sh   # cargo test + clippy + fmt --check
 ```
 
-Gate: `cargo test --workspace` (351 tests: 248 in rustide-core + 103 in rustide,
-plus 12 ignored live tests — run them explicitly with
+Gate: `cargo test --workspace` (549 tests: 381 in rustide-core + 168 in rustide,
+plus 14 ignored live tests — run them explicitly with
 `cargo test -p rustide --bin rustide live_gdb_breakpoint_round_trip -- --ignored`,
 `cargo test -p rustide-core live_git_round_trip -- --ignored`,
 `cargo test -p rustide-core live_git_manager_round_trip -- --ignored` (bare
