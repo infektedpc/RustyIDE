@@ -102,6 +102,9 @@ fn main() -> cosmic::iced::Result {
     if loaded && choice == rustide_core::settings::FontChoice::TokMono {
         settings = settings.default_font(cosmic::iced::Font::with_name("Tok Mono"));
     }
+    eprintln!(
+        "rustide: renderer configured: wgpu (libcosmic wgpu feature);          if no adapter is found iced falls back to tiny-skia software          rendering silently — check GPU/driver if the UI feels slow"
+    );
     cosmic::app::run::<app::App>(settings, ())
 }
 

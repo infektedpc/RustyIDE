@@ -5952,8 +5952,49 @@ struct RenameState {
     error: Option<String>,
 }
 
+/// Event-driven invalidation wake bridge (2026-12-22): worker
+/// threads report on std mpsc channels drained by Message::Poll.
+/// Instead of a permanent 100 ms timer rebuilding the whole view
+/// 10x/sec at idle, each worker receiver is wrapped by
+/// `App::wake_rx`: a forwarder thread blocks on it and, on the
+/// first undelivered event, sends one wake on this channel; the
+/// subscription turns that into Message::Poll, which drains every
+/// channel exactly as the timer tick did. Wakes coalesce through
+/// `pending` (cleared at Poll start), so a chatty run-output
+/// stream cannot rebuild the view per line.
+struct Wake {
+    tx: cosmic::iced::futures::channel::mpsc::UnboundedSender<()>,
+    rx: Arc<Mutex<Option<cosmic::iced::futures::channel::mpsc::UnboundedReceiver<()>>>>,
+    pending: Arc<AtomicBool>,
+}
+impl Default for Wake {
+    fn default() -> Self {
+        let (tx, rx) = cosmic::iced::futures::channel::mpsc::unbounded();
+        Self {
+            tx,
+            rx: Arc::new(Mutex::new(Some(rx))),
+            pending: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+/// Subscription identity for the wake stream: stable, so iced
+/// never restarts it.
+struct WakeEvents(Arc<Mutex<Option<cosmic::iced::futures::channel::mpsc::UnboundedReceiver<()>>>>);
+impl std::hash::Hash for WakeEvents {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        0u8.hash(state);
+    }
+}
+impl PartialEq for WakeEvents {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for WakeEvents {}
+
 pub struct App {
     core: Core,
+    wake: Wake,
     project: Option<Project>,
     tree: Vec<PathBuf>,
     bottom_tab: BottomTab,
@@ -6932,7 +6973,7 @@ impl App {
         let prompt = self.icon_ed.prompt.clone();
         let master = self.icon_ed.image.size();
         let (tx, rx) = std::sync::mpsc::channel::<Result<IconImage, String>>();
-        self.icon_ed.rx = Some(rx);
+        self.icon_ed.rx = Some(self.wake_rx(rx));
         self.icon_ed.generating = true;
         self.icon_ed.error = None;
         self.icon_ed.notice = Some(format!(
@@ -7109,7 +7150,7 @@ impl App {
             .collect();
         let clients = Arc::clone(&self.ai_panel.mcp_clients);
         let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
-        self.ai_panel.rx = Some(rx);
+        self.ai_panel.rx = Some(self.wake_rx(rx));
         self.ai_panel.busy = true;
         std::thread::spawn(move || {
             let tx_events = tx.clone();
@@ -7751,6 +7792,7 @@ impl App {
         self.ai_panel.error = None;
         let clients = Arc::clone(&self.ai_panel.mcp_clients);
         let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
+        let rx = self.wake_rx(rx);
         self.ai_panel.mcp_rxs.push(rx);
         std::thread::spawn(move || {
             let event = match McpClient::connect(&config) {
@@ -7802,7 +7844,7 @@ impl App {
         self.git_mgr.push_output(format!("$ {}", op.describe()));
         let refresh_diff = self.git_mgr.selected.clone();
         let (tx, rx) = std::sync::mpsc::channel::<GitEvent>();
-        self.git_rx = Some(rx);
+        self.git_rx = Some(self.wake_rx(rx));
         self.git_busy = true;
         std::thread::spawn(move || {
             let committed = matches!(op, GitOp::Commit { .. });
@@ -8119,7 +8161,7 @@ impl App {
         self.bottom_tab = BottomTab::Console;
         self.log("Release build green — assembling the .deb…");
         let (tx, rx) = std::sync::mpsc::channel::<Result<PackageOutput, String>>();
-        self.package_rx = Some(rx);
+        self.package_rx = Some(self.wake_rx(rx));
         self.package_busy = true;
         std::thread::spawn(move || {
             let result = (|| -> Result<PackageOutput, String> {
@@ -8243,7 +8285,7 @@ impl App {
         }
         let (tx, rx) = std::sync::mpsc::channel::<ProfileEvent>();
         let stop = Arc::new(AtomicBool::new(false));
-        self.profile_rx = Some(rx);
+        self.profile_rx = Some(self.wake_rx(rx));
         self.profile_stop = Some(stop.clone());
         self.profile_running = true;
         self.profile_samples_live = 0;
@@ -8639,7 +8681,7 @@ impl App {
         self.lsp_status = LspStatus::Starting;
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<String>(64);
         let (ev_tx, ev_rx) = std::sync::mpsc::channel::<LspEvent>();
-        self.lsp_events = Some(ev_rx);
+        self.lsp_events = Some(self.wake_rx(ev_rx));
         self.lsp_outbound = Some(out_tx.clone());
         let root = project.path.clone();
         cosmic::task::future(async move {
@@ -9008,7 +9050,7 @@ impl App {
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<String>(64);
         let (ev_tx, ev_rx) = std::sync::mpsc::channel::<DapEvent>();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        self.dap_events = Some(ev_rx);
+        self.dap_events = Some(self.wake_rx(ev_rx));
         self.dap_outbound = Some(out_tx.clone());
         self.dap_shutdown = Some(shutdown_tx);
         let breakpoints = breakpoints_by_file(&self.breakpoints, &project.path);
@@ -12759,7 +12801,7 @@ impl App {
         ) {
             Ok((running, rx)) => {
                 self.running = Some(running);
-                self.run_rx = Some(rx);
+                self.run_rx = Some(self.wake_rx(rx));
                 self.run_label = label.to_string();
                 true
             }
@@ -15342,6 +15384,46 @@ impl App {
     }
 }
 
+impl App {
+    /// Wrap a worker receiver so its first undelivered event
+    /// wakes the UI (see Wake). Forwarding preserves order; the
+    /// thread exits when the worker sender drops or the app
+    /// drops the returned receiver.
+    fn wake_rx<T: Send + 'static>(&self, rx: Receiver<T>) -> Receiver<T> {
+        let (tx, out) = std::sync::mpsc::channel::<T>();
+        let wake_tx = self.wake.tx.clone();
+        let pending = Arc::clone(&self.wake.pending);
+        std::thread::spawn(move || {
+            while let Ok(event) = rx.recv() {
+                if tx.send(event).is_err() {
+                    break;
+                }
+                if !pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = wake_tx.unbounded_send(());
+                }
+            }
+        });
+        out
+    }
+
+    /// True while time-based work is pending that no worker
+    /// event will wake us for: debounced codegen/outline,
+    /// request expiry, stop deadline, geometry persist, build
+    /// results handed over by drain_run, icon previews. Only
+    /// then is the 100 ms timer armed; idle has no timer.
+    fn timer_poll_needed(&self) -> bool {
+        self.flex_codegen_due.is_some()
+            || self.outline_dirty
+            || !self.lsp_pending.is_empty()
+            || self.dap_stop_deadline.is_some()
+            || self.window_state_dirty_since.is_some()
+            || self.debug_build_result.is_some()
+            || self.package_build_result.is_some()
+            || self.profile_build_result.is_some()
+            || self.icon_ed.previews_dirty
+    }
+}
+
 impl Application for App {
     type Executor = cosmic::executor::Default;
     type Flags = ();
@@ -15367,6 +15449,7 @@ impl Application for App {
         core.window.header_title = Self::HEADER_TITLE.to_string();
         let mut app = Self {
             core,
+            wake: Wake::default(),
             project: None,
             tree: Vec::new(),
             bottom_tab: BottomTab::Console,
@@ -15624,8 +15707,25 @@ impl Application for App {
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
-        Subscription::batch(vec![
-            cosmic::iced::time::every(Duration::from_millis(100)).map(|_| Message::Poll),
+        // Event-driven: worker events wake via Wake; the
+        // 100 ms timer is armed only while timer_poll_needed,
+        // or when RUSTIDE_SAFETY_POLL_MS asks for a slow safety
+        // poll during rollout (missed-wakeup insurance).
+        let mut subs: Vec<Subscription<Message>> = vec![
+            Subscription::run_with(WakeEvents(Arc::clone(&self.wake.rx)), |events| {
+                let rx = Arc::clone(&events.0);
+                cosmic::iced::stream::channel(16, async move |mut output| {
+                    use cosmic::iced::futures::{SinkExt, StreamExt};
+                    let taken = rx.lock().ok().and_then(|mut g| g.take());
+                    if let Some(mut rx) = taken {
+                        while rx.next().await.is_some() {
+                            if output.send(Message::Poll).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                })
+            }),
             // Key events carry the window they came from
             // (`listen_with`): designer shortcuts (Delete,
             // Ctrl+Z/Y) only fire in the designer window, so
@@ -15646,7 +15746,22 @@ impl Application for App {
             // exits the app by default. The handler routes
             // by window id.
             window::close_events().map(Message::DesignerWindowClosed),
-        ])
+        ];
+        static SAFETY_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let safety = *SAFETY_MS.get_or_init(|| {
+            std::env::var("RUSTIDE_SAFETY_POLL_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        });
+        if self.timer_poll_needed() {
+            subs.push(cosmic::iced::time::every(Duration::from_millis(100)).map(|_| Message::Poll));
+        } else if safety > 0 {
+            subs.push(
+                cosmic::iced::time::every(Duration::from_millis(safety)).map(|_| Message::Poll),
+            );
+        }
+        Subscription::batch(subs)
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
@@ -15935,6 +16050,9 @@ impl Application for App {
         }
         match message {
             Message::Poll => {
+                self.wake
+                    .pending
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 self.poll_window_state();
                 // Debounced flex codegen: write the form to disk
                 // once the user has been quiet for 150 ms.
@@ -31795,6 +31913,7 @@ mod tests {
     fn test_app() -> App {
         App {
             core: Core::default(),
+            wake: Wake::default(),
             project: None,
             tree: Vec::new(),
             bottom_tab: BottomTab::Console,
@@ -32982,6 +33101,33 @@ fn main() {}
             stopped_early: false,
             note: None,
         }
+    }
+
+    #[test]
+    fn idle_needs_no_timer_poll() {
+        let mut app = test_app();
+        app.icon_ed.previews_dirty = false;
+        assert!(!app.timer_poll_needed(), "idle: no 100ms timer armed");
+        app.outline_dirty = true;
+        assert!(app.timer_poll_needed(), "debounced outline arms timer");
+        app.outline_dirty = false;
+        app.flex_codegen_due = Some(Instant::now());
+        assert!(app.timer_poll_needed(), "debounced codegen arms timer");
+    }
+
+    #[test]
+    fn wake_rx_forwards_and_coalesces() {
+        let app = test_app();
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        let out = app.wake_rx(rx);
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        assert_eq!(out.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert_eq!(out.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        assert!(
+            app.wake.pending.load(std::sync::atomic::Ordering::SeqCst),
+            "first event raised the coalesced wake flag"
+        );
     }
 
     #[test]
