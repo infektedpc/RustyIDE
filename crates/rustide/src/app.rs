@@ -440,6 +440,187 @@ fn canvas_bevel(
     );
 }
 
+/// Raised push-button face (Joel, 2026-12-23: "buttons
+/// should look like buttons"): drop shadow, gloss band
+/// across the top half, shade along the bottom, then the
+/// two-step bevel. Designer-only mock paint — the
+/// generated program draws its own real button.
+#[allow(clippy::too_many_arguments)]
+fn canvas_button_face(
+    frame: &mut Frame,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fill: Color,
+    palette: ThemePalette,
+) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    // Shadow the button sits on, offset down-right.
+    canvas_fill_rect(
+        frame,
+        x + 2.0,
+        y + 3.0,
+        (w - 2.0).max(0.0),
+        (h - 2.0).max(0.0),
+        hex_color_alpha("#000000", 0.45),
+    );
+    canvas_fill_rect(frame, x, y, w, h, fill);
+    // Gloss: light band over the top ~45%, fading step.
+    canvas_fill_rect(
+        frame,
+        x + 2.0,
+        y + 2.0,
+        (w - 4.0).max(0.0),
+        (h * 0.45 - 2.0).max(0.0),
+        hex_color_alpha("#FFFFFF", 0.22),
+    );
+    canvas_fill_rect(
+        frame,
+        x + 2.0,
+        y + h * 0.45,
+        (w - 4.0).max(0.0),
+        (h * 0.18).max(0.0),
+        hex_color_alpha("#FFFFFF", 0.08),
+    );
+    // Bottom shade so the face reads convex, not flat.
+    canvas_fill_rect(
+        frame,
+        x + 2.0,
+        y + h - (h * 0.22).max(2.0),
+        (w - 4.0).max(0.0),
+        (h * 0.22 - 2.0).max(0.0),
+        hex_color_alpha("#000000", 0.28),
+    );
+    canvas_bevel(frame, x, y, w, h, true, palette);
+}
+
+/// Sunken entry face: fill, inner shadow along the top
+/// and left (the well the text sits in), sunken bevel.
+/// TextBox/Combo/List and friends share it so every
+/// entry reads as an entry at a glance.
+#[allow(clippy::too_many_arguments)]
+fn canvas_entry_face(
+    frame: &mut Frame,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fill: Color,
+    palette: ThemePalette,
+) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    canvas_fill_rect(frame, x, y, w, h, fill);
+    canvas_fill_rect(
+        frame,
+        x + 1.0,
+        y + 1.0,
+        (w - 2.0).max(0.0),
+        3.0_f32.min(h),
+        hex_color_alpha("#000000", 0.35),
+    );
+    canvas_fill_rect(
+        frame,
+        x + 1.0,
+        y + 1.0,
+        3.0_f32.min(w),
+        (h - 2.0).max(0.0),
+        hex_color_alpha("#000000", 0.22),
+    );
+    canvas_bevel(frame, x, y, w, h, false, palette);
+}
+
+/// Skeleton mock rows for an empty list-like control:
+/// alternating row bands with a text-line stub each, so
+/// an empty ListBox/Grid/Tree still reads as a list of
+/// rows (WireframeSketcher-style) instead of a blank box
+/// with "(no items)". Designer-only; authored items
+/// paint for real above this when present.
+#[allow(clippy::too_many_arguments)]
+fn canvas_mock_rows(
+    frame: &mut Frame,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    row_h: f32,
+    palette: ThemePalette,
+) {
+    if w < 24.0 || h < row_h || row_h <= 0.0 {
+        return;
+    }
+    let stub = hex_color_alpha(palette.muted_text, 0.55);
+    let band = hex_color_alpha(palette.muted_text, 0.10);
+    let mut i = 0usize;
+    loop {
+        let ry = y + i as f32 * row_h;
+        if ry + row_h > y + h {
+            break;
+        }
+        if i % 2 == 1 {
+            canvas_fill_rect(frame, x + 2.0, ry, (w - 4.0).max(0.0), row_h, band);
+        }
+        // First row stub is the "selected" accent line.
+        let frac = [0.62, 0.45, 0.55, 0.38, 0.5][i % 5];
+        canvas_fill_rect(
+            frame,
+            x + 8.0,
+            ry + row_h / 2.0 - 2.0,
+            ((w - 24.0) * frac).max(8.0),
+            4.0,
+            if i == 0 {
+                hex_color_alpha(palette.accent, 0.75)
+            } else {
+                stub
+            },
+        );
+        canvas_line(
+            frame,
+            x + 2.0,
+            ry + row_h,
+            x + w - 2.0,
+            ry + row_h,
+            hex_color_alpha(palette.muted_text, 0.25),
+            0.5,
+        );
+        i += 1;
+    }
+}
+
+/// Whether the wireframe name chip paints for a control.
+/// Short face-labelled controls (a 36px Button, CheckBox,
+/// Combo…) skip the chip unless selected: the chip used
+/// to cover the very face Joel wants recognisable, and
+/// the caption already names it. Taller controls and
+/// containers keep the chip (bottom-left).
+fn wireframe_chip_visible(kind: ControlKind, h: f32, selected: bool) -> bool {
+    selected || kind.is_container() || h >= 44.0
+}
+
+/// Caption a designer mock shows when the authored text
+/// is empty: the kind label, so a cleared Button still
+/// reads "Button" instead of a blank slab. `None` for
+/// kinds whose face is not a caption (entries show a
+/// caret/placeholder, containers show their children).
+fn mock_caption(kind: ControlKind, text: &str) -> Option<String> {
+    if !text.trim().is_empty() {
+        return Some(text.to_string());
+    }
+    match kind {
+        ControlKind::Button
+        | ControlKind::Label
+        | ControlKind::CheckBox
+        | ControlKind::Toggler
+        | ControlKind::MenuButton
+        | ControlKind::ColorButton => Some(kind.label().to_string()),
+        _ => None,
+    }
+}
+
 /// Raised mini-button at a compound control's right edge
 /// (Dropdown ▾, DateBox calendar, FileChooser ⇪…):
 /// Gambas compound controls draw as one unit with the
@@ -459,8 +640,17 @@ fn canvas_mini_button(
 ) -> f32 {
     let mini_w = (24.0 * scale).clamp(14.0, 30.0).min(w);
     let mx = x + w - mini_w;
-    canvas_fill_rect(frame, mx, y, mini_w, h, hex_color(palette.hover));
-    canvas_bevel(frame, mx, y, mini_w, h, true, palette);
+    canvas_button_face(frame, mx, y, mini_w, h, hex_color(palette.hover), palette);
+    // Divider where the button cell meets the entry well.
+    canvas_line(
+        frame,
+        mx,
+        y + 2.0,
+        mx,
+        y + h - 2.0,
+        hex_color_alpha("#000000", 0.55),
+        1.0,
+    );
     canvas_text_font(
         frame,
         font,
@@ -2839,15 +3029,24 @@ fn paint_form_control(
                 hex_color(palette.hover),
             );
             canvas_bevel(frame, thumb_x, y + 1.0, thumb_w, h - 2.0, true, palette);
-            canvas_line(
-                frame,
-                thumb_x + thumb_w / 2.0,
-                y + 4.0,
-                thumb_x + thumb_w / 2.0,
-                y + h - 4.0,
-                muted,
-                1.0,
-            );
+            for grip in [-3.0_f32, 0.0, 3.0] {
+                canvas_line(
+                    frame,
+                    thumb_x + thumb_w / 2.0 + grip,
+                    y + 4.0,
+                    thumb_x + thumb_w / 2.0 + grip,
+                    y + h - 4.0,
+                    muted,
+                    1.0,
+                );
+            }
+            // Tick marks under the groove (0/25/50/75/100%).
+            if h >= 18.0 {
+                for i in 0..=4 {
+                    let tx = x + 2.0 + (w - 4.0) * i as f32 / 4.0;
+                    canvas_line(frame, tx, y + h - 5.0, tx, y + h - 1.0, muted, 1.0);
+                }
+            }
         }
         // Containers whose default bg is the Pluto Dark
         // form colour use the palette panel shade so
@@ -2925,11 +3124,20 @@ fn paint_form_control(
         ControlKind::Tabs => {
             frame.fill(&rect, Fill::from(hex_color(panel_fill)));
             let strip_h = (26.0 * scale).clamp(14.0, 30.0).min(h);
-            if !c.items.is_empty() {
-                let tab_w = w / c.items.len() as f32;
-                for (i, title) in c.items.iter().enumerate() {
+            // Empty Tabs still mock two tab heads so the
+            // strip reads as tabs, not a blank panel top.
+            let mock_tabs;
+            let tab_items: &[String] = if c.items.is_empty() {
+                mock_tabs = vec!["Tab 1".to_string(), "Tab 2".to_string()];
+                &mock_tabs
+            } else {
+                &c.items
+            };
+            {
+                let tab_w = w / tab_items.len() as f32;
+                for (i, title) in tab_items.iter().enumerate() {
                     let tx = x + i as f32 * tab_w;
-                    let tab_fill = if c.selected_index() == Some(i) {
+                    let tab_fill = if c.selected_index().unwrap_or(0) == i {
                         hex_color(panel_fill)
                     } else {
                         track
@@ -2951,7 +3159,7 @@ fn paint_form_control(
                         true,
                         palette,
                     );
-                    if c.selected_index() == Some(i) {
+                    if c.selected_index().unwrap_or(0) == i {
                         canvas_fill_rect(
                             frame,
                             tx + 1.0,
@@ -3016,38 +3224,50 @@ fn paint_form_control(
             );
             canvas_bevel(frame, bx, by, box_size, box_size, false, palette);
             if c.checked {
-                canvas_text_font(
+                // Stroke tick, not a font glyph: always
+                // renders, thick enough to read at zoom-out.
+                let tw = (box_size * 0.16).clamp(1.5, 3.0);
+                canvas_line(
                     frame,
-                    font,
-                    "✓".to_string(),
-                    bx + box_size / 2.0,
-                    by + box_size / 2.0,
-                    box_size * 0.9,
+                    bx + box_size * 0.22,
+                    by + box_size * 0.52,
+                    bx + box_size * 0.42,
+                    by + box_size * 0.74,
                     accent,
-                    alignment::Horizontal::Center,
+                    tw,
+                );
+                canvas_line(
+                    frame,
+                    bx + box_size * 0.42,
+                    by + box_size * 0.74,
+                    bx + box_size * 0.8,
+                    by + box_size * 0.26,
+                    accent,
+                    tw,
                 );
             }
-            if show_text && !c.text.is_empty() {
-                canvas_text_font(
-                    frame,
-                    font,
-                    c.text.clone(),
-                    bx + box_size + 6.0,
-                    y + h / 2.0,
-                    text_size,
-                    fg,
-                    alignment::Horizontal::Left,
-                );
+            if show_text {
+                if let Some(label) = mock_caption(c.kind, &c.text) {
+                    canvas_text_font(
+                        frame,
+                        font,
+                        label,
+                        bx + box_size + 6.0,
+                        y + h / 2.0,
+                        text_size,
+                        fg,
+                        alignment::Horizontal::Left,
+                    );
+                }
             }
         }
         ControlKind::Dropdown => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             canvas_mini_button(frame, font, "▾", x, y, w, h, scale, palette, fg);
             if show_text {
                 let (label, color) = match c.selected_index() {
                     Some(i) => (c.items[i].clone(), fg),
-                    None => ("(no selection)".to_string(), muted),
+                    None => ("Pick one\u{2026}".to_string(), muted),
                 };
                 canvas_text_font(
                     frame,
@@ -3085,31 +3305,52 @@ fn paint_form_control(
                 &Path::circle(Point::new(knob_x, y + h / 2.0), knob_r.max(2.0)),
                 Fill::from(hex_color(palette.text)),
             );
-            if show_text && !c.text.is_empty() {
-                canvas_text_font(
-                    frame,
-                    font,
-                    c.text.clone(),
-                    px + pill_w + 8.0,
-                    y + h / 2.0,
-                    text_size,
-                    fg,
-                    alignment::Horizontal::Left,
-                );
+            if show_text {
+                if let Some(label) = mock_caption(c.kind, &c.text) {
+                    canvas_text_font(
+                        frame,
+                        font,
+                        label,
+                        px + pill_w + 8.0,
+                        y + h / 2.0,
+                        text_size,
+                        fg,
+                        alignment::Horizontal::Left,
+                    );
+                }
             }
         }
         ControlKind::RadioGroup => {
             if c.items.is_empty() {
-                if show_text {
-                    canvas_text_font(
+                // Mock two radio rows so an emptied group
+                // still reads as radios.
+                let row_h = h / 2.0;
+                for i in 0..2 {
+                    let cy = y + row_h * (i as f32 + 0.5);
+                    let r = (7.0 * scale).clamp(3.5, 8.0).min(row_h / 2.0 - 1.0);
+                    if r > 1.0 {
+                        frame.fill(
+                            &Path::circle(Point::new(x + 14.0, cy), r),
+                            Fill::from(hex_color(palette.background)),
+                        );
+                        frame.stroke(
+                            &Path::circle(Point::new(x + 14.0, cy), r),
+                            Stroke::default().with_color(muted).with_width(1.5),
+                        );
+                        if i == 0 {
+                            frame.fill(
+                                &Path::circle(Point::new(x + 14.0, cy), r * 0.55),
+                                Fill::from(accent),
+                            );
+                        }
+                    }
+                    canvas_fill_rect(
                         frame,
-                        font,
-                        "(no items)".to_string(),
-                        x + 8.0,
-                        y + h / 2.0,
-                        small_size,
-                        muted,
-                        alignment::Horizontal::Left,
+                        x + 28.0,
+                        cy - 2.0,
+                        ((w - 44.0) * if i == 0 { 0.5 } else { 0.38 }).max(8.0),
+                        4.0,
+                        hex_color_alpha(palette.muted_text, 0.55),
                     );
                 }
             } else {
@@ -3152,11 +3393,24 @@ fn paint_form_control(
             canvas_fill_rect(frame, x, y, w, h, hex_color(palette.background));
             canvas_bevel(frame, x, y, w, h, false, palette);
             let frac = (c.value / 100.0).clamp(0.0, 1.0) as f32;
-            // Classic segmented fill.
+            // Classic segmented fill over a faint full
+            // segment track, so 0% still reads as a bar.
             let seg_w = (10.0 * scale).clamp(5.0, 14.0);
             let mut sx = x + 2.0;
-            while sx + seg_w <= x + 2.0 + (w - 4.0) * frac {
-                canvas_fill_rect(frame, sx, y + 2.0, seg_w - 2.0, h - 4.0, accent);
+            while sx + seg_w <= x + w - 2.0 {
+                let filled = sx + seg_w <= x + 2.0 + (w - 4.0) * frac;
+                canvas_fill_rect(
+                    frame,
+                    sx,
+                    y + 2.0,
+                    seg_w - 2.0,
+                    h - 4.0,
+                    if filled {
+                        accent
+                    } else {
+                        hex_color_alpha(palette.accent, 0.18)
+                    },
+                );
                 sx += seg_w;
             }
             if show_text {
@@ -3178,13 +3432,16 @@ fn paint_form_control(
                 &Path::circle(Point::new(x + w / 2.0, y + h / 2.0), r),
                 Stroke::default().with_color(track).with_width(3.0),
             );
-            frame.fill(
-                &Path::circle(
-                    Point::new(x + w / 2.0, y + h / 2.0 - r),
-                    (3.5 * scale).clamp(2.0, 5.0),
-                ),
-                Fill::from(accent),
-            );
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                frame.fill(
+                    &Path::circle(
+                        Point::new(x + w / 2.0 + r * a.sin(), y + h / 2.0 - r * a.cos()),
+                        (3.5 * scale).clamp(1.5, 5.0) * (1.0 - i as f32 * 0.08),
+                    ),
+                    Fill::from(hex_color_alpha(palette.accent, 1.0 - i as f32 * 0.11)),
+                );
+            }
         }
         ControlKind::Image => {
             // The canvas cannot decode the file cheaply
@@ -3192,8 +3449,27 @@ fn paint_form_control(
             // placeholder naming the path (or its
             // absence); the generated program and the
             // flex preview show the real image.
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
+            // Wireframe X corner-to-corner (placeholder
+            // box convention) under the picture glyph.
+            canvas_line(
+                frame,
+                x + 3.0,
+                y + 3.0,
+                x + w - 3.0,
+                y + h - 3.0,
+                muted,
+                1.0,
+            );
+            canvas_line(
+                frame,
+                x + w - 3.0,
+                y + 3.0,
+                x + 3.0,
+                y + h - 3.0,
+                muted,
+                1.0,
+            );
             // Stock picture glyph: sun + mountains.
             let sun_r = (9.0 * scale).clamp(4.0, 14.0).min(w / 4.0).min(h / 4.0);
             if sun_r > 2.0 {
@@ -3280,8 +3556,7 @@ fn paint_form_control(
             );
         }
         ControlKind::SearchBox => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             if show_text {
                 canvas_text_font(
                     frame,
@@ -3306,8 +3581,7 @@ fn paint_form_control(
             }
         }
         ControlKind::SpinBox => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             canvas_mini_button(frame, font, "↕", x, y, w, h, scale, palette, fg);
             if show_text {
                 canvas_text_font(
@@ -3323,21 +3597,11 @@ fn paint_form_control(
             }
         }
         ControlKind::ListBox => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             if c.items.is_empty() {
-                if show_text {
-                    canvas_text_font(
-                        frame,
-                        font,
-                        "(no items)".to_string(),
-                        x + 8.0,
-                        y + h / 2.0,
-                        small_size,
-                        muted,
-                        alignment::Horizontal::Left,
-                    );
-                }
+                let row_h = (22.0 * scale).clamp(12.0, 26.0);
+                canvas_mock_rows(frame, x, y + 2.0, w - 12.0, h - 4.0, row_h, palette);
+                canvas_scrollbar(frame, x + w - 11.0, y + 1.0, h - 2.0, palette);
             } else {
                 let row_h = (22.0 * scale).clamp(12.0, 26.0);
                 for (i, item) in c.items.iter().enumerate() {
@@ -3362,30 +3626,43 @@ fn paint_form_control(
                         },
                         alignment::Horizontal::Left,
                     );
+                    canvas_line(
+                        frame,
+                        x + 2.0,
+                        ry + row_h,
+                        x + w - 14.0,
+                        ry + row_h,
+                        hex_color_alpha(palette.muted_text, 0.25),
+                        0.5,
+                    );
                 }
+                canvas_scrollbar(frame, x + w - 11.0, y + 1.0, h - 2.0, palette);
             }
         }
         // Gap controls batch 1 (2026-12-16): data/view
         // previews — header strip, grid lines, selected
         // row/cell highlight, tree indent + triangles.
         ControlKind::GridView | ControlKind::ListView => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             let row_h = (22.0 * scale).clamp(12.0, 26.0);
             let mut top = y;
             if c.columns.is_empty() {
-                if show_text {
-                    canvas_text_font(
-                        frame,
-                        font,
-                        "(no columns)".to_string(),
-                        x + 8.0,
-                        y + h / 2.0,
-                        small_size,
-                        muted,
-                        alignment::Horizontal::Left,
-                    );
+                // Mock header + rows + column dividers.
+                canvas_fill_rect(frame, x, y, w, row_h, track);
+                for col in 1..3 {
+                    let cx = x + w * col as f32 / 3.0;
+                    canvas_line(frame, cx, y, cx, y + h, muted, 0.5);
                 }
+                canvas_mock_rows(
+                    frame,
+                    x,
+                    y + row_h,
+                    w - 12.0,
+                    (h - row_h - 2.0).max(0.0),
+                    row_h,
+                    palette,
+                );
+                canvas_scrollbar(frame, x + w - 11.0, y + 1.0, h - 2.0, palette);
             } else {
                 let col_w = w / c.columns.len() as f32;
                 if c.show_header {
@@ -3439,23 +3716,21 @@ fn paint_form_control(
                     }
                     canvas_line(frame, x, ry + row_h, x + w, ry + row_h, muted, 0.5);
                 }
-                if c.rows.is_empty() && show_text {
-                    canvas_text_font(
+                if c.rows.is_empty() {
+                    canvas_mock_rows(
                         frame,
-                        font,
-                        "(no rows)".to_string(),
-                        x + 8.0,
-                        top + row_h / 2.0,
-                        small_size,
-                        muted,
-                        alignment::Horizontal::Left,
+                        x,
+                        top,
+                        w - 12.0,
+                        (y + h - top - 2.0).max(0.0),
+                        row_h,
+                        palette,
                     );
                 }
             }
         }
         ControlKind::TreeView => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             let row_h = (22.0 * scale).clamp(12.0, 26.0);
             let mut top = y;
             if c.show_header {
@@ -3477,16 +3752,15 @@ fn paint_form_control(
                 top += row_h;
             }
             let rows = visible_tree_rows(&c.nodes);
-            if rows.is_empty() && show_text {
-                canvas_text_font(
+            if rows.is_empty() {
+                canvas_mock_rows(
                     frame,
-                    font,
-                    "(no nodes)".to_string(),
-                    x + 8.0,
-                    top + row_h / 2.0,
-                    small_size,
-                    muted,
-                    alignment::Horizontal::Left,
+                    x + 14.0,
+                    top,
+                    (w - 26.0).max(0.0),
+                    (y + h - top - 2.0).max(0.0),
+                    row_h,
+                    palette,
                 );
             }
             for (i, row) in rows.iter().enumerate() {
@@ -3550,14 +3824,24 @@ fn paint_form_control(
         }
         // Toolbox batch 1 (Tier 2 Stage 5) previews.
         ControlKind::TextArea => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             if show_text {
                 let (content, color) = if c.text.is_empty() {
                     (c.placeholder.clone(), muted)
                 } else {
                     (c.text.clone(), fg)
                 };
+                if content.trim().is_empty() {
+                    canvas_mock_rows(
+                        frame,
+                        x,
+                        y + 4.0,
+                        w - 12.0,
+                        (h - 8.0).max(0.0),
+                        text_size * 1.4,
+                        palette,
+                    );
+                }
                 for (i, line) in content.lines().take(12).enumerate() {
                     let ly = y + text_size + i as f32 * text_size * 1.4;
                     if ly > y + h - 4.0 {
@@ -3672,8 +3956,7 @@ fn paint_form_control(
             }
         }
         ControlKind::DateBox => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             canvas_mini_button(frame, font, "▦", x, y, w, h, scale, palette, accent);
             if show_text {
                 let (label, color) = if c.text.trim().is_empty() {
@@ -3694,8 +3977,7 @@ fn paint_form_control(
             }
         }
         ControlKind::ColorButton => {
-            frame.fill(&rect, Fill::from(hex_color(palette.hover)));
-            canvas_bevel(frame, x, y, w, h, true, palette);
+            canvas_button_face(frame, x, y, w, h, hex_color(palette.hover), palette);
             canvas_mini_button(frame, font, "▾", x, y, w, h, scale, palette, fg);
             let swatch = (h - 10.0).clamp(8.0, 28.0).min(w);
             canvas_fill_rect(
@@ -3729,8 +4011,7 @@ fn paint_form_control(
             }
         }
         ControlKind::FileChooser => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             canvas_mini_button(frame, font, "⇪", x, y, w, h, scale, palette, fg);
             if show_text {
                 let label = if c.path.trim().is_empty() {
@@ -3751,8 +4032,7 @@ fn paint_form_control(
             }
         }
         ControlKind::MenuButton => {
-            frame.fill(&rect, Fill::from(hex_color(palette.hover)));
-            canvas_bevel(frame, x, y, w, h, true, palette);
+            canvas_button_face(frame, x, y, w, h, hex_color(palette.hover), palette);
             if show_text {
                 canvas_text_font(
                     frame,
@@ -3784,7 +4064,7 @@ fn paint_form_control(
                     canvas_text_font(
                         frame,
                         font,
-                        "(no toolbar items)".to_string(),
+                        "New  Open  Save".to_string(),
                         x + 8.0,
                         y + h / 2.0,
                         small_size,
@@ -3796,21 +4076,13 @@ fn paint_form_control(
                 let seg_w = w / c.items.len() as f32;
                 for (i, item) in c.items.iter().enumerate() {
                     let sx = x + i as f32 * seg_w;
-                    canvas_fill_rect(
+                    canvas_button_face(
                         frame,
                         sx + 3.0,
                         y + 4.0,
-                        seg_w - 6.0,
-                        h - 8.0,
+                        (seg_w - 6.0).max(0.0),
+                        (h - 8.0).max(0.0),
                         hex_color(palette.hover),
-                    );
-                    canvas_bevel(
-                        frame,
-                        sx + 3.0,
-                        y + 4.0,
-                        seg_w - 6.0,
-                        h - 8.0,
-                        true,
                         palette,
                     );
                     if show_text {
@@ -3862,8 +4134,7 @@ fn paint_form_control(
             }
         }
         ControlKind::PasswordBox => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             canvas_mini_button(frame, font, "◉", x, y, w, h, scale, palette, muted);
             if show_text {
                 let (label, color) = if c.placeholder.is_empty() {
@@ -4066,8 +4337,7 @@ fn paint_form_control(
             }
         }
         ControlKind::ComboBox => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             canvas_mini_button(frame, font, "▾", x, y, w, h, scale, palette, fg);
             if show_text {
                 let (label, color) = if c.text.is_empty() {
@@ -4088,8 +4358,7 @@ fn paint_form_control(
             }
         }
         ControlKind::ValueBox => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             canvas_mini_button(frame, font, "↕", x, y, w, h, scale, palette, fg);
             if show_text {
                 canvas_text_font(
@@ -4105,8 +4374,7 @@ fn paint_form_control(
             }
         }
         ControlKind::MaskBox => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             if show_text {
                 let (label, color) = if c.text.is_empty() {
                     (mask_skeleton(&c.mask), muted)
@@ -4126,8 +4394,7 @@ fn paint_form_control(
             }
         }
         ControlKind::TimeBox => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             canvas_mini_button(frame, font, "◷", x, y, w, h, scale, palette, accent);
             if show_text {
                 let color = if parse_time(&c.text).is_some() {
@@ -4151,8 +4418,7 @@ fn paint_form_control(
         // paint, identity colours: softer purple active,
         // greyed outline non-active.
         ControlKind::WebView => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             // Address bar strip + Pluto seam note: the
             // designer shows where the page will live,
             // honestly labelled until Pluto embeds.
@@ -4194,6 +4460,15 @@ fn paint_form_control(
                     hex_color("#CF7DFF"),
                     alignment::Horizontal::Center,
                 );
+                canvas_mock_rows(
+                    frame,
+                    x + 6.0,
+                    y + h / 2.0 + text_size * 1.6,
+                    (w - 12.0).max(0.0),
+                    (h / 2.0 - text_size * 1.8).max(0.0),
+                    18.0,
+                    palette,
+                );
                 canvas_text_font(
                     frame,
                     font,
@@ -4207,8 +4482,7 @@ fn paint_form_control(
             }
         }
         ControlKind::FileView | ControlKind::DirView => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             canvas_fill_rect(
                 frame,
                 x + 2.0,
@@ -4270,22 +4544,20 @@ fn paint_form_control(
                     );
                 }
                 if c.items.is_empty() {
-                    canvas_text_font(
+                    canvas_mock_rows(
                         frame,
-                        font,
-                        "(no items)".to_string(),
-                        x + 10.0,
-                        y + 36.0,
-                        small_size,
-                        muted,
-                        alignment::Horizontal::Left,
+                        x + 4.0,
+                        y + 24.0,
+                        (w - 8.0).max(0.0),
+                        (h - 28.0).max(0.0),
+                        20.0,
+                        palette,
                     );
                 }
             }
         }
         ControlKind::FontChooser => {
-            frame.fill(&rect, Fill::from(hex_color(palette.hover)));
-            canvas_bevel(frame, x, y, w, h, true, palette);
+            canvas_button_face(frame, x, y, w, h, hex_color(palette.hover), palette);
             canvas_mini_button(
                 frame,
                 font,
@@ -4317,8 +4589,7 @@ fn paint_form_control(
             }
         }
         ControlKind::ColorChooser => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             canvas_mini_button(frame, font, "◑", x, y, w, h, scale, palette, fg);
             let swatch = (h - 10.0).clamp(8.0, 28.0).min(w);
             canvas_fill_rect(
@@ -4398,8 +4669,7 @@ fn paint_form_control(
             }
         }
         ControlKind::IconView => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             if show_text {
                 let cols = ((w / 76.0) as usize).max(1);
                 for (i, item) in c.items.iter().enumerate() {
@@ -4443,7 +4713,7 @@ fn paint_form_control(
                     canvas_text_font(
                         frame,
                         font,
-                        "(no icons)".to_string(),
+                        "▣  ▣  ▣".to_string(),
                         x + 10.0,
                         y + 20.0,
                         small_size,
@@ -4505,7 +4775,7 @@ fn paint_form_control(
                     canvas_text_font(
                         frame,
                         font,
-                        "(no buttons)".to_string(),
+                        "OK    Cancel".to_string(),
                         x + 8.0,
                         y + h / 2.0,
                         small_size,
@@ -4524,21 +4794,13 @@ fn paint_form_control(
                     } else {
                         hex_color(palette.hover)
                     };
-                    canvas_fill_rect(
+                    canvas_button_face(
                         frame,
                         sx + 4.0,
                         y + 5.0,
                         (seg_w - 8.0).max(0.0),
                         (h - 10.0).max(0.0),
                         fill,
-                    );
-                    canvas_bevel(
-                        frame,
-                        sx + 4.0,
-                        y + 5.0,
-                        (seg_w - 8.0).max(0.0),
-                        (h - 10.0).max(0.0),
-                        true,
                         palette,
                     );
                     if show_text {
@@ -4558,29 +4820,60 @@ fn paint_form_control(
             }
         }
         ControlKind::Button => {
-            // Classic raised push button.
-            frame.fill(&rect, Fill::from(hex_color(&c.bg)));
-            canvas_bevel(frame, x, y, w, h, true, palette);
+            // Raised push button: shadow + gloss + shade
+            // + bevel (canvas_button_face), caption below.
+            canvas_button_face(frame, x, y, w, h, hex_color(&c.bg), palette);
         }
         ControlKind::Label => {
-            // Plain label: no box unless recoloured.
+            // Plain label: no box unless recoloured;
+            // empty text mocks a text line (caption below
+            // falls back to the kind label).
             if c.bg != "#4A4A4A" {
                 frame.fill(&rect, Fill::from(hex_color(&c.bg)));
             }
         }
         ControlKind::TextBox => {
-            frame.fill(&rect, Fill::from(hex_color(entry_fill)));
-            canvas_bevel(frame, x, y, w, h, false, palette);
-            if show_text && !c.text.is_empty() {
-                canvas_text_font(
+            canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
+            if show_text {
+                if c.text.is_empty() {
+                    // Placeholder (or a bare caret) so an
+                    // empty entry still reads as an entry.
+                    let hint = if c.placeholder.is_empty() {
+                        "Type here\u{2026}".to_string()
+                    } else {
+                        c.placeholder.clone()
+                    };
+                    canvas_text_font(
+                        frame,
+                        font,
+                        hint,
+                        x + 14.0,
+                        y + h / 2.0,
+                        text_size,
+                        muted,
+                        alignment::Horizontal::Left,
+                    );
+                } else {
+                    canvas_text_font(
+                        frame,
+                        font,
+                        c.text.clone(),
+                        x + 8.0,
+                        y + h / 2.0,
+                        text_size,
+                        fg,
+                        alignment::Horizontal::Left,
+                    );
+                }
+                // Text caret at the entry's left edge.
+                canvas_line(
                     frame,
-                    font,
-                    c.text.clone(),
                     x + 8.0,
-                    y + h / 2.0,
-                    text_size,
-                    fg,
-                    alignment::Horizontal::Left,
+                    y + h * 0.25,
+                    x + 8.0,
+                    y + h * 0.75,
+                    accent,
+                    1.5,
                 );
             }
         }
@@ -4652,20 +4945,30 @@ fn paint_form_control(
         c.kind,
         ControlKind::Button | ControlKind::Label | ControlKind::Panel
     );
-    if !draws_own_text && !c.text.is_empty() && h >= 12.0 {
-        let size = ((base_size + 1.0) * scale).clamp(7.0, 64.0);
-        let est_w = c.text.chars().count() as f32 * size * 0.55;
-        if est_w <= w * 0.9 {
-            frame.fill_text(Text {
-                content: c.text.clone(),
-                position: Point::new(x + w / 2.0, y + h / 2.0),
-                color: hex_color(&c.fg),
-                size: size.into(),
-                font,
-                align_x: alignment::Horizontal::Center.into(),
-                align_y: alignment::Vertical::Center,
-                ..Default::default()
-            });
+    if !draws_own_text && h >= 12.0 {
+        if let Some(caption) = mock_caption(c.kind, &c.text) {
+            let size = ((base_size + 1.0) * scale).clamp(7.0, 64.0);
+            // Truncate with … to the face instead of the
+            // caption vanishing when it does not fit whole.
+            let fits = ((w * 0.9) / (size * 0.55)).floor() as usize;
+            if fits >= 2 {
+                let content = if caption.chars().count() <= fits {
+                    caption
+                } else {
+                    let kept: String = caption.chars().take(fits - 1).collect();
+                    format!("{kept}\u{2026}")
+                };
+                frame.fill_text(Text {
+                    content,
+                    position: Point::new(x + w / 2.0, y + h / 2.0),
+                    color: hex_color(&c.fg),
+                    size: size.into(),
+                    font,
+                    align_x: alignment::Horizontal::Center.into(),
+                    align_y: alignment::Vertical::Center,
+                    ..Default::default()
+                });
+            }
         }
     }
     // No name tag here: the wireframe overlay pass in
@@ -5492,17 +5795,16 @@ fn draw_form_canvas(
         // the frame's top-left. Truncated to the control
         // width; skipped only when the control is too
         // small on screen to hold two characters.
-        if h >= 15.0 {
+        if h >= 15.0 && wireframe_chip_visible(c.kind, h, is_selected) {
             if let Some(tag) = wireframe_tag(&c.name, w - 8.0) {
                 let chip_w = tag.chars().count() as f32 * 6.6 + 8.0;
                 // Containers tag bottom-left so the chip
                 // never covers a Frame caption / Tabs strip
                 // along the top edge.
-                let chip_y = if c.kind.is_container() && h > 40.0 {
-                    y + h - 19.0
-                } else {
-                    y + 4.0
-                };
+                // Bottom-left always: the top of the face
+                // (tab strip, checkbox, caption) stays
+                // readable as the control it mocks.
+                let chip_y = y + h - 19.0;
                 canvas_fill_rect(
                     frame,
                     x + 4.0,
@@ -32046,6 +32348,29 @@ mod tests {
         assert!(cut.chars().count() as f32 * 6.6 + 8.0 <= 60.0 + 6.6);
         assert_eq!(wireframe_tag("txtURL", 12.0), None);
         assert_eq!(wireframe_tag("ab", 30.0).as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn canvas_mock_caption_and_chip_visibility() {
+        // Joel, 2026-12-23: buttons look like buttons —
+        // a cleared caption still mocks the kind, entries
+        // mock a caret instead, and the name chip stops
+        // covering short face-labelled controls.
+        assert_eq!(
+            mock_caption(ControlKind::Button, "").as_deref(),
+            Some("Button")
+        );
+        assert_eq!(
+            mock_caption(ControlKind::Button, "Save").as_deref(),
+            Some("Save")
+        );
+        assert_eq!(mock_caption(ControlKind::TextBox, ""), None);
+        assert_eq!(mock_caption(ControlKind::Panel, ""), None);
+        assert!(!wireframe_chip_visible(ControlKind::Button, 36.0, false));
+        assert!(wireframe_chip_visible(ControlKind::Button, 36.0, true));
+        assert!(wireframe_chip_visible(ControlKind::ListBox, 140.0, false));
+        assert!(wireframe_chip_visible(ControlKind::Panel, 30.0, false));
+        assert!(!wireframe_chip_visible(ControlKind::CheckBox, 28.0, false));
     }
 
     #[test]

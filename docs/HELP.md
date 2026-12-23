@@ -82,10 +82,16 @@ This is the full help. It is the source for the online wiki page
   generated code is unchanged.
 - **Wireframe canvas**: over a dotted grid (visible through
   container fills), every control and container carries a
-  visible wireframe outline and a name chip (containers are
-  double-framed and tagged bottom-left; the selected control
-  gets a dashed frame plus resize handles), so empty controls
-  never vanish into the form. Designer-only chrome.
+  visible wireframe outline (containers double-framed; name
+  chip bottom-left, skipped on short face-labelled controls
+  unless selected; the selected control gets a dashed frame
+  plus resize handles), so empty controls never vanish into
+  the form. Each kind mocks itself recognisably even when
+  empty: raised gloss/shadow buttons, sunken entries with a
+  caret/placeholder, checkbox tick, combo arrow cell, slider
+  ticks, segmented progress, mock tab heads, skeleton rows
+  for empty lists/grids/trees, wireframe-X image box.
+  Designer-only chrome; generated code is unchanged.
 - **Canvas** (centre): drag to move, drag handles to resize (snap to
   grid and to other controls, with alignment guides), Ctrl-click for
   multi-select, arrow keys nudge, Delete/Duplicate/Copy/Cut/Paste/Lock
