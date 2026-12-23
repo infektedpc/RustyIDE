@@ -193,20 +193,20 @@ const PLUTO_DARK: ThemePalette = ThemePalette {
     status_text: "#FFFFFF",
     canvas_background: "#2E2E2E",
     canvas_grid: "#FFFFFF",
-    canvas_grid_alpha: 0.10,
+    canvas_grid_alpha: 0.24,
     canvas_border: "#A1C0EB",
     canvas_title_background: "#3E88FF",
     canvas_title_text: "#FFFFFF",
     canvas_control_track: "#4A4A4A",
     canvas_panel_default: "#3A3A3A",
     canvas_control_border: "#FFFFFF",
-    canvas_control_border_alpha: 0.35,
+    canvas_control_border_alpha: 0.90,
     canvas_name_tag: "#FFFFFF",
-    canvas_name_tag_alpha: 0.55,
+    canvas_name_tag_alpha: 0.95,
     shadow_alpha: 0.35,
     selection: "#3E88FF",
     container_guide: "#808080",
-    container_guide_alpha: 0.25,
+    container_guide_alpha: 0.80,
     drop_indicator: "#00D973",
     checker_light: "#383838",
     checker_dark: "#292929",
@@ -241,20 +241,20 @@ const PLUTO_LIGHT: ThemePalette = ThemePalette {
     status_text: "#17202A",
     canvas_background: "#F7F9FC",
     canvas_grid: "#17202A",
-    canvas_grid_alpha: 0.14,
+    canvas_grid_alpha: 0.24,
     canvas_border: "#145FC0",
     canvas_title_background: "#145FC0",
     canvas_title_text: "#FFFFFF",
     canvas_control_track: "#C9D4E0",
     canvas_panel_default: "#DCE6F2",
     canvas_control_border: "#17202A",
-    canvas_control_border_alpha: 0.35,
+    canvas_control_border_alpha: 0.90,
     canvas_name_tag: "#17202A",
-    canvas_name_tag_alpha: 0.65,
+    canvas_name_tag_alpha: 0.95,
     shadow_alpha: 0.18,
     selection: "#145FC0",
     container_guide: "#435364",
-    container_guide_alpha: 0.35,
+    container_guide_alpha: 0.80,
     drop_indicator: "#007A3D",
     checker_light: "#FFFFFF",
     checker_dark: "#D9E1E8",
@@ -289,20 +289,20 @@ const PLUTO_PURPLE: ThemePalette = ThemePalette {
     status_text: "#FFFFFF",
     canvas_background: "#2E2E2E",
     canvas_grid: "#FFFFFF",
-    canvas_grid_alpha: 0.10,
+    canvas_grid_alpha: 0.24,
     canvas_border: "#A1C0EB",
     canvas_title_background: "#CF7DFF",
     canvas_title_text: "#2E2E2E",
     canvas_control_track: "#4A4A4A",
     canvas_panel_default: "#3A3A3A",
     canvas_control_border: "#FFFFFF",
-    canvas_control_border_alpha: 0.35,
+    canvas_control_border_alpha: 0.90,
     canvas_name_tag: "#FFFFFF",
-    canvas_name_tag_alpha: 0.55,
+    canvas_name_tag_alpha: 0.95,
     shadow_alpha: 0.35,
     selection: "#CF7DFF",
     container_guide: "#808080",
-    container_guide_alpha: 0.25,
+    container_guide_alpha: 0.80,
     drop_indicator: "#00D973",
     checker_light: "#383838",
     checker_dark: "#292929",
@@ -335,20 +335,20 @@ const HIGH_CONTRAST_DARK: ThemePalette = ThemePalette {
     status_text: "#FFFFFF",
     canvas_background: "#050505",
     canvas_grid: "#FFFFFF",
-    canvas_grid_alpha: 0.28,
+    canvas_grid_alpha: 0.38,
     canvas_border: "#FFFFFF",
     canvas_title_background: "#7FB3FF",
     canvas_title_text: "#000000",
     canvas_control_track: "#333333",
     canvas_panel_default: "#222222",
     canvas_control_border: "#FFFFFF",
-    canvas_control_border_alpha: 0.65,
+    canvas_control_border_alpha: 1.0,
     canvas_name_tag: "#FFFFFF",
-    canvas_name_tag_alpha: 0.85,
+    canvas_name_tag_alpha: 1.0,
     shadow_alpha: 0.60,
     selection: "#7FB3FF",
     container_guide: "#FFFFFF",
-    container_guide_alpha: 0.45,
+    container_guide_alpha: 0.95,
     drop_indicator: "#00FF88",
     checker_light: "#2A2A2A",
     checker_dark: "#101010",
@@ -472,6 +472,39 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), ThemeId::ALL.len());
+    }
+
+    #[test]
+    fn designer_wireframe_chrome_is_visible_in_every_theme() {
+        // Joel, 2026-12-23 (Gambas screenshot): every
+        // control/container on the designer canvas gets a
+        // visible wireframe outline + name label over a
+        // dotted grid. Faint alphas made empty controls
+        // vanish, so the designer-only chrome alphas have
+        // floors in every theme.
+        for theme in ThemeId::ALL {
+            let p = theme.palette();
+            assert!(
+                p.canvas_grid_alpha >= 0.2,
+                "{} grid too faint",
+                theme.label()
+            );
+            assert!(
+                p.canvas_control_border_alpha >= 0.85,
+                "{} wireframe too faint",
+                theme.label()
+            );
+            assert!(
+                p.canvas_name_tag_alpha >= 0.9,
+                "{} name tag too faint",
+                theme.label()
+            );
+            assert!(
+                p.container_guide_alpha >= 0.75,
+                "{} container guide too faint",
+                theme.label()
+            );
+        }
     }
 
     #[test]

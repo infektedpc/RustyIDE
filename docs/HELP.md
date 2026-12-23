@@ -80,6 +80,12 @@ This is the full help. It is the source for the online wiki page
   (Dropdown/DateBox/FileChooser…), stock picture glyph, dashed
   non-visual Timer icon, disabled controls greyed. Designer-only;
   generated code is unchanged.
+- **Wireframe canvas**: over a dotted grid (visible through
+  container fills), every control and container carries a
+  visible wireframe outline and a name chip (containers are
+  double-framed and tagged bottom-left; the selected control
+  gets a dashed frame plus resize handles), so empty controls
+  never vanish into the form. Designer-only chrome.
 - **Canvas** (centre): drag to move, drag handles to resize (snap to
   grid and to other controls, with alignment guides), Ctrl-click for
   multi-select, arrow keys nudge, Delete/Duplicate/Copy/Cut/Paste/Lock

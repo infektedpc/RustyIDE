@@ -320,6 +320,52 @@ fn canvas_line(frame: &mut Frame, x1: f32, y1: f32, x2: f32, y2: f32, color: Col
     );
 }
 
+/// Dashed rect for the designer wireframe overlay
+/// (selected control, Gambas-style): 6px dash, 4px gap,
+/// drawn as plain segments — the pinned iced Stroke has
+/// no dash the canvas code relies on elsewhere (Timer
+/// icon dashes the same way).
+fn canvas_dashed_rect(frame: &mut Frame, x: f32, y: f32, w: f32, h: f32, color: Color, width: f32) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let dash = 6.0;
+    let mut dx = x;
+    while dx < x + w {
+        let end = (dx + dash).min(x + w);
+        canvas_line(frame, dx, y, end, y, color, width);
+        canvas_line(frame, dx, y + h, end, y + h, color, width);
+        dx += dash + 4.0;
+    }
+    let mut dy = y;
+    while dy < y + h {
+        let end = (dy + dash).min(y + h);
+        canvas_line(frame, x, dy, x, end, color, width);
+        canvas_line(frame, x + w, dy, x + w, end, color, width);
+        dy += dash + 4.0;
+    }
+}
+
+/// Name-tag text for the wireframe overlay, truncated
+/// with an ellipsis to fit `max_px` at the tag's fixed
+/// screen size so a long name never spills past its
+/// control. `None` when not even two characters fit —
+/// the outline still shows, the tag waits for zoom.
+fn wireframe_tag(name: &str, max_px: f32) -> Option<String> {
+    // ~6.6px per char at the 11px tag size + chip padding.
+    let fits = ((max_px - 8.0) / 6.6).floor() as i32;
+    if fits < 2 {
+        return None;
+    }
+    let fits = fits as usize;
+    if name.chars().count() <= fits {
+        Some(name.to_string())
+    } else {
+        let kept: String = name.chars().take(fits - 1).collect();
+        Some(format!("{kept}\u{2026}"))
+    }
+}
+
 // Gambas-look designer rendering (Erin, 2026-12-16:
 // "then do gambas look controls"): classic native-style
 // widgets in the Pluto palette — raised buttons, sunken
@@ -4622,20 +4668,11 @@ fn paint_form_control(
             });
         }
     }
-    // Small name tag under the control, so the canvas is
-    // readable even for empty-text controls — only at a
-    // scale where it fits inside the rect.
-    if scale >= 0.5 && h >= 16.0 {
-        frame.fill_text(Text {
-            content: c.name.clone(),
-            position: Point::new(x + 2.0, y + h - 4.0),
-            color: hex_color_alpha(palette.canvas_name_tag, palette.canvas_name_tag_alpha),
-            size: (9.0 * scale).max(7.0).into(),
-            align_x: alignment::Horizontal::Left.into(),
-            align_y: alignment::Vertical::Bottom,
-            ..Default::default()
-        });
-    }
+    // No name tag here: the wireframe overlay pass in
+    // `draw_form_canvas` draws every visible control's
+    // outline + name chip on top of all control paint
+    // (Joel, 2026-12-23), so containers cannot cover a
+    // child's tag and vice versa.
 }
 
 impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
@@ -5207,7 +5244,7 @@ fn draw_form_canvas(
             let mut gx = fx + step;
             while gx < fx + fw {
                 frame.fill(
-                    &Path::circle(Point::new(gx, gy), (1.2 * scale).max(0.8)),
+                    &Path::circle(Point::new(gx, gy), (1.6 * scale).max(1.0)),
                     Fill::from(hex_color_alpha(
                         data.palette.canvas_grid,
                         data.palette.canvas_grid_alpha,
@@ -5344,6 +5381,150 @@ fn draw_form_canvas(
                 );
             },
         );
+    }
+    // Wireframe overlay (Joel, 2026-12-23, Gambas
+    // screenshot): EVERY visible control/container gets
+    // a visible outline + name chip, designer-only
+    // chrome painted over all control paint so an
+    // empty Panel/Label/TextBox can never vanish into
+    // the form and a container fill cannot cover a
+    // child's frame. Containers get a double frame
+    // (outer guide colour + 4px-inset inner line, the
+    // Bright & Cool 4px inset), selected controls a
+    // dashed selection frame (handles draw last below),
+    // the multi-select primary the highlight colour.
+    // The dotted grid is re-dotted over container fills
+    // first, Gambas-style, so the grid reads through
+    // panels instead of stopping at their edges.
+    if scale >= 0.35 {
+        let step = GRID_SPACING * scale;
+        let mut gy = fy + step;
+        while gy < fy + fh {
+            let mut gx = fx + step;
+            while gx < fx + fw {
+                frame.fill(
+                    &Path::circle(Point::new(gx, gy), (1.6 * scale).max(1.0)),
+                    Fill::from(hex_color_alpha(
+                        data.palette.canvas_grid,
+                        data.palette.canvas_grid_alpha * 0.55,
+                    )),
+                );
+                gx += step;
+            }
+            gy += step;
+        }
+    }
+    for c in &data.form.controls {
+        let Some(clip) = data.form.visible_rect(&c.id) else {
+            continue;
+        };
+        let (x, y, w, h) = control_rect(
+            t,
+            clip.0 as f32,
+            clip.1 as f32,
+            clip.2 as f32,
+            clip.3 as f32,
+        );
+        if w < 2.0 || h < 2.0 {
+            continue;
+        }
+        let is_primary =
+            data.selected_set.len() > 1 && data.selected.as_deref() == Some(c.id.as_str());
+        let is_selected = data.selected_set.contains(&c.id);
+        if is_selected {
+            canvas_dashed_rect(
+                frame,
+                x,
+                y,
+                w,
+                h,
+                hex_color(if is_primary {
+                    data.palette.highlight
+                } else {
+                    data.palette.selection
+                }),
+                2.0,
+            );
+        } else if c.kind.is_container() {
+            canvas_stroke_rect(
+                frame,
+                x,
+                y,
+                w,
+                h,
+                hex_color_alpha(
+                    data.palette.container_guide,
+                    data.palette.container_guide_alpha,
+                ),
+                1.5,
+            );
+            if w > 12.0 && h > 12.0 {
+                canvas_stroke_rect(
+                    frame,
+                    x + 4.0,
+                    y + 4.0,
+                    w - 8.0,
+                    h - 8.0,
+                    hex_color_alpha(
+                        data.palette.container_guide,
+                        data.palette.container_guide_alpha * 0.55,
+                    ),
+                    1.0,
+                );
+            }
+        } else {
+            canvas_stroke_rect(
+                frame,
+                x,
+                y,
+                w,
+                h,
+                hex_color_alpha(
+                    data.palette.canvas_control_border,
+                    data.palette.canvas_control_border_alpha,
+                ),
+                1.25,
+            );
+        }
+        // Name chip: fixed readable screen size (like the
+        // resize handles), dark chip behind the text so
+        // it reads over any authored bg, 4px inset from
+        // the frame's top-left. Truncated to the control
+        // width; skipped only when the control is too
+        // small on screen to hold two characters.
+        if h >= 15.0 {
+            if let Some(tag) = wireframe_tag(&c.name, w - 8.0) {
+                let chip_w = tag.chars().count() as f32 * 6.6 + 8.0;
+                // Containers tag bottom-left so the chip
+                // never covers a Frame caption / Tabs strip
+                // along the top edge.
+                let chip_y = if c.kind.is_container() && h > 40.0 {
+                    y + h - 19.0
+                } else {
+                    y + 4.0
+                };
+                canvas_fill_rect(
+                    frame,
+                    x + 4.0,
+                    chip_y,
+                    chip_w.min((w - 8.0).max(0.0)),
+                    15.0,
+                    hex_color_alpha(data.palette.background, 0.88),
+                );
+                canvas_text(
+                    frame,
+                    tag,
+                    x + 8.0,
+                    chip_y + 7.5,
+                    11.0,
+                    hex_color_alpha(
+                        data.palette.canvas_name_tag,
+                        data.palette.canvas_name_tag_alpha,
+                    ),
+                    alignment::Horizontal::Left,
+                );
+            }
+        }
     }
     // Alignment guides (Tier 1): accent lines across
     // the form at the snapped edge/centre.
@@ -31852,6 +32033,19 @@ mod tests {
             assert!(toolbox_tooltip_text(kind, None).starts_with(kind.label()));
             assert!(toolbox_status_text(Some(kind), None).starts_with(kind.label()));
         }
+    }
+
+    #[test]
+    fn wireframe_tag_fits_truncates_or_waits_for_zoom() {
+        // Joel, 2026-12-23: every control's name label
+        // visible on the wireframed canvas, never
+        // spilling past its own frame.
+        assert_eq!(wireframe_tag("txtURL", 200.0).as_deref(), Some("txtURL"));
+        let cut = wireframe_tag("txtVeryLongControlName", 60.0).unwrap();
+        assert!(cut.ends_with('\u{2026}'), "{cut}");
+        assert!(cut.chars().count() as f32 * 6.6 + 8.0 <= 60.0 + 6.6);
+        assert_eq!(wireframe_tag("txtURL", 12.0), None);
+        assert_eq!(wireframe_tag("ab", 30.0).as_deref(), Some("ab"));
     }
 
     #[test]
