@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 /// `#FFFFFF` text, `#3E88FF` accent, `#A1C0EB` secondary,
 /// `#CF7DFF` highlight purple, `#232323` status bar. No
 /// Ubuntu purple/orange anywhere.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ThemeId {
     #[default]
     PlutoDark,

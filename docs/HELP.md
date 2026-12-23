@@ -49,12 +49,14 @@ This is the full help. It is the source for the online wiki page
 - Tabs across the top: .form/.class/Flex/files, **+** after the last
   tab creates a form+class pair or a code file. Content-sized.
 - **Toolbox** (right pane tab, Gambas-style): category section
-  headers over a dense **icon-only** grid — no text labels; hover an
-  icon and the tooltip + status line name it. Search box and category
+  headers over an **icon-only** grid in the widened right pane — no
+  text labels; hover an icon and the single-line tooltip + status
+  line name it (no wrapping or resizing on hover). Search box and category
   chips filter live (Basic / Input / Choice / Containers / Menus &
-  bars / Data & views / Non-visual). Click an icon, then click the
-  canvas to place it (double-click inserts at the form centre, Esc
-  disarms). No separate All Tools window.
+  bars / Data & views / Non-visual). Drag an icon onto the canvas and release to drop it there, or
+  click an icon then click the canvas to place it (double-click
+  inserts at the form centre, Esc disarms). Drag placed controls
+  on the canvas to move them. No separate All Tools window.
 - **Toolkit is automatic** (Gambas-style): the badge in the designer
   title bar shows the project GUI toolkit — a GTK project's form is a
   GTK form and its Toolbox/All Tools show just GTK tools (45 of 50;

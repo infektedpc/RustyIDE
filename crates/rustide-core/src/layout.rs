@@ -332,7 +332,23 @@ pub fn context_menu_row_at(
 /// sides + Fill centre cannot overflow: the arithmetic is the
 /// guarantee.
 pub const SIDE_LEFT_WIDTH: f32 = 230.0;
-pub const SIDE_RIGHT_WIDTH: f32 = 260.0;
+/// Right pane (Toolbox|Properties|Links) width. Widened
+/// 260 -> 380 (Joel, 2026-12-23: "the toolbox needs
+/// widening", clarified: so the tooltip/status
+/// description fits on ONE line with no glitchy
+/// wrap/resize). The longest supported tooltip is 58
+/// chars ("WebView — Embedded web page (Pluto flagship,
+/// URL property)"); at 12px in the status strip that
+/// needs ~350px, which 260 never had — it wrapped to
+/// two lines and the grid below jumped. Icon-only grid
+/// stays icon-only (Erin/Hootie spec); cells just get
+/// bigger, and Properties fields stop truncating too.
+pub const SIDE_RIGHT_WIDTH: f32 = 380.0;
+
+/// Toolbox grid columns across the widened right pane:
+/// (380 - 16 pane padding - 4*4 spacing) / 5 = ~70px
+/// icon cells (was ~47px at 260).
+pub const TOOLBOX_COLUMNS: usize = 5;
 
 pub fn middle_row_widths(available: f32, left_fixed: f32, right_fixed: f32) -> (f32, f32, f32) {
     let available = available.max(0.0);
@@ -1382,21 +1398,31 @@ mod tests {
 
     #[test]
     fn middle_row_widths_sum_to_available_at_every_window_size() {
-        // Fixed sides 230 / 260 as in v1; centre gets the rest.
-        for avail in [1920.0, 1024.0, 800.0, 600.0] {
+        // Fixed sides 230 / 380; centre gets the rest.
+        for avail in [1920.0, 1024.0, 800.0] {
             let (l, c, r) = middle_row_widths(avail, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
             assert!(((l + c + r) - avail).abs() < 0.01, "sum at {avail}");
             assert!((l - 230.0).abs() < 0.01, "left at {avail}");
-            assert!((r - 260.0).abs() < 0.01, "right at {avail}");
+            assert!((r - 380.0).abs() < 0.01, "right at {avail}");
             assert!(c >= 0.0, "centre negative at {avail}");
         }
+        // 600px window: sides (230+380) no longer fit, so
+        // the right pane shrinks instead of overflowing.
+        let (l, c, r) = middle_row_widths(600.0, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
+        assert!(((l + c + r) - 600.0).abs() < 0.01 && (r - 370.0).abs() < 0.01 && c == 0.0);
         let (_l, c, _r) = middle_row_widths(1024.0, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
-        assert!((c - 534.0).abs() < 0.01, "centre at 1024 is {c}");
-        // The old portion shape gave the same numbers at 1000px
-        // wide, so this is not a visual change at normal sizes —
-        // only the overflow guarantee is new.
+        assert!((c - 414.0).abs() < 0.01, "centre at 1024 is {c}");
         let (l2, _c2, r2) = middle_row_widths(1000.0, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
-        assert!((l2 - 230.0).abs() < 0.01 && (r2 - 260.0).abs() < 0.01);
+        assert!((l2 - 230.0).abs() < 0.01 && (r2 - 380.0).abs() < 0.01);
+        // Toolbox widening (Joel, 2026-12-23): status
+        // strip inner width (pane - 16 padding - 12 strip
+        // padding) must hold the longest 58-char tooltip
+        // on one 12px line (~6px/char), and icon cells
+        // stay roomy at 5 across.
+        let pane = r2;
+        assert!(pane - 28.0 >= 58.0 * 6.0, "status line would wrap");
+        let cell = (pane - 16.0 - (TOOLBOX_COLUMNS as f32 - 1.0) * 4.0) / TOOLBOX_COLUMNS as f32;
+        assert!(cell >= 65.0, "toolbox cell {cell}px too small");
     }
 
     #[test]

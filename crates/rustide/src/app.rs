@@ -90,6 +90,7 @@ use rustide_core::layout::{
     resize_rect, ruler_step, scale_rects_to_bbox, selection_bbox, snap_move_to_guides,
     snap_resize_to_guides, snap_value, truncate_middle, window_to_form, zoom_at_cursor, zoom_step,
     Guide, LayoutOp, Rect, ResizeHandle, CONTEXT_MENU_ROW_H, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH,
+    TOOLBOX_COLUMNS,
 };
 use rustide_core::mcp::{self, McpClient, McpServerConfig, McpTool};
 use rustide_core::outline::{fn_at_line, outline_items, OutlineItem};
@@ -2192,6 +2193,17 @@ pub enum Message {
     /// line names the hovered tool (icon-only grid, Erin
     /// 2026-12-17 — tooltip + status, never icon alone).
     ToolboxHovered(Option<ControlKind>),
+    /// Press on a toolbox icon: begin a real drag —
+    /// drag onto the canvas and release to drop the
+    /// control there (Joel, 2026-12-23). Releasing over
+    /// the toolbox instead is the plain click-arm.
+    ToolboxDragBegin(ControlKind),
+    /// Release over the toolbox cell: drag ended where
+    /// it started, click-arm/double-click logic owns it.
+    ToolboxDragRelease,
+    /// Release over the canvas mid toolbox-drag: drop
+    /// the control at the cursor (form space).
+    CanvasDropToolbox(ControlKind, f32, f32),
     CanvasPlace(ControlKind, f32, f32),
     CanvasSelect(Option<String>),
     /// Press on a control: select it and begin a move
@@ -2502,6 +2514,9 @@ struct FormCanvasData {
     /// Active alignment guides while dragging/resizing.
     guides: Vec<Guide>,
     pending: Option<ControlKind>,
+    /// Toolbox kind mid-drag over the canvas: ghost
+    /// preview at the cursor, drop on release.
+    dragging: Option<ControlKind>,
     /// Active theme palette: canvas chrome (form bg, grid,
     /// title strip, borders) follows it; authored control
     /// bg/fg colours are user data and stay as authored.
@@ -2555,6 +2570,9 @@ struct CanvasState {
     /// cleared on release / focus loss so it can never
     /// stick and eat a later click.
     space_down: bool,
+    /// Cursor in form space while a toolbox drag hovers
+    /// the canvas (ghost preview position).
+    drop_ghost: Option<(f32, f32)>,
 }
 
 enum DragInfo {
@@ -4656,6 +4674,12 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                             canvas::Action::publish(Message::ContextMenuClose).and_capture(),
                         );
                     }
+                    if self.dragging.is_some() {
+                        state.drop_ghost = None;
+                        return Some(
+                            canvas::Action::publish(Message::ToolboxDragRelease).and_capture(),
+                        );
+                    }
                     match state.drag.take() {
                         Some(DragInfo::Lasso { .. }) => {
                             return Some(
@@ -4687,6 +4711,7 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 state.modifiers = keyboard::Modifiers::empty();
                 state.space_down = false;
                 state.drag = None;
+                state.drop_ghost = None;
                 return None;
             }
             _ => {}
@@ -4826,6 +4851,17 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                 }
             }
             mouse::Event::CursorMoved { position } => {
+                if state.drag.is_none() && self.dragging.is_some() {
+                    // Toolbox drag hovering the canvas:
+                    // track the ghost; leaving the bounds
+                    // hides it (drop only counts inside).
+                    let inside = position.x >= bounds.x
+                        && position.y >= bounds.y
+                        && position.x <= bounds.x + bounds.width
+                        && position.y <= bounds.y + bounds.height;
+                    state.drop_ghost = inside.then(|| self.to_form_from_window(bounds, *position));
+                    return Some(canvas::Action::request_redraw());
+                }
                 let Some(drag) = &mut state.drag else {
                     return None;
                 };
@@ -4934,7 +4970,23 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
                     }
                 }
                 Some(DragInfo::Pan { .. }) => Some(canvas::Action::request_redraw()),
-                None => None,
+                None => {
+                    // Toolbox drag released over the canvas:
+                    // drop at the cursor. Release outside
+                    // the canvas cancels the drag (the arm
+                    // stays, click-place still works).
+                    let kind = self.dragging?;
+                    state.drop_ghost = None;
+                    match cursor.position_in(bounds) {
+                        Some(pos) => {
+                            let (fx, fy) = self.to_form(bounds, pos);
+                            Some(canvas::Action::publish(Message::CanvasDropToolbox(
+                                kind, fx, fy,
+                            )))
+                        }
+                        None => Some(canvas::Action::publish(Message::ToolboxDragRelease)),
+                    }
+                }
             },
             // Middle-drag pans from anywhere on the canvas.
             mouse::Event::ButtonPressed(mouse::Button::Middle) => {
@@ -5573,6 +5625,36 @@ fn draw_form_canvas(
             }
         }
     }
+    // Toolbox drag ghost (Joel, 2026-12-23): default-size
+    // accent outline + label following the cursor while a
+    // toolbox kind is dragged over the canvas; release
+    // drops it with its top-left at the cursor.
+    if let (Some(kind), Some((gx, gy))) = (data.dragging, state.drop_ghost) {
+        let (dw, dh) = kind.default_size();
+        if let Some((x, y, w, h)) = clamp_rect_to(
+            control_rect(t, gx, gy, dw as f32, dh as f32),
+            (fx, fy, fw, fh),
+        ) {
+            canvas_fill_rect(
+                frame,
+                x,
+                y,
+                w,
+                h,
+                hex_color_alpha(data.palette.accent, 0.18),
+            );
+            canvas_stroke_rect(frame, x, y, w, h, hex_color(data.palette.accent), 2.0);
+            canvas_text(
+                frame,
+                kind.label().to_string(),
+                x + 6.0,
+                y + 12.0,
+                12.0,
+                hex_color(data.palette.text),
+                alignment::Horizontal::Left,
+            );
+        }
+    }
     // Tab-order number badges (Tier 2 Stage 6): accent
     // disc + white number at each focusable visible
     // control's top-left, constant screen size.
@@ -6111,6 +6193,12 @@ pub struct App {
     /// Alignment guides shown during drag/resize (Tier 1).
     designer_guides: Vec<Guide>,
     toolbox_pending: Option<ControlKind>,
+    /// Toolbox kind being dragged from the grid toward
+    /// the canvas (press held). Distinct from
+    /// `toolbox_pending` (armed click-place): a drop on
+    /// the canvas places it, a release over the toolbox
+    /// leaves the arm in place.
+    toolbox_dragging: Option<ControlKind>,
     /// Toolbox icon under the pointer, for the status
     /// line naming it (icon-only grid).
     toolbox_hovered: Option<ControlKind>,
@@ -13599,6 +13687,7 @@ impl App {
         self.set_selection(Some(id));
         self.push_form_undo(before);
         self.toolbox_pending = None;
+        self.toolbox_dragging = None;
         self.log(placed);
     }
 
@@ -15497,6 +15586,7 @@ impl Application for App {
             prop_data_draft: None,
             designer_guides: Vec::new(),
             toolbox_pending: None,
+            toolbox_dragging: None,
             toolbox_hovered: None,
             rename_origin: None,
             rename_applied: None,
@@ -15870,6 +15960,9 @@ impl Application for App {
             | Message::CloseDesignerAddMenu
             | Message::DesignerNewForm(_)
             | Message::ToolboxSelected(_)
+            | Message::ToolboxDragBegin(_)
+            | Message::ToolboxDragRelease
+            | Message::CanvasDropToolbox(..)
             | Message::CanvasPlace(..)
             | Message::CanvasSelect(_)
             | Message::CanvasDragBegin(_)
@@ -18864,6 +18957,36 @@ impl Application for App {
                 });
                 Task::none()
             }
+            Message::ToolboxDragBegin(kind) => {
+                // Press on the icon starts the drag AND arms
+                // placement, so both gestures share one
+                // state: release on canvas drops, release
+                // on the toolbox is the click-arm.
+                if self.designer_toolkit().unsupported_reason(kind).is_none() {
+                    self.toolbox_dragging = Some(kind);
+                    self.toolbox_pending = Some(kind);
+                }
+                Task::none()
+            }
+            Message::ToolboxDragRelease => {
+                self.toolbox_dragging = None;
+                Task::none()
+            }
+            Message::CanvasDropToolbox(kind, fx, fy) => {
+                self.toolbox_dragging = None;
+                let snap = self.settings.designer_grid_snap;
+                let fx = snap_to_grid(fx, snap);
+                let fy = snap_to_grid(fy, snap);
+                self.designer_place(
+                    kind,
+                    fx as i32,
+                    fy as i32,
+                    None,
+                    (fx, fy),
+                    " (dragged from the Toolbox)",
+                );
+                Task::none()
+            }
             Message::ToolboxSelected(kind) => {
                 if let Some(reason) = self.designer_toolkit().unsupported_reason(kind) {
                     self.log(format!(
@@ -18907,7 +19030,7 @@ impl Application for App {
                 } else {
                     self.toolbox_pending = Some(kind);
                     self.log(format!(
-                        "Placing {} — click the form canvas to place it, or drag a rectangle to size it. Double-click the toolbox entry to insert at the centre.",
+                        "Placing {} — drag it onto the form canvas, click the canvas to place it, or drag a rectangle to size it. Double-click the toolbox entry to insert at the centre.",
                         kind.label()
                     ));
                 }
@@ -20977,118 +21100,32 @@ impl Application for App {
         // count badge, like both mockups. Search/Extensions
         // from the mockup rail are not built features, so no
         // dead icons for them.
-        let palette = self.palette();
-        let rail_button = |icon: &str,
-                           msg: Message,
-                           active: bool,
-                           badge: Option<usize>|
-         -> Element<'_, Message> {
-            let mut items: Vec<Element<'_, Message>> =
-                vec![widget::button::icon(Self::rail_icon(icon))
-                    .on_press(msg)
-                    .into()];
-            if let Some(count) = badge.filter(|c| *c > 0) {
-                items.push(
-                    widget::container(
-                        widget::text(count.to_string())
-                            .size(10)
-                            .class(cosmic::theme::Text::Color(hex_color(palette.on_accent))),
-                    )
-                    .padding([1, 5])
-                    .class(cosmic::theme::Container::custom(move |_theme| {
-                        surface_style(palette, palette.accent, 4.0, false)
-                    }))
-                    .into(),
-                );
-            }
-            widget::container(
-                widget::row(items)
-                    .spacing(0)
-                    .align_y(cosmic::iced::Alignment::Center),
-            )
-            .width(Length::Fill)
-            .class(cosmic::theme::Container::custom(move |_theme| {
-                if active {
-                    tint_style(palette, palette.accent, 0.18, 4.0)
-                } else {
-                    cosmic::iced::widget::container::Style::default()
-                }
-            }))
-            .into()
-        };
         let git_changes = self
             .git_status
             .as_ref()
             .map(|st| st.entries.len())
             .unwrap_or(0);
-        let rail = widget::column(vec![
-            rail_button(
-                "folder",
-                Message::RailFiles,
-                self.code_pane_visible()
-                    && self.sidebar == Sidebar::Explorer
-                    && !self.explorer_collapsed,
-                None,
-            ),
-            rail_button(
-                "git",
-                Message::RailGit,
-                self.sidebar == Sidebar::Git && !self.explorer_collapsed,
-                Some(git_changes),
-            ),
-            rail_button(
-                "database",
-                Message::RailDatabase,
-                self.sidebar == Sidebar::Database && !self.explorer_collapsed,
-                None,
-            ),
-            rail_button(
-                "icon",
-                Message::RailIcon,
-                self.sidebar == Sidebar::Icon && !self.explorer_collapsed,
-                None,
-            ),
-            rail_button(
-                "ai",
-                Message::RailAi,
-                self.sidebar == Sidebar::Ai && !self.explorer_collapsed,
-                None,
-            ),
-            // Design rail icon: relaunch/raise the designer
-            // window (Erin, 2026-12-15 — no redock), active
-            // while that window is open.
-            rail_button(
-                "design",
-                Message::OpenDesigner,
-                self.active_tab.is_designer(),
-                None,
-            ),
-            // Same Run/Stop toggle as the header button: play
-            // icon idle, stop icon while anything runs.
-            rail_button(
-                if self.run_stop_active() {
-                    "stop"
-                } else {
-                    "run"
-                },
-                Message::RunStopToggle,
-                self.run_stop_active(),
-                None,
-            ),
-            widget::Space::new().height(Length::Fill).into(),
-            rail_button("settings", Message::SettingsOpen, false, None),
-        ])
-        .spacing(6)
-        .padding([8, 6])
-        .height(Length::Fill);
+        // Step 2 slice 1: cached via widget::lazy; dep owns
+        // every input (see RailDep). Typing/scrolling no
+        // longer rebuilds the rail or re-parses its SVGs.
         row_items.push(
-            widget::container(rail)
-                .width(Length::Fixed(ICON_RAIL_WIDTH))
-                .height(Length::Fill)
-                .class(cosmic::theme::Container::custom(move |_theme| {
-                    surface_style(palette, palette.status_background, 0.0, false)
-                }))
-                .into(),
+            widget::lazy(
+                RailDep {
+                    theme: self.settings.theme,
+                    files_active: self.code_pane_visible()
+                        && self.sidebar == Sidebar::Explorer
+                        && !self.explorer_collapsed,
+                    git_active: self.sidebar == Sidebar::Git && !self.explorer_collapsed,
+                    database_active: self.sidebar == Sidebar::Database && !self.explorer_collapsed,
+                    icon_active: self.sidebar == Sidebar::Icon && !self.explorer_collapsed,
+                    ai_active: self.sidebar == Sidebar::Ai && !self.explorer_collapsed,
+                    design_active: self.active_tab.is_designer(),
+                    run_active: self.run_stop_active(),
+                    git_changes,
+                },
+                rail_pane_view,
+            )
+            .into(),
         );
 
         // Git manager active: it takes the whole centre area
@@ -22351,7 +22388,7 @@ impl App {
     /// spacing is not exposed by pinned libcosmic text.)
     fn caps_head(&self, label: &str) -> Element<'_, Message> {
         widget::text(label.to_uppercase())
-            .size(11)
+            .size(12)
             .class(cosmic::theme::Text::Color(hex_color(
                 self.palette().muted_text,
             )))
@@ -26286,15 +26323,14 @@ impl App {
     /// blue — not a solid blue bar). A missing value is
     /// simply absent: no branch without a `.git`.
     fn status_bar_view(&self) -> Element<'_, Message> {
-        let palette = self.palette();
+        // Step 2 slice 1: dep owns every input (see
+        // StatusDep); the branch label is precomputed here
+        // exactly as before (including the .git/HEAD read),
+        // so behaviour is unchanged — only the element/text
+        // rebuild is skipped while the dep is unchanged.
         let (errors, warnings) = self.diagnostic_counts();
-        let mut left: Vec<Element<'_, Message>> = Vec::new();
-        if let Some(project) = &self.project {
-            if let Some(branch) = git_branch(&project.path) {
-                // Branch + change count (backlog round 3): the
-                // count comes from the Git panel's last status
-                // snapshot, refreshed after every git operation,
-                // save (panel visible) and project open.
+        let branch_label = self.project.as_ref().and_then(|project| {
+            git_branch(&project.path).map(|branch| {
                 let changes = self
                     .git_status
                     .as_ref()
@@ -26316,36 +26352,16 @@ impl App {
                         label.push_str(&format!(" ⚠{conflicts}"));
                     }
                 }
-                left.push(
-                    nowrap_text(label)
-                        .class(cosmic::theme::Text::Color(hex_color(
-                            self.palette().on_accent,
-                        )))
-                        .into(),
-                );
-            }
-        }
-        left.push(
-            nowrap_text(format!("⊘ {errors}  ⚠ {warnings}",))
-                .class(cosmic::theme::Text::Color(hex_color(
-                    self.palette().on_accent,
-                )))
-                .into(),
-        );
-        let (lsp_label, _lsp_live) = match &self.lsp_status {
-            LspStatus::NotStarted => ("rust-analyzer —", false),
-            LspStatus::Starting => ("rust-analyzer …", false),
-            LspStatus::Running => ("rust-analyzer ✓", true),
-            LspStatus::NotFound => ("rust-analyzer not found", false),
-            LspStatus::Failed(_) => ("rust-analyzer failed", false),
+                label
+            })
+        });
+        let lsp_label = match &self.lsp_status {
+            LspStatus::NotStarted => "rust-analyzer —",
+            LspStatus::Starting => "rust-analyzer …",
+            LspStatus::Running => "rust-analyzer ✓",
+            LspStatus::NotFound => "rust-analyzer not found",
+            LspStatus::Failed(_) => "rust-analyzer failed",
         };
-        left.push(
-            nowrap_text(lsp_label)
-                .class(cosmic::theme::Text::Color(hex_color(
-                    self.palette().on_accent,
-                )))
-                .into(),
-        );
         let cursor = self.editor.cursor().position;
         let lang = match self
             .editor_path
@@ -26361,38 +26377,20 @@ impl App {
             Some(other) => other.to_string(),
             None => "—".to_string(),
         };
-        // Same no-wrap / scroll treatment as the bottom tab
-        // row (2026-12-14): left group scrolls horizontally
-        // in the Fill space, right group (Ln/Col, Spaces,
-        // UTF-8, language) stays pinned at the right edge in
-        // the same order — placement unchanged, but a narrow
-        // window scrolls instead of wrapping/clipping the
-        // edge items. Spacing 16 -> 12 so it fits sooner.
-        let left_scroll = widget::scrollable(
-            widget::row(left)
-                .spacing(12)
-                .align_y(cosmic::iced::Alignment::Center),
+        widget::lazy(
+            StatusDep {
+                theme: self.settings.theme,
+                branch_label,
+                errors,
+                warnings,
+                lsp_label,
+                line: cursor.line,
+                column: cursor.column,
+                tab_width: self.settings.tab_width,
+                lang,
+            },
+            status_pane_view,
         )
-        .direction(thin_h_scrollbar())
-        .width(Length::Fill);
-        let mut row_items: Vec<Element<'_, Message>> = vec![left_scroll.into()];
-        row_items
-            .push(nowrap_text(format!("Ln {}, Col {}", cursor.line + 1, cursor.column + 1)).into());
-        // Honest now (Settings round): the tab-width setting
-        // exists and Tab really inserts this many spaces.
-        row_items.push(nowrap_text(format!("Spaces: {}", self.settings.tab_width)).into());
-        row_items.push(nowrap_text("UTF-8").into());
-        row_items.push(nowrap_text(lang).into());
-        widget::container(
-            widget::row(row_items)
-                .spacing(12)
-                .align_y(cosmic::iced::Alignment::Center),
-        )
-        .padding([6, 8])
-        .width(Length::Fill)
-        .class(cosmic::theme::Container::custom(move |_theme| {
-            status_bar_style(palette)
-        }))
         .into()
     }
 
@@ -26410,6 +26408,7 @@ impl App {
                 selected_set: self.selection_ids(),
                 guides: self.designer_guides.clone(),
                 pending: self.toolbox_pending,
+                dragging: self.toolbox_dragging,
                 palette: self.palette(),
                 zoom: self.designer_zoom,
                 pan: self.designer_pan,
@@ -27089,10 +27088,14 @@ impl App {
 
     /// Integrated toolbox (Erin, 2026-12-17: "Damn near
     /// use the way gambas looks"): category section
-    /// headers, dense icon-only grid (no text labels —
+    /// headers, icon-only grid (no text labels —
     /// tooltip = name + description, status line names
     /// the hovered/armed tool), raised icon buttons,
-    /// sunken when armed, in the right pane. Pluto
+    /// sunken when armed, in the right pane. Pane widened
+    /// to 380px (Joel, 2026-12-23) so the description
+    /// fits ONE line — tooltip and status are nowrap and
+    /// the status strip is fixed-height, so hovering
+    /// never wraps or resizes the grid below. Pluto
     /// palette + Tok Mono ours; search / categories /
     /// toolkit filter / show-unsupported / placing state
     /// kept. Click-place, double-click insert and
@@ -27110,7 +27113,7 @@ impl App {
                 "{} tools — just this toolkit's, to lessen the mess.",
                 toolkit.badge_label()
             ))
-            .size(11)
+            .size(12)
             .class(cosmic::theme::Text::Color(hex_color(palette.muted_text)))
             .into(),
             widget::text_input("Search tools…", self.all_tools_search.as_str())
@@ -27120,16 +27123,16 @@ impl App {
                 .into(),
         ];
         // Category chips: All + each group, wrapping in the
-        // 260px pane instead of clipping.
+        // widened pane instead of clipping.
         let mut chips: Vec<Element<'_, Message>> = Vec::new();
         let chip = |label: String, active: bool, message: Message| -> Element<'_, Message> {
-            widget::button::custom(nowrap_text(label).size(11))
+            widget::button::custom(nowrap_text(label).size(12))
                 .class(if active {
                     cosmic::theme::Button::Suggested
                 } else {
                     cosmic::theme::Button::Standard
                 })
-                .padding([3, 7])
+                .padding([4, 9])
                 .on_press(message)
                 .into()
         };
@@ -27158,17 +27161,19 @@ impl App {
                 widget::checkbox(self.all_tools_show_unsupported)
                     .on_toggle(Message::AllToolsShowUnsupportedToggled)
                     .into(),
-                widget::text("Show unsupported").size(12).into(),
+                widget::text("Show unsupported").size(13).into(),
             ])
             .spacing(6)
             .align_y(cosmic::iced::Alignment::Center)
             .into(),
         );
-        // Status line: always present (stable height),
-        // names hovered tool, else armed tool, else hint.
+        // Status line: always present, fixed height,
+        // single line (nowrap — Joel, 2026-12-23: no
+        // glitchy wrap/resize on hover), names hovered
+        // tool, else armed tool, else hint.
         items.push(
             widget::container(
-                widget::text(toolbox_status_text(
+                nowrap_text(toolbox_status_text(
                     self.toolbox_hovered,
                     self.toolbox_pending,
                 ))
@@ -27179,6 +27184,8 @@ impl App {
             )
             .padding([4, 6])
             .width(Length::Fill)
+            .height(Length::Fixed(30.0))
+            .align_y(cosmic::iced::alignment::Vertical::Center)
             .class(cosmic::theme::Container::custom(move |_theme| {
                 // Sunken strip, Gambas panel style.
                 surface_style(palette, palette.background, 4.0, true)
@@ -27211,8 +27218,9 @@ impl App {
                     }))
                     .into(),
             );
-            // Dense icon grid: five across the 260px pane.
-            for chunk in rows.chunks(5) {
+            // Icon grid: five across the widened 380px pane
+            // (~70px cells, was ~47px).
+            for chunk in rows.chunks(TOOLBOX_COLUMNS) {
                 let mut cells: Vec<Element<'_, Message>> = Vec::new();
                 for row in chunk {
                     let kind = row.kind;
@@ -27220,9 +27228,9 @@ impl App {
                     // Wide glyphs (88:88, #.00) step down a
                     // size so every icon fits its cell.
                     let glyph_size = if kind.glyph().chars().count() > 3 {
-                        12
+                        15
                     } else {
-                        17
+                        20
                     };
                     let style = move |bg: &'static str,
                                       border: &'static str,
@@ -27273,12 +27281,12 @@ impl App {
                                 style(idle_bg, idle_border, idle_w, palette.muted_text)
                             }),
                         })
-                        .padding([7, 2])
+                        .padding([9, 2])
                         .width(Length::FillPortion(1))
                         .on_press(Message::ToolboxSelected(kind));
                         widget::tooltip(
                             button,
-                            widget::text(kind.toolbox_tooltip()).size(12),
+                            nowrap_text(kind.toolbox_tooltip()).size(13),
                             widget::tooltip::Position::Left,
                         )
                         .into()
@@ -27300,16 +27308,16 @@ impl App {
                                 .width(Length::Fill)
                                 .align_x(cosmic::iced::alignment::Horizontal::Center),
                             )
-                            .padding([7, 2])
+                            .padding([9, 2])
                             .width(Length::FillPortion(1))
                             .class(cosmic::theme::Container::custom(move |_theme| {
                                 surface_style(palette, palette.background, 4.0, true)
                             })),
-                            widget::text(toolbox_tooltip_text(
+                            nowrap_text(toolbox_tooltip_text(
                                 kind,
                                 Some((toolkit.badge_label(), &reason)),
                             ))
-                            .size(12),
+                            .size(13),
                             widget::tooltip::Position::Left,
                         )
                         .into()
@@ -27318,10 +27326,12 @@ impl App {
                         cosmic::iced::widget::mouse_area(cell)
                             .on_enter(Message::ToolboxHovered(Some(kind)))
                             .on_exit(Message::ToolboxHovered(None))
+                            .on_press(Message::ToolboxDragBegin(kind))
+                            .on_release(Message::ToolboxDragRelease)
                             .into(),
                     );
                 }
-                while cells.len() < 5 {
+                while cells.len() < TOOLBOX_COLUMNS {
                     cells.push(widget::Space::new().width(Length::FillPortion(1)).into());
                 }
                 items.push(widget::row(cells).spacing(4).width(Length::Fill).into());
@@ -30107,10 +30117,11 @@ impl App {
         items.extend(self.hierarchy_items());
         items.extend(self.tab_order_items());
         items.extend(self.menus_section());
-        // Right panel: fixed 260px (see `middle_row_widths`),
-        // scrolling vertically only. The scrollable and its column
-        // are Fill width so every field is exactly panel width —
-        // nothing in here can force the panel wider than 260px.
+        // Right panel: fixed SIDE_RIGHT_WIDTH (380px, see
+        // `middle_row_widths`), scrolling vertically only.
+        // The scrollable and its column are Fill width so
+        // every field is exactly panel width — nothing in
+        // here can force the panel wider.
         widget::container(
             widget::scrollable(
                 widget::column(items)
@@ -31303,6 +31314,164 @@ fn scroll_to_tab(scroll: usize, widths: &[f32], budget: f32, idx: usize) -> usiz
     }
 }
 
+/// Per-pane invalidation, Step 2 slice 1 (2026-12-23): the
+/// icon rail and status bar are built through
+/// `widget::lazy`, which caches the element tree and only
+/// re-runs the builder when the dependency hash changes.
+/// The dependency structs own *every* input their builder
+/// reads (theme included, palette derived from it inside),
+/// so a stale pane cannot result from a missed dirty-flag
+/// bump in `update` — correctness is by construction, and
+/// the hash is recomputed from live state each `view()`.
+/// Remaining panes (explorer/editor/bottom/whole-centre)
+/// still rebuild per message; they join once their input
+/// sets are enumerated the same way.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RailDep {
+    theme: ThemeId,
+    files_active: bool,
+    git_active: bool,
+    database_active: bool,
+    icon_active: bool,
+    ai_active: bool,
+    design_active: bool,
+    run_active: bool,
+    git_changes: usize,
+}
+
+fn rail_pane_view(dep: &RailDep) -> Element<'static, Message> {
+    let palette = dep.theme.palette();
+    let rail_button = |icon: &str,
+                       msg: Message,
+                       active: bool,
+                       badge: Option<usize>|
+     -> Element<'static, Message> {
+        let mut items: Vec<Element<'static, Message>> =
+            vec![widget::button::icon(App::rail_icon(icon))
+                .on_press(msg)
+                .into()];
+        if let Some(count) = badge.filter(|c| *c > 0) {
+            items.push(
+                widget::container(
+                    widget::text(count.to_string())
+                        .size(10)
+                        .class(cosmic::theme::Text::Color(hex_color(palette.on_accent))),
+                )
+                .padding([1, 5])
+                .class(cosmic::theme::Container::custom(move |_theme| {
+                    surface_style(palette, palette.accent, 4.0, false)
+                }))
+                .into(),
+            );
+        }
+        widget::container(
+            widget::row(items)
+                .spacing(0)
+                .align_y(cosmic::iced::Alignment::Center),
+        )
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            if active {
+                tint_style(palette, palette.accent, 0.18, 4.0)
+            } else {
+                cosmic::iced::widget::container::Style::default()
+            }
+        }))
+        .into()
+    };
+    let rail = widget::column(vec![
+        rail_button("folder", Message::RailFiles, dep.files_active, None),
+        rail_button(
+            "git",
+            Message::RailGit,
+            dep.git_active,
+            Some(dep.git_changes),
+        ),
+        rail_button("database", Message::RailDatabase, dep.database_active, None),
+        rail_button("icon", Message::RailIcon, dep.icon_active, None),
+        rail_button("ai", Message::RailAi, dep.ai_active, None),
+        rail_button("design", Message::OpenDesigner, dep.design_active, None),
+        rail_button(
+            if dep.run_active { "stop" } else { "run" },
+            Message::RunStopToggle,
+            dep.run_active,
+            None,
+        ),
+        widget::Space::new().height(Length::Fill).into(),
+        rail_button("settings", Message::SettingsOpen, false, None),
+    ])
+    .spacing(6)
+    .padding([8, 6])
+    .height(Length::Fill);
+    widget::container(rail)
+        .width(Length::Fixed(ICON_RAIL_WIDTH))
+        .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |_theme| {
+            surface_style(palette, palette.status_background, 0.0, false)
+        }))
+        .into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StatusDep {
+    theme: ThemeId,
+    branch_label: Option<String>,
+    errors: usize,
+    warnings: usize,
+    lsp_label: &'static str,
+    line: usize,
+    column: usize,
+    tab_width: u16,
+    lang: String,
+}
+
+fn status_pane_view(dep: &StatusDep) -> Element<'static, Message> {
+    let palette = dep.theme.palette();
+    let mut left: Vec<Element<'static, Message>> = Vec::new();
+    if let Some(label) = &dep.branch_label {
+        left.push(
+            nowrap_text(label.clone())
+                .class(cosmic::theme::Text::Color(hex_color(palette.on_accent)))
+                .into(),
+        );
+    }
+    left.push(
+        nowrap_text(format!("⊘ {}  ⚠ {}", dep.errors, dep.warnings))
+            .class(cosmic::theme::Text::Color(hex_color(palette.on_accent)))
+            .into(),
+    );
+    left.push(
+        nowrap_text(dep.lsp_label)
+            .class(cosmic::theme::Text::Color(hex_color(palette.on_accent)))
+            .into(),
+    );
+    let left_scroll = widget::scrollable(
+        widget::row(left)
+            .spacing(12)
+            .align_y(cosmic::iced::Alignment::Center),
+    )
+    .direction(thin_h_scrollbar())
+    .width(Length::Fill);
+    let row_items: Vec<Element<'static, Message>> = vec![
+        left_scroll.into(),
+        nowrap_text(format!("Ln {}, Col {}", dep.line + 1, dep.column + 1)).into(),
+        nowrap_text(format!("Spaces: {}", dep.tab_width)).into(),
+        nowrap_text("UTF-8").into(),
+        nowrap_text(dep.lang.clone()).into(),
+    ];
+    widget::container(
+        widget::row(row_items)
+            .spacing(12)
+            .align_y(cosmic::iced::Alignment::Center),
+    )
+    .padding([6, 8])
+    .width(Length::Fill)
+    .class(cosmic::theme::Container::custom(move |_theme| {
+        status_bar_style(palette)
+    }))
+    .into()
+}
+
 fn surface_style(
     palette: ThemePalette,
     bg: &'static str,
@@ -31686,6 +31855,31 @@ mod tests {
     }
 
     #[test]
+    fn toolbox_drag_drop_places_and_release_keeps_arm() {
+        // Joel, 2026-12-23: actual drag and drop —
+        // press on the toolbox icon, drag onto the
+        // canvas, release drops it there.
+        let mut app = test_app();
+        app.form = Some(Form::new("FMain", 640, 480));
+        let _ = app.update(Message::ToolboxDragBegin(ControlKind::Button));
+        assert_eq!(app.toolbox_dragging, Some(ControlKind::Button));
+        assert_eq!(app.toolbox_pending, Some(ControlKind::Button));
+        let _ = app.update(Message::CanvasDropToolbox(ControlKind::Button, 50.0, 60.0));
+        assert_eq!(app.toolbox_dragging, None);
+        assert_eq!(app.toolbox_pending, None);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(form.controls.len(), 1);
+        assert_eq!((form.controls[0].x, form.controls[0].y), (50, 60));
+        // Release over the toolbox instead: drag clears,
+        // the click-arm stays for click-place.
+        let _ = app.update(Message::ToolboxDragBegin(ControlKind::Label));
+        let _ = app.update(Message::ToolboxDragRelease);
+        assert_eq!(app.toolbox_dragging, None);
+        assert_eq!(app.toolbox_pending, Some(ControlKind::Label));
+        assert_eq!(app.form.as_ref().unwrap().controls.len(), 1);
+    }
+
+    #[test]
     fn helpers_rename_preview_url_and_path_pick() {
         // Erin, 2026-12-17: helpers too.
         let mut app = test_app();
@@ -31784,6 +31978,7 @@ mod tests {
             selected_set: Vec::new(),
             guides: Vec::new(),
             pending: None,
+            dragging: None,
             palette: ThemeId::PlutoDark.palette(),
             zoom: None,
             pan: (0.0, 0.0),
@@ -31961,6 +32156,7 @@ mod tests {
             prop_data_draft: None,
             designer_guides: Vec::new(),
             toolbox_pending: None,
+            toolbox_dragging: None,
             toolbox_hovered: None,
             rename_origin: None,
             rename_applied: None,
@@ -34890,6 +35086,129 @@ fn main() {}
     }
 
     #[test]
+    fn lazy_pane_deps_change_with_every_input() {
+        // Step 2 slice 1: widget::lazy rebuilds only when
+        // the dep hash changes, so every rendered input
+        // must move the hash — a field that didn't would
+        // be a stale pane on Joel's screen.
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        fn hash<T: Hash>(v: &T) -> u64 {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        }
+        let rail = RailDep {
+            theme: ThemeId::PlutoDark,
+            files_active: true,
+            git_active: false,
+            database_active: false,
+            icon_active: false,
+            ai_active: false,
+            design_active: false,
+            run_active: false,
+            git_changes: 0,
+        };
+        assert_eq!(hash(&rail), hash(&rail.clone()));
+        for changed in [
+            RailDep {
+                theme: ThemeId::PlutoLight,
+                ..rail.clone()
+            },
+            RailDep {
+                files_active: false,
+                ..rail.clone()
+            },
+            RailDep {
+                git_active: true,
+                ..rail.clone()
+            },
+            RailDep {
+                database_active: true,
+                ..rail.clone()
+            },
+            RailDep {
+                icon_active: true,
+                ..rail.clone()
+            },
+            RailDep {
+                ai_active: true,
+                ..rail.clone()
+            },
+            RailDep {
+                design_active: true,
+                ..rail.clone()
+            },
+            RailDep {
+                run_active: true,
+                ..rail.clone()
+            },
+            RailDep {
+                git_changes: 3,
+                ..rail.clone()
+            },
+        ] {
+            assert_ne!(hash(&rail), hash(&changed), "{changed:?}");
+        }
+        let status = StatusDep {
+            theme: ThemeId::PlutoDark,
+            branch_label: Some("⎇ main".to_string()),
+            errors: 0,
+            warnings: 0,
+            lsp_label: "rust-analyzer ✓",
+            line: 0,
+            column: 0,
+            tab_width: 4,
+            lang: "Rust".to_string(),
+        };
+        assert_eq!(hash(&status), hash(&status.clone()));
+        for changed in [
+            StatusDep {
+                theme: ThemeId::PlutoPurple,
+                ..status.clone()
+            },
+            StatusDep {
+                branch_label: None,
+                ..status.clone()
+            },
+            StatusDep {
+                branch_label: Some("⎇ main ±2".to_string()),
+                ..status.clone()
+            },
+            StatusDep {
+                errors: 1,
+                ..status.clone()
+            },
+            StatusDep {
+                warnings: 1,
+                ..status.clone()
+            },
+            StatusDep {
+                lsp_label: "rust-analyzer …",
+                ..status.clone()
+            },
+            StatusDep {
+                line: 9,
+                ..status.clone()
+            },
+            StatusDep {
+                column: 9,
+                ..status.clone()
+            },
+            StatusDep {
+                tab_width: 2,
+                ..status.clone()
+            },
+            StatusDep {
+                lang: "TOML".to_string(),
+                ..status.clone()
+            },
+        ] {
+            assert_ne!(hash(&status), hash(&changed), "{changed:?}");
+        }
+    }
+
+    #[test]
     fn view_frames_never_leave_stateless_state_nodes() {
         // The full view tree recurses deep enough to
         // overflow the default 2 MiB test-thread stack
@@ -35498,6 +35817,7 @@ fn main() {}
             selected_set: Vec::new(),
             guides: Vec::new(),
             pending: None,
+            dragging: None,
             palette: ThemeId::PlutoDark.palette(),
             zoom: None,
             pan: (0.0, 0.0),
