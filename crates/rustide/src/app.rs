@@ -351,19 +351,25 @@ fn canvas_dashed_rect(frame: &mut Frame, x: f32, y: f32, w: f32, h: f32, color: 
 /// screen size so a long name never spills past its
 /// control. `None` when not even two characters fit —
 /// the outline still shows, the tag waits for zoom.
+/// Truncate to `fits` chars with a trailing ellipsis
+/// (the ellipsis takes the last slot). Caller ensures
+/// `fits >= 2`.
+fn truncate_ellipsis(text: &str, fits: usize) -> String {
+    if text.chars().count() <= fits {
+        text.to_string()
+    } else {
+        let kept: String = text.chars().take(fits - 1).collect();
+        format!("{kept}\u{2026}")
+    }
+}
+
 fn wireframe_tag(name: &str, max_px: f32) -> Option<String> {
     // ~6.6px per char at the 11px tag size + chip padding.
     let fits = ((max_px - 8.0) / 6.6).floor() as i32;
     if fits < 2 {
         return None;
     }
-    let fits = fits as usize;
-    if name.chars().count() <= fits {
-        Some(name.to_string())
-    } else {
-        let kept: String = name.chars().take(fits - 1).collect();
-        Some(format!("{kept}\u{2026}"))
-    }
+    Some(truncate_ellipsis(name, fits as usize))
 }
 
 // Gambas-look designer rendering (Erin, 2026-12-16:
@@ -696,23 +702,28 @@ fn tok_mono_active() -> bool {
     FONT_CHOICE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The UI font: Tok Mono (loaded at startup from
-/// the generated TTF) or the theme default.
-fn ui_font() -> cosmic::iced::Font {
+/// Tok Mono (loaded at startup from the generated TTF)
+/// when chosen, else the caller's fallback family.
+fn chosen_font(fallback: cosmic::iced::font::Family) -> cosmic::iced::Font {
     if tok_mono_active() {
         cosmic::iced::Font::with_name("Tok Mono")
     } else {
-        cosmic::iced::Font::default()
+        cosmic::iced::Font {
+            family: fallback,
+            ..Default::default()
+        }
     }
 }
 
-/// Editor / terminal / code font.
+/// The UI font: Tok Mono or the theme default.
+fn ui_font() -> cosmic::iced::Font {
+    chosen_font(cosmic::iced::Font::default().family)
+}
+
+/// Editor / terminal / code font: Tok Mono or the
+/// system monospace family.
 fn mono_font() -> cosmic::iced::Font {
-    if tok_mono_active() {
-        cosmic::iced::Font::with_name("Tok Mono")
-    } else {
-        mono_font()
-    }
+    chosen_font(cosmic::iced::font::Family::Monospace)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -754,6 +765,32 @@ fn canvas_text_font(
         align_y: alignment::Vertical::Center,
         ..Default::default()
     });
+}
+
+/// Left-aligned label vertically centred in a control
+/// rect, inset 8px — the entry/compound-control caption
+/// every per-kind arm paints the same way.
+#[allow(clippy::too_many_arguments)]
+fn canvas_mid_left(
+    frame: &mut Frame,
+    font: cosmic::iced::Font,
+    content: String,
+    x: f32,
+    y: f32,
+    h: f32,
+    size: f32,
+    color: Color,
+) {
+    canvas_text_font(
+        frame,
+        font,
+        content,
+        x + 8.0,
+        y + h / 2.0,
+        size,
+        color,
+        alignment::Horizontal::Left,
+    );
 }
 
 /// Authored font as an iced `Font`, shared by canvas paint
@@ -3269,16 +3306,7 @@ fn paint_form_control(
                     Some(i) => (c.items[i].clone(), fg),
                     None => ("Pick one\u{2026}".to_string(), muted),
                 };
-                canvas_text_font(
-                    frame,
-                    font,
-                    label,
-                    x + 8.0,
-                    y + h / 2.0,
-                    text_size,
-                    color,
-                    alignment::Horizontal::Left,
-                );
+                canvas_mid_left(frame, font, label, x, y, h, text_size, color);
             }
         }
         ControlKind::Toggler => {
@@ -3584,15 +3612,15 @@ fn paint_form_control(
             canvas_entry_face(frame, x, y, w, h, hex_color(entry_fill), palette);
             canvas_mini_button(frame, font, "↕", x, y, w, h, scale, palette, fg);
             if show_text {
-                canvas_text_font(
+                canvas_mid_left(
                     frame,
                     font,
                     format!("{}: {}", c.text, format_number(c.clamped_value())),
-                    x + 8.0,
-                    y + h / 2.0,
+                    x,
+                    y,
+                    h,
                     text_size,
                     fg,
-                    alignment::Horizontal::Left,
                 );
             }
         }
@@ -3964,16 +3992,7 @@ fn paint_form_control(
                 } else {
                     (c.text.clone(), fg)
                 };
-                canvas_text_font(
-                    frame,
-                    font,
-                    label,
-                    x + 8.0,
-                    y + h / 2.0,
-                    text_size,
-                    color,
-                    alignment::Horizontal::Left,
-                );
+                canvas_mid_left(frame, font, label, x, y, h, text_size, color);
             }
         }
         ControlKind::ColorButton => {
@@ -4019,31 +4038,13 @@ fn paint_form_control(
                 } else {
                     c.path.clone()
                 };
-                canvas_text_font(
-                    frame,
-                    font,
-                    label,
-                    x + 8.0,
-                    y + h / 2.0,
-                    small_size,
-                    fg,
-                    alignment::Horizontal::Left,
-                );
+                canvas_mid_left(frame, font, label, x, y, h, small_size, fg);
             }
         }
         ControlKind::MenuButton => {
             canvas_button_face(frame, x, y, w, h, hex_color(palette.hover), palette);
             if show_text {
-                canvas_text_font(
-                    frame,
-                    font,
-                    c.text.clone(),
-                    x + 8.0,
-                    y + h / 2.0,
-                    text_size,
-                    fg,
-                    alignment::Horizontal::Left,
-                );
+                canvas_mid_left(frame, font, c.text.clone(), x, y, h, text_size, fg);
                 canvas_text_font(
                     frame,
                     font,
@@ -4061,15 +4062,15 @@ fn paint_form_control(
             canvas_bevel(frame, x, y, w, h, true, palette);
             if c.items.is_empty() {
                 if show_text {
-                    canvas_text_font(
+                    canvas_mid_left(
                         frame,
                         font,
                         "New  Open  Save".to_string(),
-                        x + 8.0,
-                        y + h / 2.0,
+                        x,
+                        y,
+                        h,
                         small_size,
                         muted,
-                        alignment::Horizontal::Left,
                     );
                 }
             } else {
@@ -4121,16 +4122,7 @@ fn paint_form_control(
                 palette,
             );
             if show_text && !c.text.is_empty() {
-                canvas_text_font(
-                    frame,
-                    font,
-                    c.text.clone(),
-                    x + 8.0,
-                    y + h / 2.0,
-                    small_size,
-                    fg,
-                    alignment::Horizontal::Left,
-                );
+                canvas_mid_left(frame, font, c.text.clone(), x, y, h, small_size, fg);
             }
         }
         ControlKind::PasswordBox => {
@@ -4142,16 +4134,7 @@ fn paint_form_control(
                 } else {
                     (format!("•••• {}", c.placeholder), muted)
                 };
-                canvas_text_font(
-                    frame,
-                    font,
-                    label,
-                    x + 8.0,
-                    y + h / 2.0,
-                    text_size,
-                    color,
-                    alignment::Horizontal::Left,
-                );
+                canvas_mid_left(frame, font, label, x, y, h, text_size, color);
             }
         }
         // Gap controls batch 2 (2026-12-16) Gambas-look
@@ -4345,16 +4328,7 @@ fn paint_form_control(
                 } else {
                     (c.text.clone(), fg)
                 };
-                canvas_text_font(
-                    frame,
-                    font,
-                    label,
-                    x + 8.0,
-                    y + h / 2.0,
-                    text_size,
-                    color,
-                    alignment::Horizontal::Left,
-                );
+                canvas_mid_left(frame, font, label, x, y, h, text_size, color);
             }
         }
         ControlKind::ValueBox => {
@@ -4381,16 +4355,7 @@ fn paint_form_control(
                 } else {
                     (c.text.clone(), fg)
                 };
-                canvas_text_font(
-                    frame,
-                    font,
-                    label,
-                    x + 8.0,
-                    y + h / 2.0,
-                    text_size,
-                    color,
-                    alignment::Horizontal::Left,
-                );
+                canvas_mid_left(frame, font, label, x, y, h, text_size, color);
             }
         }
         ControlKind::TimeBox => {
@@ -4402,16 +4367,7 @@ fn paint_form_control(
                 } else {
                     hex_color("#FF6B6B")
                 };
-                canvas_text_font(
-                    frame,
-                    font,
-                    c.text.clone(),
-                    x + 8.0,
-                    y + h / 2.0,
-                    text_size,
-                    color,
-                    alignment::Horizontal::Left,
-                );
+                canvas_mid_left(frame, font, c.text.clone(), x, y, h, text_size, color);
             }
         }
         // Gap controls batch 3 (2026-12-16) Gambas-look
@@ -4576,16 +4532,7 @@ fn paint_form_control(
                 } else {
                     c.text.clone()
                 };
-                canvas_text_font(
-                    frame,
-                    font,
-                    label,
-                    x + 8.0,
-                    y + h / 2.0,
-                    text_size,
-                    fg,
-                    alignment::Horizontal::Left,
-                );
+                canvas_mid_left(frame, font, label, x, y, h, text_size, fg);
             }
         }
         ControlKind::ColorChooser => {
@@ -4772,15 +4719,15 @@ fn paint_form_control(
             canvas_bevel(frame, x, y, w, h, false, palette);
             if c.items.is_empty() {
                 if show_text {
-                    canvas_text_font(
+                    canvas_mid_left(
                         frame,
                         font,
                         "OK    Cancel".to_string(),
-                        x + 8.0,
-                        y + h / 2.0,
+                        x,
+                        y,
+                        h,
                         small_size,
                         muted,
-                        alignment::Horizontal::Left,
                     );
                 }
             } else {
@@ -4854,16 +4801,7 @@ fn paint_form_control(
                         alignment::Horizontal::Left,
                     );
                 } else {
-                    canvas_text_font(
-                        frame,
-                        font,
-                        c.text.clone(),
-                        x + 8.0,
-                        y + h / 2.0,
-                        text_size,
-                        fg,
-                        alignment::Horizontal::Left,
-                    );
+                    canvas_mid_left(frame, font, c.text.clone(), x, y, h, text_size, fg);
                 }
                 // Text caret at the entry's left edge.
                 canvas_line(
@@ -4952,12 +4890,7 @@ fn paint_form_control(
             // caption vanishing when it does not fit whole.
             let fits = ((w * 0.9) / (size * 0.55)).floor() as usize;
             if fits >= 2 {
-                let content = if caption.chars().count() <= fits {
-                    caption
-                } else {
-                    let kept: String = caption.chars().take(fits - 1).collect();
-                    format!("{kept}\u{2026}")
-                };
+                let content = truncate_ellipsis(&caption, fits);
                 frame.fill_text(Text {
                     content,
                     position: Point::new(x + w / 2.0, y + h / 2.0),
@@ -7972,8 +7905,7 @@ impl App {
             .perform(EditorAction::Edit(EditorEdit::Paste(Arc::new(
                 proposed.new_text.clone(),
             ))));
-        self.editor_dirty = true;
-        self.outline_dirty = true;
+        self.mark_editor_edited();
         self.ai_panel.proposed = None;
         self.ai_panel.error = None;
         self.show_code_pane();
@@ -8003,8 +7935,7 @@ impl App {
         }
         self.editor
             .perform(EditorAction::Edit(EditorEdit::Paste(Arc::new(block))));
-        self.editor_dirty = true;
-        self.outline_dirty = true;
+        self.mark_editor_edited();
         self.show_code_pane();
         self.explorer_collapsed = false;
         self.log("AI code block inserted at the cursor (unsaved).");
@@ -8273,8 +8204,7 @@ impl App {
                     .perform(EditorAction::Edit(EditorEdit::Paste(Arc::new(
                         " ".repeat(spaces),
                     ))));
-                self.editor_dirty = true;
-                self.outline_dirty = true;
+                self.mark_editor_edited();
             }
         }
         Task::none()
@@ -8329,8 +8259,7 @@ impl App {
             position: cosmic::widget::text_editor::Position { line, column },
             selection: None,
         });
-        self.editor_dirty = true;
-        self.outline_dirty = true;
+        self.mark_editor_edited();
     }
 
     fn ai_mcp_disconnect(&mut self, name: &str) {
@@ -9007,6 +8936,13 @@ impl App {
     /// Mark the flex schema dirty and (re)arm the 150 ms
     /// debounced flush (spec section 9). The canvas re-renders
     /// immediately — disk is only written when the timer fires.
+    /// An editor edit dirties the buffer and arms the
+    /// debounced outline recompute — always together.
+    fn mark_editor_edited(&mut self) {
+        self.editor_dirty = true;
+        self.outline_dirty = true;
+    }
+
     fn flex_mark_dirty(&mut self) {
         self.flex_codegen_dirty = true;
         self.flex_codegen_due = Some(Instant::now() + Duration::from_millis(150));
@@ -11973,8 +11909,7 @@ impl App {
             },
             selection: None,
         });
-        self.editor_dirty = true;
-        self.outline_dirty = true;
+        self.mark_editor_edited();
         self.editor_edit_run = false;
         self.completion_dismiss();
     }
@@ -12050,8 +11985,7 @@ impl App {
             position: cosmic::widget::text_editor::Position { line, column },
             selection: None,
         });
-        self.editor_dirty = true;
-        self.outline_dirty = true;
+        self.mark_editor_edited();
         self.completion_dismiss();
         self.rescan_tasks();
     }
@@ -17195,8 +17129,7 @@ impl Application for App {
                     self.editor_push_undo(false);
                     self.editor
                         .perform(EditorAction::Edit(EditorEdit::Backspace));
-                    self.editor_dirty = true;
-                    self.outline_dirty = true;
+                    self.mark_editor_edited();
                     cosmic::iced::clipboard::write(selection)
                 } else {
                     Task::none()
@@ -17218,8 +17151,7 @@ impl Application for App {
                         self.editor.perform(EditorAction::Edit(EditorEdit::Paste(
                             std::sync::Arc::new(text),
                         )));
-                        self.editor_dirty = true;
-                        self.outline_dirty = true;
+                        self.mark_editor_edited();
                     }
                     _ => self.log("Paste: the clipboard is empty."),
                 }
@@ -21412,8 +21344,7 @@ impl Application for App {
                         {
                             self.editor_push_undo(true);
                             self.editor.perform(action);
-                            self.editor_dirty = true;
-                            self.outline_dirty = true;
+                            self.mark_editor_edited();
                             self.completion_refilter();
                             return Task::none();
                         }
@@ -21421,8 +21352,7 @@ impl Application for App {
                         | EditorAction::Edit(EditorEdit::Delete) => {
                             self.editor_push_undo(true);
                             self.editor.perform(action);
-                            self.editor_dirty = true;
-                            self.outline_dirty = true;
+                            self.mark_editor_edited();
                             self.completion_refilter();
                             return Task::none();
                         }
@@ -21611,74 +21541,31 @@ impl Application for App {
             .into(),
         );
 
-        // Git manager active: it takes the whole centre area
-        // (lists / diff / right column / Git Output) — the
-        // mockup is one wide window, and the diff needs the
-        // room. Files on the rail brings the editor back.
-        if self.sidebar == Sidebar::Git && !self.explorer_collapsed {
-            row_items.push(self.git_manager_view());
-            let middle = widget::row(row_items).spacing(0).height(Length::Fill);
-            let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
-            if self.settings.show_status_bar {
-                column_items.push(self.status_bar_view());
+        // Git / DB / Icon / AI managers take the whole
+        // centre area (their grids need the width);
+        // Files on the rail brings the editor back.
+        if !self.explorer_collapsed {
+            let centre = match self.sidebar {
+                Sidebar::Git => Some(self.git_manager_view()),
+                Sidebar::Database => Some(self.db_manager_view()),
+                Sidebar::Icon => Some(self.icon_editor_view()),
+                Sidebar::Ai => Some(self.ai_panel_view()),
+                _ => None,
+            };
+            if let Some(centre) = centre {
+                row_items.push(centre);
+                let middle = widget::row(row_items).spacing(0).height(Length::Fill);
+                let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
+                if self.settings.show_status_bar {
+                    column_items.push(self.status_bar_view());
+                }
+                return widget::column(column_items)
+                    .spacing(0)
+                    .padding(0)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into();
             }
-            return widget::column(column_items)
-                .spacing(0)
-                .padding(0)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
-        }
-
-        // DB manager active: same whole-centre treatment as
-        // the Git manager — the row grid needs the width.
-        if self.sidebar == Sidebar::Database && !self.explorer_collapsed {
-            row_items.push(self.db_manager_view());
-            let middle = widget::row(row_items).spacing(0).height(Length::Fill);
-            let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
-            if self.settings.show_status_bar {
-                column_items.push(self.status_bar_view());
-            }
-            return widget::column(column_items)
-                .spacing(0)
-                .padding(0)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
-        }
-
-        // Icon editor active: same whole-centre treatment —
-        // tools / canvas / previews+AI need the width.
-        if self.sidebar == Sidebar::Icon && !self.explorer_collapsed {
-            row_items.push(self.icon_editor_view());
-            let middle = widget::row(row_items).spacing(0).height(Length::Fill);
-            let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
-            if self.settings.show_status_bar {
-                column_items.push(self.status_bar_view());
-            }
-            return widget::column(column_items)
-                .spacing(0)
-                .padding(0)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
-        }
-
-        // AI assistant active: same whole-centre treatment —
-        // transcript / diff / settings+MCP need the width.
-        if self.sidebar == Sidebar::Ai && !self.explorer_collapsed {
-            row_items.push(self.ai_panel_view());
-            let middle = widget::row(row_items).spacing(0).height(Length::Fill);
-            let mut column_items: Vec<Element<'_, Message>> = vec![middle.into()];
-            if self.settings.show_status_bar {
-                column_items.push(self.status_bar_view());
-            }
-            return widget::column(column_items)
-                .spacing(0)
-                .padding(0)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
         }
 
         // --- Code pane: Explorer tree + Outline

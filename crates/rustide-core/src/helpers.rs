@@ -120,11 +120,14 @@ fn is_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-pub fn count_whole_word(source: &str, word: &str) -> usize {
+/// Every occurrence of `word` as (start, end, is_whole_word),
+/// scanning left to right without overlap. One scan shared by
+/// counting and replacing so the boundary rule cannot drift.
+fn word_occurrences(source: &str, word: &str) -> Vec<(usize, usize, bool)> {
+    let mut out = Vec::new();
     if word.is_empty() {
-        return 0;
+        return out;
     }
-    let mut count = 0;
     let mut from = 0;
     while let Some(found) = source[from..].find(word) {
         let start = from + found;
@@ -137,12 +140,17 @@ pub fn count_whole_word(source: &str, word: &str) -> usize {
             .chars()
             .next()
             .is_none_or(|c| !is_word_char(c));
-        if before_ok && after_ok {
-            count += 1;
-        }
-        from = start + word.len();
+        out.push((start, end, before_ok && after_ok));
+        from = end;
     }
-    count
+    out
+}
+
+pub fn count_whole_word(source: &str, word: &str) -> usize {
+    word_occurrences(source, word)
+        .iter()
+        .filter(|(_, _, whole)| *whole)
+        .count()
 }
 
 fn replace_whole_word(source: &str, word: &str, replacement: &str) -> (String, usize) {
@@ -152,19 +160,9 @@ fn replace_whole_word(source: &str, word: &str, replacement: &str) -> (String, u
     let mut out = String::with_capacity(source.len());
     let mut count = 0;
     let mut from = 0;
-    while let Some(found) = source[from..].find(word) {
-        let start = from + found;
-        let end = start + word.len();
-        let before_ok = source[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_word_char(c));
-        let after_ok = source[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !is_word_char(c));
+    for (start, end, whole) in word_occurrences(source, word) {
         out.push_str(&source[from..start]);
-        if before_ok && after_ok {
+        if whole {
             out.push_str(replacement);
             count += 1;
         } else {
