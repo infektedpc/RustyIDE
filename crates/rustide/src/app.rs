@@ -6051,22 +6051,42 @@ fn draw_form_canvas(
             control_rect(t, gx, gy, dw as f32, dh as f32),
             (fx, fy, fw, fh),
         ) {
+            // Lifted look: offset shadow, stronger fill,
+            // thick accent outline, label chip — the
+            // ghost has to read at a glance while moving
+            // (Joel's eyesight rule, 2026-12-24).
+            canvas_fill_rect(
+                frame,
+                x + 4.0,
+                y + 4.0,
+                w,
+                h,
+                hex_color_alpha(data.palette.text, 0.25),
+            );
             canvas_fill_rect(
                 frame,
                 x,
                 y,
                 w,
                 h,
-                hex_color_alpha(data.palette.accent, 0.18),
+                hex_color_alpha(data.palette.accent, 0.35),
             );
-            canvas_stroke_rect(frame, x, y, w, h, hex_color(data.palette.accent), 2.0);
+            canvas_stroke_rect(frame, x, y, w, h, hex_color(data.palette.accent), 2.5);
+            canvas_fill_rect(
+                frame,
+                x,
+                y,
+                (kind.label().len() as f32 * 7.5 + 12.0).min(w),
+                18.0_f32.min(h),
+                hex_color(data.palette.accent),
+            );
             canvas_text(
                 frame,
                 kind.label().to_string(),
                 x + 6.0,
                 y + 12.0,
                 12.0,
-                hex_color(data.palette.text),
+                hex_color(data.palette.on_accent),
                 alignment::Horizontal::Left,
             );
         }
@@ -26905,10 +26925,21 @@ impl App {
                 }));
             }
             if let Some(kind) = self.toolbox_pending {
-                let hint = format!(
-                    "Placing {} — click the canvas, or drag a rectangle to size it.",
-                    kind.label()
-                );
+                // Mid-drag the hint says so (the ghost only
+                // paints over the canvas; between toolbox
+                // and canvas this + the lit cell are the
+                // visible drag).
+                let hint = if self.toolbox_dragging == Some(kind) {
+                    format!(
+                        "Dragging {} — release on the canvas to drop it, Esc cancels.",
+                        kind.label()
+                    )
+                } else {
+                    format!(
+                        "Placing {} — click the canvas, drag a rectangle to size it, or drag from the Toolbox.",
+                        kind.label()
+                    )
+                };
                 items.push(centred_row(est_menu_row_width(&[&hint], 2.0), move || {
                     widget::row(vec![widget::text(hint.clone()).into()])
                 }));
@@ -27615,22 +27646,54 @@ impl App {
                             ..Default::default()
                         }
                     };
+                    let dragging = self.toolbox_dragging == Some(kind);
                     let cell: Element<'_, Message> = if row.supported {
                         // Raised idle (grey outline), vibrant
                         // accent border on hover, sunken +
                         // softer secondary outline when armed
-                        // (Erin state rule).
-                        let (idle_bg, idle_border, idle_w) = if armed {
+                        // (Erin state rule). Mid-drag the cell
+                        // itself lights accent so the drag is
+                        // visible before the cursor reaches
+                        // the canvas ghost (Joel, 2026-12-24:
+                        // "visual drag and drop isnt visual
+                        // anymore, back clicking not drag").
+                        let (idle_bg, idle_border, idle_w) = if dragging {
+                            (palette.hover, palette.accent, 2.0)
+                        } else if armed {
                             (palette.background, palette.secondary_text, 1.5)
                         } else {
                             (palette.hover, palette.border, 1.0)
                         };
+                        // The drag mouse_area MUST sit inside
+                        // the button, as its content: iced
+                        // updates content first, and a button
+                        // captures the press — with the
+                        // mouse_area wrapped around the button
+                        // it returned early on the captured
+                        // event and ToolboxDragBegin never
+                        // fired in the real UI (message-level
+                        // tests bypassed the widget tree, so
+                        // they passed while drag was dead).
+                        // Inside, the mouse_area publishes
+                        // DragBegin/DragRelease and captures;
+                        // release over the canvas is outside
+                        // its bounds, so the canvas drop
+                        // still lands. Padding lives on the
+                        // inner container so the whole cell
+                        // is draggable, not just the glyph.
                         let button = widget::button::custom(
-                            widget::container(
-                                nowrap_text(kind.glyph().to_string()).size(glyph_size),
+                            cosmic::iced::widget::mouse_area(
+                                widget::container(
+                                    nowrap_text(kind.glyph().to_string()).size(glyph_size),
+                                )
+                                .padding([9, 2])
+                                .width(Length::Fill)
+                                .align_x(cosmic::iced::alignment::Horizontal::Center),
                             )
-                            .width(Length::Fill)
-                            .align_x(cosmic::iced::alignment::Horizontal::Center),
+                            .on_enter(Message::ToolboxHovered(Some(kind)))
+                            .on_exit(Message::ToolboxHovered(None))
+                            .on_press(Message::ToolboxDragBegin(kind))
+                            .on_release(Message::ToolboxDragRelease),
                         )
                         .class(cosmic::theme::Button::Custom {
                             active: Box::new(move |_focused, _theme| {
@@ -27651,8 +27714,12 @@ impl App {
                                 style(idle_bg, idle_border, idle_w, palette.muted_text)
                             }),
                         })
-                        .padding([9, 2])
+                        .padding(0)
                         .width(Length::FillPortion(1))
+                        // Fallback arm only (keyboard focus /
+                        // any press the inner mouse_area did
+                        // not capture); DragBegin already
+                        // arms, so click-place is unchanged.
                         .on_press(Message::ToolboxSelected(kind));
                         widget::tooltip(
                             button,
@@ -27692,14 +27759,20 @@ impl App {
                         )
                         .into()
                     };
-                    cells.push(
-                        cosmic::iced::widget::mouse_area(cell)
-                            .on_enter(Message::ToolboxHovered(Some(kind)))
-                            .on_exit(Message::ToolboxHovered(None))
-                            .on_press(Message::ToolboxDragBegin(kind))
-                            .on_release(Message::ToolboxDragRelease)
-                            .into(),
-                    );
+                    // Supported cells carry their drag
+                    // mouse_area inside the button (above);
+                    // unsupported cells only need hover for
+                    // the status strip, never a drag.
+                    if row.supported {
+                        cells.push(cell);
+                    } else {
+                        cells.push(
+                            cosmic::iced::widget::mouse_area(cell)
+                                .on_enter(Message::ToolboxHovered(Some(kind)))
+                                .on_exit(Message::ToolboxHovered(None))
+                                .into(),
+                        );
+                    }
                 }
                 while cells.len() < TOOLBOX_COLUMNS {
                     cells.push(widget::Space::new().width(Length::FillPortion(1)).into());
@@ -32283,6 +32356,55 @@ mod tests {
         assert_eq!(app.toolbox_dragging, None);
         assert_eq!(app.toolbox_pending, Some(ControlKind::Label));
         assert_eq!(app.form.as_ref().unwrap().controls.len(), 1);
+    }
+
+    #[test]
+    fn toolbox_drag_ghost_tracks_canvas_and_release_drops() {
+        // Joel, 2026-12-24: drag was dead in the real UI
+        // (button captured the press before the outer
+        // mouse_area saw it — fixed by nesting the
+        // mouse_area inside the button). Canvas half:
+        // while dragging, cursor moves set the ghost,
+        // leaving bounds hides it, release inside drops.
+        let mut data = canvas_data();
+        data.dragging = Some(ControlKind::Button);
+        data.pending = Some(ControlKind::Button);
+        let bounds = Rectangle::new(Point::new(0.0, 0.0), Size::new(640.0, 480.0));
+        let mut state = CanvasState::default();
+        let _ = data.update(
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(200.0, 150.0),
+            }),
+            bounds,
+            mouse::Cursor::Available(Point::new(200.0, 150.0)),
+        );
+        assert!(state.drop_ghost.is_some(), "ghost follows cursor");
+        let _ = data.update(
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(900.0, 150.0),
+            }),
+            bounds,
+            mouse::Cursor::Available(Point::new(900.0, 150.0)),
+        );
+        assert!(state.drop_ghost.is_none(), "ghost hides outside");
+        let action = data
+            .update(
+                &mut state,
+                &canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                bounds,
+                mouse::Cursor::Available(Point::new(200.0, 150.0)),
+            )
+            .map(|a| a.into_inner());
+        let (msg, _, _) = action.unwrap();
+        assert!(
+            matches!(
+                msg,
+                Some(Message::CanvasDropToolbox(ControlKind::Button, _, _))
+            ),
+            "{msg:?}"
+        );
     }
 
     #[test]
