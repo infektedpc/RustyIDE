@@ -263,4 +263,4 @@ This is the full help. It is the source for the online wiki page
 
 RustyIDE — a Gambas-style visual Rust IDE.
 Credits: Joel, Erin, Hello nurse, and Dr Useful (Joel's Muse).
-Licence: MIT OR Apache-2.0 (as declared in `Cargo.toml`).
+Licence: GPL-3.0-or-later (as declared in `Cargo.toml`; see `LICENSE`).

@@ -28,10 +28,8 @@ pub const ABOUT_TAGLINE: &str = "A Gambas-style visual Rust IDE — forms are .f
 pub const ABOUT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ABOUT_YEAR: &str = "2026";
 /// As declared in the workspace `Cargo.toml`
-/// (`license = "MIT OR Apache-2.0"`). There is no LICENSE
-/// file in the repo yet — the About dialog says exactly
-/// this, nothing invented.
-pub const ABOUT_LICENSE: &str = "MIT OR Apache-2.0";
+/// (`license = "GPL-3.0-or-later"`; see `LICENSE`).
+pub const ABOUT_LICENSE: &str = "GPL-3.0-or-later";
 pub const ABOUT_CREDITS: &[&str] = &[
     "Joel — the IDE, the mockup, and the projects it serves",
     "Erin — direction, design corrections, and on-box proof",
@@ -193,7 +191,7 @@ mod tests {
         assert_eq!(ABOUT_NAME, "RustyIDE");
         assert_eq!(ABOUT_VERSION, "0.2.0");
         assert_eq!(ABOUT_YEAR, "2026");
-        assert_eq!(ABOUT_LICENSE, "MIT OR Apache-2.0");
+        assert_eq!(ABOUT_LICENSE, "GPL-3.0-or-later");
         let credits = ABOUT_CREDITS.join("\n");
         for who in ["Joel", "Erin", "Hello nurse", "Dr Useful"] {
             assert!(credits.contains(who), "credits missing {who}");

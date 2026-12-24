@@ -15,8 +15,7 @@ only), **Online Help** opens the full help wiki in the browser
 (<https://github.com/infektedpc/RustyIDE/wiki>; page content source:
 `docs/HELP.md` — the wiki's first page must be created once via the
 GitHub web UI), **About RustyIDE** shows version, year, licence
-(MIT OR Apache-2.0, as declared in `Cargo.toml`; no LICENSE file in
-the repo yet) and credits (Joel, Erin, Hello nurse, Dr Useful).
+(GPL-3.0-or-later, as declared in `Cargo.toml`; see `LICENSE`) and credits (Joel, Erin, Hello nurse, Dr Useful).
 
 ## What Gambas maps to what
 
