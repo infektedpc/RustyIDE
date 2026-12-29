@@ -1018,9 +1018,12 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
     let has_open_url = gen
         .iter()
         .any(|g| matches!(g.control.kind, ControlKind::WebView | ControlKind::URLLabel));
+    // Every Timer gets a subscription slot gated on its
+    // running flag; designer Enabled is only the initial
+    // state, handlers start/stop it at runtime.
     let timers: Vec<&GenControl<'_>> = gen
         .iter()
-        .filter(|g| g.control.kind == ControlKind::Timer && g.control.enabled)
+        .filter(|g| g.control.kind == ControlKind::Timer)
         .collect();
 
     let mut out = String::new();
@@ -1144,6 +1147,33 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
          cosmic::app::run::<{struct_name}>(settings, ())\n}}\n\n",
         form.width, form.height
     ));
+
+    // Timer runtime control: a running flag per Timer plus
+    // start/stop/running functions handlers can call (they
+    // are free functions with no app state, so the flag is
+    // the bridge; subscription() reads it after every
+    // update, and the tick arm re-checks it so a queued
+    // tick after stop does not fire the handler).
+    for timer in &timers {
+        let stem = timer_stem(timer);
+        let flag = timer_flag(timer);
+        out.push_str(&format!(
+            "/// `{}` Timer running flag (designer Enabled = initial state).\n\
+             static {flag}: std::sync::atomic::AtomicBool =\
+             std::sync::atomic::AtomicBool::new({});\n\
+             /// Start the `{}` Timer (no-op if already running).\n\
+             pub fn {stem}_start() {{ {flag}.store(true, std::sync::atomic::Ordering::Relaxed); }}\n\
+             /// Stop the `{}` Timer (no-op if already stopped).\n\
+             pub fn {stem}_stop() {{ {flag}.store(false, std::sync::atomic::Ordering::Relaxed); }}\n\
+             /// Whether the `{}` Timer is currently running.\n\
+             pub fn {stem}_running() -> bool {{ {flag}.load(std::sync::atomic::Ordering::Relaxed) }}\n\n",
+            timer.control.name,
+            timer.control.enabled,
+            timer.control.name,
+            timer.control.name,
+            timer.control.name,
+        ));
+    }
 
     // State struct.
     out.push_str(&format!("struct {struct_name} {{\n    core: Core,\n"));
@@ -1350,20 +1380,7 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                 ControlKind::FileChooser => format!("{:?}.to_string()", c.path),
                 ControlKind::WebView => format!("{:?}.to_string()", c.url),
                 ControlKind::FontChooser => {
-                    // Authored caption wins; else family +
-                    // size ("Sans 12"), else the default.
-                    let font = if !c.text.trim().is_empty() {
-                        c.text.clone()
-                    } else if !c.font_family.trim().is_empty() {
-                        if c.font_size > 0 {
-                            format!("{} {}", c.font_family.trim(), c.font_size)
-                        } else {
-                            c.font_family.trim().to_string()
-                        }
-                    } else {
-                        "Sans 12".to_string()
-                    };
-                    format!("{font:?}.to_string()")
+                    format!("{:?}.to_string()", font_chooser_initial(c))
                 }
                 ControlKind::ColorChooser => {
                     // Invalid hex falls back (property
@@ -1459,15 +1476,16 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
     for g in gen.iter().filter(|g| g.control.kind == ControlKind::Timer) {
         // Non-visual: no layer, but the generated source
         // says where the tick comes from (or why not).
+        let stem = timer_stem(g);
         if g.control.enabled {
             out.push_str(&format!(
-                "        // Timer `{}`: non-visual — ticks every {} ms via subscription().\n",
+                "        // Timer `{}`: non-visual — ticks every {} ms via subscription(); {stem}_stop() stops it, {stem}_start() restarts it.\n",
                 g.control.name,
                 g.control.effective_interval_ms()
             ));
         } else {
             out.push_str(&format!(
-                "        // NOTE: Timer `{}` is disabled in the designer — no subscription, it never ticks.\n",
+                "        // NOTE: Timer `{}` is disabled in the designer — starts stopped; call {stem}_start() to run it.\n",
                 g.control.name
             ));
         }
@@ -1546,8 +1564,17 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
         // Arm body as statements; wrapped with Task::none()
         // below unless the kind returns its own task.
         let (body, own_task) = match g.control.kind {
-            ControlKind::Button | ControlKind::Timer | ControlKind::DrawingArea => {
-                (format!("{handler}();"), false)
+            ControlKind::Button | ControlKind::DrawingArea => (format!("{handler}();"), false),
+            ControlKind::Timer => {
+                // Re-check the running flag: a tick queued
+                // before stop must not fire the handler.
+                let flag = timer_flag(g);
+                (
+                    format!(
+                        "if {flag}.load(std::sync::atomic::Ordering::Relaxed) {{ {handler}(); }}"
+                    ),
+                    false,
+                )
             }
             ControlKind::LCDLabel => {
                 if enabled {
@@ -1587,17 +1614,7 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                     // yet (Stage 2): clicking cycles a
                     // preset list, authored font first,
                     // and Change fires with the new value.
-                    let initial = if !g.control.text.trim().is_empty() {
-                        g.control.text.clone()
-                    } else if !g.control.font_family.trim().is_empty() {
-                        if g.control.font_size > 0 {
-                            format!("{} {}", g.control.font_family.trim(), g.control.font_size)
-                        } else {
-                            g.control.font_family.trim().to_string()
-                        }
-                    } else {
-                        "Sans 12".to_string()
-                    };
+                    let initial = font_chooser_initial(g.control);
                     let mut presets: Vec<String> = vec![initial];
                     for preset in [
                         "Sans 12",
@@ -2357,35 +2374,67 @@ fn gen_menu_items(items: &[MenuItem], path: &[usize], actions: &[GenMenuAction<'
     exprs.join(",\n                ")
 }
 
+/// Stem for a Timer's runtime-control names, from its
+/// deduped handler (`timer1_timer` -> `timer1`), so two
+/// Timers can never collide.
+fn timer_stem(timer: &GenControl<'_>) -> String {
+    timer
+        .handler
+        .strip_suffix("_timer")
+        .unwrap_or(&timer.handler)
+        .to_string()
+}
+
+/// Running-flag static name for a Timer (`TIMER1_RUNNING`).
+fn timer_flag(timer: &GenControl<'_>) -> String {
+    format!("{}_RUNNING", timer_stem(timer).to_uppercase())
+}
+
 /// `subscription()` dispatching menu shortcuts and Timer
 /// ticks. Only Ignored key events arrive
 /// (`keyboard::listen`), so typing in a text field never
 /// fires a shortcut; modifier state must match exactly.
-/// Each enabled Timer ticks on its own interval; a
-/// disabled Timer gets no subscription at all (flagged in
-/// `view()`), so design-time Enabled is the whole story.
+/// Each Timer ticks on its own interval while its running
+/// flag is set (designer Enabled = initial state;
+/// `<timer>_start()` / `<timer>_stop()` flip it at runtime,
+/// and iced re-reads subscription() after every update).
 fn gen_subscription(
     actions: &[GenMenuAction<'_>],
     control_shortcuts: &[(String, String, Shortcut)],
     timers: &[&GenControl<'_>],
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
-    for timer in timers {
-        let variant = timer.variant.as_deref().unwrap_or_default();
-        parts.push(format!(
-            "cosmic::iced::time::every(std::time::Duration::from_millis({}))\
-             .map(|_| Message::{variant})",
-            timer.control.effective_interval_ms()
-        ));
-    }
     if actions.iter().any(|a| a.shortcut.is_some()) || !control_shortcuts.is_empty() {
         parts.push(gen_shortcut_subscription(actions, control_shortcuts));
     }
-    format!(
-        "    fn subscription(&self) -> cosmic::iced::Subscription<Self::Message> {{\n        \
-         cosmic::iced::Subscription::batch(vec![{}])\n    }}\n\n",
-        parts.join(",\n            ")
-    )
+    if timers.is_empty() {
+        return format!(
+            "    fn subscription(&self) -> cosmic::iced::Subscription<Self::Message> {{\n        \
+             cosmic::iced::Subscription::batch(vec![{}])\n    }}\n\n",
+            parts.join(",\n            ")
+        );
+    }
+    let mut out = String::from(
+        "    fn subscription(&self) -> cosmic::iced::Subscription<Self::Message> {\n        \
+         let mut subscriptions: Vec<cosmic::iced::Subscription<Self::Message>> = vec![",
+    );
+    out.push_str(&parts.join(",\n            "));
+    out.push_str("];\n");
+    for timer in timers {
+        let variant = timer.variant.as_deref().unwrap_or_default();
+        out.push_str(&format!(
+            "        if {}.load(std::sync::atomic::Ordering::Relaxed) {{\n            \
+             subscriptions.push(\n                \
+             cosmic::iced::time::every(std::time::Duration::from_millis({}))\
+             .map(|_| Message::{variant}),\n            \
+             );\n        \
+             }}\n",
+            timer_flag(timer),
+            timer.control.effective_interval_ms()
+        ));
+    }
+    out.push_str("        cosmic::iced::Subscription::batch(subscriptions)\n    }\n\n");
+    out
 }
 
 /// The keyboard-shortcut subscription expression.
@@ -2611,41 +2660,87 @@ fn authored_fg(c: &Control) -> Option<String> {
     }
 }
 
+/// FontChooser starting value: authored caption wins; else
+/// family + Bold/Italic + size ("DejaVu Sans Bold 14", the
+/// pango-style string GTK also emits), else "Sans 12".
+fn font_chooser_initial(c: &Control) -> String {
+    if !c.text.trim().is_empty() {
+        return c.text.clone();
+    }
+    if c.font_family.trim().is_empty() {
+        return "Sans 12".to_string();
+    }
+    let style = match (c.font_bold, c.font_italic) {
+        (true, true) => " Bold Italic",
+        (true, false) => " Bold",
+        (false, true) => " Italic",
+        (false, false) => "",
+    };
+    if c.font_size > 0 {
+        format!("{}{style} {}", c.font_family.trim(), c.font_size)
+    } else {
+        format!("{}{style}", c.font_family.trim())
+    }
+}
+
+/// `cosmic::iced::Font { .. }` expression for the effective
+/// font's family/bold/italic, or `None` when all three are
+/// default (size is a separate builder call on every widget).
+/// Family is emitted as a name: it must be installed where
+/// the generated program runs, else iced falls back.
+fn font_expr(form: &Form, c: &Control) -> Option<String> {
+    let font = form.effective_font(c);
+    if font.family.trim().is_empty() && !font.bold && !font.italic {
+        return None;
+    }
+    let family = if font.family.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "family: cosmic::iced::font::Family::Name({:?}), ",
+            font.family.trim()
+        )
+    };
+    let weight = if font.bold {
+        "weight: cosmic::iced::font::Weight::Bold, "
+    } else {
+        ""
+    };
+    let style = if font.italic {
+        "style: cosmic::iced::font::Style::Italic, "
+    } else {
+        ""
+    };
+    Some(format!(
+        "cosmic::iced::Font {{ {family}{weight}{style}..cosmic::font::default() }}"
+    ))
+}
+
+/// `.size(..).font(..)` suffix in the shape a widget builder
+/// takes: `size_method` is `size` for text/text_input/
+/// text_editor and `text_size` for checkbox/toggler (whose
+/// `size` is the box/switch size, not the label's).
+fn font_suffix(form: &Form, c: &Control, size_method: &str) -> String {
+    let font = form.effective_font(c);
+    let mut out = String::new();
+    if font.size > 0 {
+        out.push_str(&format!(
+            "\n                    .{size_method}({}.0)",
+            font.size
+        ));
+    }
+    if let Some(expr) = font_expr(form, c) {
+        out.push_str(&format!("\n                    .font({expr})"));
+    }
+    out
+}
+
 /// `.size(..).font(..).class(Text::Color(..))` suffix for a
 /// `widget::text(..)` we construct (Label, Panel, Frame
 /// title, ScrollArea, Tabs page, Radio items, Button
 /// caption). Empty when font and fg are both default.
-/// Family is emitted as a name: it must be installed where
-/// the generated program runs, else iced falls back.
 fn text_style_suffix(form: &Form, c: &Control) -> String {
-    let font = form.effective_font(c);
-    let mut out = String::new();
-    if font.size > 0 {
-        out.push_str(&format!("\n                    .size({}.0)", font.size));
-    }
-    if !font.family.trim().is_empty() || font.bold || font.italic {
-        let family = if font.family.trim().is_empty() {
-            String::new()
-        } else {
-            format!(
-                "family: cosmic::iced::font::Family::Name({:?}), ",
-                font.family.trim()
-            )
-        };
-        let weight = if font.bold {
-            "weight: cosmic::iced::font::Weight::Bold, "
-        } else {
-            ""
-        };
-        let style = if font.italic {
-            "style: cosmic::iced::font::Style::Italic, "
-        } else {
-            ""
-        };
-        out.push_str(&format!(
-            "\n                    .font(cosmic::iced::Font {{ {family}{weight}{style}..cosmic::font::default() }})"
-        ));
-    }
+    let mut out = font_suffix(form, c, "size");
     if let Some(fg) = authored_fg(c) {
         out.push_str(&format!(
             "\n                    .class(cosmic::theme::Text::Color({fg}))"
@@ -2654,11 +2749,17 @@ fn text_style_suffix(form: &Form, c: &Control) -> String {
     out
 }
 
-/// Kinds whose authored text we construct as `widget::text`,
-/// so font size/family/bold/italic really emit. Other kinds'
-/// text is drawn inside a libcosmic widget with no font
-/// hook; their font emits a NOTE instead of pretending.
-fn font_emits(kind: ControlKind) -> bool {
+/// Kinds whose authored font really emits in generated
+/// COSMIC code: text we construct as `widget::text`, plus
+/// the libcosmic widgets that take a font hook of their own
+/// (text_input/search/secure `.size().font()`, checkbox/
+/// toggler `.text_size().font()` — verified against the
+/// pinned libcosmic). Other kinds' text is drawn inside a
+/// widget with no font hook (dropdown, spin button, menu,
+/// toolbar…); their font emits a NOTE instead of pretending.
+/// `pub` so the Properties hint in the app reads the same
+/// list instead of keeping a copy that drifts.
+pub fn font_emits(kind: ControlKind) -> bool {
     matches!(
         kind,
         ControlKind::Button
@@ -2682,6 +2783,15 @@ fn font_emits(kind: ControlKind) -> bool {
             | ControlKind::Expander
             | ControlKind::URLLabel
             | ControlKind::LCDLabel
+            | ControlKind::TextBox
+            | ControlKind::SearchBox
+            | ControlKind::CheckBox
+            | ControlKind::Toggler
+            | ControlKind::DateBox
+            | ControlKind::ComboBox
+            | ControlKind::MaskBox
+            | ControlKind::TimeBox
+            | ControlKind::PasswordBox
     )
 }
 
@@ -2758,43 +2868,6 @@ fn transparent_button_class(fg: &str) -> String {
          disabled: Box::new(|_| {style}),\n                    \
          }})"
     )
-}
-
-/// `.size(..).font(..)` suffix for a `text_editor`, whose
-/// builder takes size/font directly (unlike the other
-/// libcosmic inputs). Fg has no editor hook — the
-/// container wrap paints bg, and an authored fg is
-/// flagged by the caller.
-fn editor_font_suffix(form: &Form, c: &Control) -> String {
-    let font = form.effective_font(c);
-    let mut out = String::new();
-    if font.size > 0 {
-        out.push_str(&format!("\n                    .size({}.0)", font.size));
-    }
-    if !font.family.trim().is_empty() || font.bold || font.italic {
-        let family = if font.family.trim().is_empty() {
-            String::new()
-        } else {
-            format!(
-                "family: cosmic::iced::font::Family::Name({:?}), ",
-                font.family.trim()
-            )
-        };
-        let weight = if font.bold {
-            "weight: cosmic::iced::font::Weight::Bold, "
-        } else {
-            ""
-        };
-        let style = if font.italic {
-            "style: cosmic::iced::font::Style::Italic, "
-        } else {
-            ""
-        };
-        out.push_str(&format!(
-            "\n                    .font(cosmic::iced::Font {{ {family}{weight}{style}..cosmic::font::default() }})"
-        ));
-    }
-    out
 }
 
 /// COSMIC widget for a data/view control (gap batch 1):
@@ -3060,8 +3133,9 @@ fn gen_widget_expr(
                 String::new()
             };
             format!(
-                "widget::text_input(\"\", &self.{field}){input}\n                    \
-                 .width(Length::Fill)"
+                "widget::text_input(\"\", &self.{field}){input}{font}\n                    \
+                 .width(Length::Fill)",
+                font = font_suffix(form, c, "size")
             )
         }
         ControlKind::SearchBox => {
@@ -3071,8 +3145,9 @@ fn gen_widget_expr(
                 String::new()
             };
             format!(
-                "widget::search_input({text}, &self.{field}){input}\n                    \
-                 .width(Length::Fill)"
+                "widget::search_input({text}, &self.{field}){input}{font}\n                    \
+                 .width(Length::Fill)",
+                font = font_suffix(form, c, "size")
             )
         }
         ControlKind::CheckBox => {
@@ -3083,16 +3158,24 @@ fn gen_widget_expr(
             };
             format!(
                 "widget::checkbox(self.{field})\n                    \
-                 .label({text}){toggle}\n                    \
-                 .width(Length::Fill)"
+                 .label({text}){font}{toggle}\n                    \
+                 .width(Length::Fill)",
+                font = font_suffix(form, c, "text_size")
             )
         }
-        ControlKind::Toggler => format!(
-            "widget::toggler(self.{field})\n                    \
-             .label({text}.to_string())\n                    \
-             .on_toggle(Message::{variant})\n                    \
-             .width(Length::Fill)"
-        ),
+        ControlKind::Toggler => {
+            let toggle = if c.enabled {
+                format!("\n                    .on_toggle(Message::{variant})")
+            } else {
+                String::new()
+            };
+            format!(
+                "widget::toggler(self.{field})\n                    \
+                 .label({text}.to_string()){font}{toggle}\n                    \
+                 .width(Length::Fill)",
+                font = font_suffix(form, c, "text_size")
+            )
+        }
         ControlKind::Slider => format!(
             "widget::slider({lo:?}..={hi:?}, self.{field}, Message::{variant})\n                    \
              .width(Length::Fill)",
@@ -3286,7 +3369,7 @@ fn gen_widget_expr(
                  .placeholder({:?}){action}{}\n                    \
                  .height(Length::Fill)",
                 c.placeholder,
-                editor_font_suffix(form, c)
+                font_suffix(form, c, "size")
             )
         }
         ControlKind::Timer => {
@@ -3322,7 +3405,7 @@ fn gen_widget_expr(
                  Element::from(\n                            \
                  widget::popover(\n                                \
                  widget::row(vec![\n                                    \
-                 widget::text_input(\"YYYY-MM-DD\", &self.{field}){input}\n                                        \
+                 widget::text_input(\"YYYY-MM-DD\", &self.{field}){input}{font}\n                                        \
                  .width(Length::Fill)\n                                        \
                  .into(),\n                                    \
                  widget::button::standard(\"Calendar\"){press}.into(),\n                                \
@@ -3350,14 +3433,15 @@ fn gen_widget_expr(
                  }} else {{\n                        \
                  Element::from(\n                            \
                  widget::row(vec![\n                                \
-                 widget::text_input(\"YYYY-MM-DD\", &self.{field}){input}\n                                    \
+                 widget::text_input(\"YYYY-MM-DD\", &self.{field}){input}{font}\n                                    \
                  .width(Length::Fill)\n                                    \
                  .into(),\n                                \
                  widget::button::standard(\"Calendar\"){press}.into(),\n                            \
                  ])\n                            \
                  .spacing(4),\n                        \
                  )\n                    \
-                 }}"
+                 }}",
+                font = font_suffix(form, c, "size")
             )
         }
         ControlKind::ColorButton => {
@@ -3580,14 +3664,16 @@ fn gen_widget_expr(
                 .join(",\n                        ");
             if buttons.is_empty() {
                 format!(
-                    "widget::text_input(\"\", &self.{field}){input}\n                    \
-                     .width(Length::Fill)"
+                    "widget::text_input(\"\", &self.{field}){input}{font}\n                    \
+                     .width(Length::Fill)",
+                    font = font_suffix(form, c, "size")
                 )
             } else {
                 format!(
-                    "widget::column(vec![widget::text_input(\"\", &self.{field}){input}.width(Length::Fill).into(), {buttons}])\n                    \
+                    "widget::column(vec![widget::text_input(\"\", &self.{field}){input}{font}.width(Length::Fill).into(), {buttons}])\n                    \
                      .spacing(2)\n                    \
-                     .width(Length::Fill)"
+                     .width(Length::Fill)",
+                    font = font_suffix(form, c, "size")
                 )
             }
         }
@@ -3608,9 +3694,10 @@ fn gen_widget_expr(
                 String::new()
             };
             format!(
-                "widget::text_input({:?}, &self.{field}){input}\n                    \
+                "widget::text_input({:?}, &self.{field}){input}{font}\n                    \
                  .width(Length::Fill)",
-                mask_skeleton(&c.mask)
+                mask_skeleton(&c.mask),
+                font = font_suffix(form, c, "size")
             )
         }
         ControlKind::TimeBox => {
@@ -3637,9 +3724,10 @@ fn gen_widget_expr(
                 String::new()
             };
             format!(
-                "{note}widget::row(vec![widget::text_input(\"HH:MM\", &self.{field}){input}.width(Length::Fill).into(), widget::button::text(\"−\"){minus}.into(), widget::button::text(\"+\"){plus}.into()])\n                    \
+                "{note}widget::row(vec![widget::text_input(\"HH:MM\", &self.{field}){input}{font}.width(Length::Fill).into(), widget::button::text(\"−\"){minus}.into(), widget::button::text(\"+\"){plus}.into()])\n                    \
                  .spacing(4)\n                    \
-                 .width(Length::Fill)"
+                 .width(Length::Fill)",
+                font = font_suffix(form, c, "size")
             )
         }
         ControlKind::PasswordBox => {
@@ -3661,9 +3749,10 @@ fn gen_widget_expr(
                  &self.{field},\n                        \
                  {toggle},\n                        \
                  !self.{visible},\n                    \
-                 ){input}\n                    \
+                 ){input}{font}\n                    \
                  .width(Length::Fill)",
-                c.placeholder
+                c.placeholder,
+                font = font_suffix(form, c, "size")
             )
         }
         ControlKind::WebView => {
@@ -3691,7 +3780,7 @@ fn gen_widget_expr(
                  in the system browser and fires Load. This panel does not render \
                  the page. */ widget::column(vec![\n                        \
                  widget::row(vec![\n                            \
-                 widget::text_input(\"https://…\", &self.{field}){input}\n                                \
+                 widget::text_input(\"https://…\", &self.{field}){input}{font}\n                                \
                  .width(Length::Fill)\n                                \
                  .into(),\n                            \
                  widget::button::standard(\"Go\"){press}.into(),\n                        \
@@ -3715,7 +3804,8 @@ fn gen_widget_expr(
                  .width(Length::Fill)\n                    \
                  .height(Length::Fill)",
                 c.name,
-                suffix = text_style_suffix(form, c)
+                suffix = text_style_suffix(form, c),
+                font = font_suffix(form, c, "size")
             )
         }
         ControlKind::FileView | ControlKind::DirView => {
@@ -3811,6 +3901,7 @@ fn gen_widget_expr(
             let picker_variant = extra_variant(g, "Picker");
             let hex = extra_variant(g, "Hex");
             let suffix = text_style_suffix(form, c);
+            let font = font_suffix(form, c, "size");
             if c.enabled {
                 format!(
                     "if self.{picker}.get_is_active() {{\n                        \
@@ -3819,7 +3910,7 @@ fn gen_widget_expr(
                      widget::row(vec![\n                                    \
                      self.{picker}.picker_button(Message::{picker_variant}, None).into(),\n                                    \
                      widget::text({text}){suffix}.into(),\n                                    \
-                     widget::text_input(\"#RRGGBB\", &self.{field})\n                                        \
+                     widget::text_input(\"#RRGGBB\", &self.{field}){font}\n                                        \
                      .on_input(Message::{hex})\n                                        \
                      .width(Length::Fill)\n                                        \
                      .into(),\n                                    \
@@ -3845,7 +3936,7 @@ fn gen_widget_expr(
                      widget::row(vec![\n                                \
                      self.{picker}.picker_button(Message::{picker_variant}, None).into(),\n                                \
                      widget::text({text}){suffix}.into(),\n                                \
-                     widget::text_input(\"#RRGGBB\", &self.{field})\n                                    \
+                     widget::text_input(\"#RRGGBB\", &self.{field}){font}\n                                    \
                      .on_input(Message::{hex})\n                                    \
                      .width(Length::Fill)\n                                    \
                      .into(),\n                                \
@@ -3868,7 +3959,7 @@ fn gen_widget_expr(
                      )\n                        \
                      .into(),\n                        \
                      widget::text({text}){suffix}.into(),\n                        \
-                     widget::text_input(\"#RRGGBB\", &self.{field})\n                            \
+                     widget::text_input(\"#RRGGBB\", &self.{field}){font}\n                            \
                      .width(Length::Fill)\n                            \
                      .into(),\n                    \
                      ])\n                    \
@@ -4645,19 +4736,29 @@ mod tests {
         let code = form_to_rust_code(&form);
         syn::parse_str::<syn::File>(&code).expect("generated program must parse");
         assert!(
-            !code.contains("time::every"),
-            "disabled timer must not tick:\n{code}"
+            code.contains("TIMER1_RUNNING: std::sync::atomic::AtomicBool =std::sync::atomic::AtomicBool::new(false)")
+                || code.contains("AtomicBool::new(false)"),
+            "disabled timer starts stopped:\n{code}"
+        );
+        assert!(code.contains("pub fn timer1_start()"), "{code}");
+        assert!(code.contains("pub fn timer1_stop()"), "{code}");
+        assert!(code.contains("pub fn timer1_running()"), "{code}");
+        assert!(
+            code.contains("if TIMER1_RUNNING.load"),
+            "subscription and tick arm gate on the flag:\n{code}"
         );
         assert!(code.contains("NOTE: Timer `Timer1` is disabled"), "{code}");
+        assert!(code.contains("timer1_start() to run it"), "{code}");
         assert!(code.contains("(no toolbar items)"), "{code}");
         assert!(code.contains("no valid authored YYYY-MM-DD date"), "{code}");
-        // Re-enable: hidden timer ticks again.
+        // Re-enable: hidden timer starts running.
         form.control_mut(&timer).unwrap().enabled = true;
         let code = form_to_rust_code(&form);
         assert!(
-            code.contains("time::every"),
-            "hidden timer must tick:\n{code}"
+            code.contains("AtomicBool::new(true)"),
+            "hidden enabled timer starts running:\n{code}"
         );
+        assert!(code.contains("time::every"), "{code}");
     }
 
     #[test]
@@ -4943,7 +5044,7 @@ mod tests {
         assert!(!code.contains("Button::Custom"), "{code}");
         assert!(!code.contains("Text::Color"), "{code}");
         // Authored: button custom class, label text style,
-        // checkbox wrap + honest font NOTE.
+        // checkbox label font via .text_size/.font hook.
         let b = form.control_mut(&btn).unwrap();
         b.bg = "#E5484D".into();
         b.fg = "#000000".into();
@@ -4966,11 +5067,54 @@ mod tests {
         assert!(code.contains("Family::Name(\"DejaVu Sans\")"), "{code}");
         assert!(code.contains("Style::Italic"), "{code}");
         assert!(code.contains("cosmic::theme::Text::Color"), "{code}");
-        assert!(code.contains("NOTE: CheckBox1 font"), "{code}");
+        assert!(!code.contains("NOTE: CheckBox1 font"), "{code}");
+        // CheckBox bold reaches .font(); size arrives with
+        // the form font below (.text_size(22.0)).
+        assert!(code.matches("Weight::Bold").count() >= 2, "{code}");
         // Form font inherits into a control with no own font.
         form.font_size = 22;
         let code = form_to_rust_code(&form);
         assert!(code.contains(".size(22.0)"), "{code}");
+        assert!(code.contains(".text_size(22.0)"), "{code}");
+    }
+
+    #[test]
+    fn input_and_toggle_fonts_emit_dropdown_still_notes() {
+        let mut form = Form::new("FMain", 640, 480);
+        for kind in [
+            ControlKind::TextBox,
+            ControlKind::SearchBox,
+            ControlKind::Toggler,
+            ControlKind::PasswordBox,
+            ControlKind::MaskBox,
+            ControlKind::Dropdown,
+        ] {
+            let id = form.add_control(kind, 10, 10).id.clone();
+            let c = form.control_mut(&id).unwrap();
+            c.font_family = "DejaVu Sans".into();
+            c.font_size = 17;
+            c.font_bold = true;
+            if kind == ControlKind::MaskBox {
+                c.mask = "###".into();
+            }
+        }
+        let code = form_to_rust_code(&form);
+        syn::parse_str::<syn::File>(&code).expect("font program must parse");
+        // text_input/search/secure take .size + .font;
+        // toggler takes .text_size + .font.
+        assert!(code.matches(".size(17.0)").count() >= 4, "{code}");
+        assert!(code.contains(".text_size(17.0)"), "{code}");
+        assert!(
+            code.matches("Family::Name(\"DejaVu Sans\")").count() >= 5,
+            "{code}"
+        );
+        // Dropdown has no font hook in pinned libcosmic:
+        // honest NOTE, never silent.
+        assert!(code.contains("NOTE: Dropdown1 font"), "{code}");
+        assert!(font_emits(ControlKind::TextBox));
+        assert!(font_emits(ControlKind::CheckBox));
+        assert!(!font_emits(ControlKind::Dropdown));
+        assert!(!font_emits(ControlKind::SpinBox));
     }
 
     /// Live compile proof (ignored; run explicitly): generate a
@@ -4995,7 +5139,7 @@ mod tests {
         form.controls[0].text = "Say \"hi\" \\o/".to_string();
         // Property editors (Tier 2): authored bg/fg/font on a
         // Button (custom class), a Label (text style + wrap)
-        // and a CheckBox (wrap + font NOTE) must compile.
+        // and a CheckBox (wrap + .text_size/.font) must compile.
         form.controls[0].bg = "#E5484D".into();
         form.controls[0].fg = "#000000".into();
         form.controls[0].font_size = 18;
@@ -5012,6 +5156,18 @@ mod tests {
         check.bg = "#CF7DFF".into();
         check.font_bold = true;
         form.controls[2].text = "typed text".to_string();
+        // Entry/toggle font hooks (.size/.font,
+        // .text_size/.font) must compile too.
+        for control in &mut form.controls {
+            if matches!(
+                control.kind,
+                ControlKind::TextBox | ControlKind::Toggler | ControlKind::PasswordBox
+            ) {
+                control.font_family = "DejaVu Sans".into();
+                control.font_size = 17;
+                control.font_bold = true;
+            }
+        }
         // Menus (Tier 2): submenu, separator, checkable,
         // disabled, character + named-key shortcuts, and an
         // empty menu — the header bar and subscription must

@@ -20,8 +20,8 @@
 
 use crate::codegen::{snake_ident, GENERATED_PROGRAM_MARKER};
 use crate::form::{
-    flatten_tree_nodes, format_value, mask_skeleton, BorderStyle, Control, ControlKind, Form,
-    SelectionMode,
+    filter_globs, flatten_tree_nodes, format_value, mask_skeleton, parse_time, BorderStyle,
+    Control, ControlKind, Form, SelectionMode,
 };
 use crate::project::ProjectKind;
 use std::collections::HashSet;
@@ -116,12 +116,6 @@ impl Toolkit {
             return None;
         }
         Some(match (self, kind) {
-            (Toolkit::Gtk, ControlKind::FileChooser) => {
-                "no GTK mapping yet (async FileDialog wiring is Stage 2) — Generate emits a named placeholder".to_string()
-            }
-            (Toolkit::Gtk, ControlKind::MenuButton) => {
-                "no GTK mapping yet (popover menu model wiring is Stage 2) — Generate emits a named placeholder".to_string()
-            }
             (Toolkit::Qt, ControlKind::DateBox) => {
                 "Qt Quick Controls has no calendar widget in the template imports — Generate emits a named placeholder".to_string()
             }
@@ -142,12 +136,6 @@ impl Toolkit {
             }
             (Toolkit::TokUi, ControlKind::ColorButton) => {
                 "tok-ui has no colour picker primitive yet — Generate emits a named placeholder".to_string()
-            }
-            (Toolkit::Gtk, ControlKind::MaskBox) => {
-                "GTK has no input-mask widget (Entry validation wiring is Stage 2) — Generate emits a named placeholder".to_string()
-            }
-            (Toolkit::Gtk, ControlKind::TimeBox) => {
-                "GTK has no time-entry widget in gtk4-rs Stage 1 — Generate emits a named placeholder".to_string()
             }
             (Toolkit::TokUi, ControlKind::DrawingArea) => {
                 "tok-ui has no custom-paint primitive yet — Generate emits a named placeholder".to_string()
@@ -328,14 +316,13 @@ pub fn control_mapping(kind: ControlKind, toolkit: Toolkit) -> Option<&'static s
         (Toolkit::Gtk, URLLabel) => "gtk4::LinkButton",
         (Toolkit::Gtk, LCDLabel) => "gtk4::Label (monospace)",
         (Toolkit::Gtk, ButtonBox) => "gtk4::Box of Buttons",
-        // Async FileDialog / popover menu model wiring is
-        // Stage 2; WebView needs webkit6 (not in the GNOME
+        (Toolkit::Gtk, MenuButton) => "gtk4::MenuButton + Popover of Buttons",
+        (Toolkit::Gtk, MaskBox) => "gtk4::Entry (mask-validated)",
+        (Toolkit::Gtk, TimeBox) => "gtk4::Entry + \u{2212}/+ steppers (HH:MM)",
+        (Toolkit::Gtk, FileChooser) => "gtk4::Button + FileDialog (async open)",
+        // WebView needs webkit6 (not in the GNOME
         // template deps); placeholder + warning until then.
-        (Toolkit::Gtk, FileChooser)
-        | (Toolkit::Gtk, MenuButton)
-        | (Toolkit::Gtk, MaskBox)
-        | (Toolkit::Gtk, TimeBox)
-        | (Toolkit::Gtk, WebView) => return None,
+        (Toolkit::Gtk, WebView) => return None,
         // Qt Quick Controls (QML).
         (Toolkit::Qt, Button) => "Button",
         (Toolkit::Qt, Label) => "Label",
@@ -707,7 +694,9 @@ fn handler_names(form: &Form) -> Vec<String> {
     let mut used = HashSet::new();
     form.controls
         .iter()
-        .filter(|c| c.visible)
+        // A Timer is non-visual: hiding its designer chip
+        // must not stop it generating (COSMIC parity).
+        .filter(|c| c.visible || c.kind.is_non_visual())
         .map(|c| {
             unique(
                 format!(
@@ -722,7 +711,10 @@ fn handler_names(form: &Form) -> Vec<String> {
 }
 
 fn visible_controls(form: &Form) -> Vec<&Control> {
-    form.controls.iter().filter(|c| c.visible).collect()
+    form.controls
+        .iter()
+        .filter(|c| c.visible || c.kind.is_non_visual())
+        .collect()
 }
 
 fn form_title(form: &Form) -> &str {
@@ -767,13 +759,89 @@ fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
     };
     let mut body = String::new();
     let mut used = HashSet::new();
+    // Timer runtime control (flag + start/stop/running),
+    // collected with the same deduped var the body uses.
+    let mut timer_fns = String::new();
+    // MaskBox/TimeBox helpers, emitted once when an enabled
+    // box needs them (same helpers COSMIC codegen emits).
+    let mut entry_helpers = String::new();
+    let visible = visible_controls(form);
+    if visible
+        .iter()
+        .any(|c| c.kind == ControlKind::MaskBox && c.enabled)
+    {
+        entry_helpers.push_str(
+            "/// MaskBox prefix check: `#` digit, `A` letter, `*` any\n\
+             /// non-space, other mask chars literal. Typing that\n\
+             /// breaks the mask is refused, never silently stored.\n\
+             fn mask_prefix_ok(mask: &str, value: &str) -> bool {\n    \
+             let mut mask_chars = mask.chars();\n    \
+             for c in value.chars() {\n        \
+             let Some(m) = mask_chars.next() else { return false };\n        \
+             let ok = match m {\n            \
+             '#' => c.is_ascii_digit(),\n            \
+             'A' => c.is_ascii_alphabetic(),\n            \
+             '*' => !c.is_whitespace(),\n            \
+             literal => c == literal,\n        \
+             };\n        \
+             if !ok { return false; }\n    \
+             }\n    \
+             true\n\
+             }\n\n",
+        );
+    }
+    if visible
+        .iter()
+        .any(|c| c.kind == ControlKind::TimeBox && c.enabled)
+    {
+        entry_helpers.push_str(
+            "/// TimeBox stepper: add minutes to an `HH:MM` time,\n\
+             /// wrapping at midnight; unparseable text resets\n\
+             /// to 12:00 first (Properties warns about it).\n\
+             fn step_time(text: &str, minutes: i32) -> String {\n    \
+             let mut parts = text.split(':');\n    \
+             let parsed = (|| {\n        \
+             let h: i32 = parts.next()?.parse().ok()?;\n        \
+             let m: i32 = parts.next()?.parse().ok()?;\n        \
+             ((0..24).contains(&h) && (0..60).contains(&m)).then_some(h * 60 + m)\n    \
+             })();\n    \
+             let total = (parsed.unwrap_or(720) + minutes).rem_euclid(1440);\n    \
+             format!(\"{:02}:{:02}\", total / 60, total % 60)\n\
+             }\n\n",
+        );
+    }
     // Gambas Font/Border for GTK ride one CSS provider:
     // a class per styled control (font-family/size/
     // weight/style, border frame). ToolTip is the real
     // gtk_widget_set_tooltip_text.
     let mut css_rules: Vec<String> = Vec::new();
-    for (control, handler) in visible_controls(form).iter().zip(&handlers) {
+    for (control, handler) in visible.iter().zip(&handlers) {
         let var = unique(snake_ident(&control.name), &mut used);
+        if control.kind == ControlKind::Timer {
+            let flag = format!("{}_RUNNING", var.to_uppercase());
+            let handler_call = call(handler);
+            timer_fns.push_str(&format!(
+                "/// `{}` Timer running flag (designer Enabled = initial state).\n\
+                 static {flag}: std::sync::atomic::AtomicBool =\
+                 std::sync::atomic::AtomicBool::new(false);\n\
+                 /// Start the `{}` Timer (no-op if already running).\n\
+                 pub fn {var}_start() {{\n    \
+                 if !{flag}.swap(true, std::sync::atomic::Ordering::Relaxed) {{\n        \
+                 gtk4::glib::timeout_add_local(std::time::Duration::from_millis({}), || {{\n            \
+                 if {flag}.load(std::sync::atomic::Ordering::Relaxed) {{ {handler_call}(); gtk4::glib::ControlFlow::Continue }} else {{ gtk4::glib::ControlFlow::Break }}\n        \
+                 }});\n    \
+                 }}\n}}\n\
+                 /// Stop the `{}` Timer (takes effect at the next tick).\n\
+                 pub fn {var}_stop() {{ {flag}.store(false, std::sync::atomic::Ordering::Relaxed); }}\n\
+                 /// Whether the `{}` Timer is currently running.\n\
+                 pub fn {var}_running() -> bool {{ {flag}.load(std::sync::atomic::Ordering::Relaxed) }}\n\n",
+                control.name,
+                control.name,
+                control.effective_interval_ms(),
+                control.name,
+                control.name,
+            ));
+        }
         body.push_str(&gtk_widget(control, &var, &call(handler)));
         if control.kind != ControlKind::Timer {
             body.push_str(&format!(
@@ -847,6 +915,17 @@ fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
             tags.join(", ")
         )
     };
+    // FileChooser's picked-file path rides gio's FileExt;
+    // import it only when an enabled chooser emits the
+    // dialog closure, so other forms stay warning-free.
+    let gio_import = if visible
+        .iter()
+        .any(|c| c.kind == ControlKind::FileChooser && c.enabled)
+    {
+        "use gtk4::gio::prelude::*;\n"
+    } else {
+        ""
+    };
     let app_id = format!("com.example.{}", snake_ident(&form.name));
     let entry = if ui_module {
         format!(
@@ -874,9 +953,9 @@ fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
     let code = format!(
         "//! {marker} {form_name} for GTK 4 — do not edit; the designer regenerates it.\n\
          //! Build needs system GTK 4 dev libraries (`libgtk-4-dev`).\n{warnings}\n\
-         use gtk4::prelude::*;\n\
-         use gtk4::{{Application, ApplicationWindow, Box as GtkBox, Button, Calendar, CellRendererText, CheckButton, ColorDialog, ColorDialogButton, ComboBoxText, DrawingArea, DropDown, Entry, EntryCompletion, Expander, Fixed, FontDialog, FontDialogButton, Frame, GestureClick, HeaderBar, IconView, Label, LinkButton, ListBox, ListStore, Notebook, Orientation, Paned, PasswordEntry, Picture, ProgressBar, Scale, ScrolledWindow, SearchEntry, Separator, SpinButton, Spinner, Switch, TextView, TreeStore, TreeView, TreeViewColumn}};\n\n\
-         {tags_const}{entry}\n\
+         use gtk4::prelude::*;\n{gio_import}\
+         use gtk4::{{Application, ApplicationWindow, Box as GtkBox, Button, Calendar, CellRendererText, CheckButton, ColorDialog, ColorDialogButton, ComboBoxText, DrawingArea, DropDown, Entry, EntryCompletion, Expander, FileDialog, FileFilter, Fixed, FontDialog, FontDialogButton, Frame, GestureClick, HeaderBar, IconView, Label, LinkButton, ListBox, ListStore, MenuButton, Notebook, Orientation, Paned, PasswordEntry, Picture, Popover, ProgressBar, Scale, ScrolledWindow, SearchEntry, Separator, SpinButton, Spinner, Switch, TextView, TreeStore, TreeView, TreeViewColumn}};\n\n\
+         {tags_const}{timer_fns}{entry_helpers}{entry}\n\
          fn build_ui(app: &Application) {{\n    let fixed = Fixed::new();\n{body}    let window = ApplicationWindow::builder().application(app).title({title:?}).default_width({w}).default_height({h}).child(&fixed).build();\n    window.set_titlebar(Some(&HeaderBar::new()));\n    window.present();\n}}\n\n{stubs}",
         marker = GENERATED_PROGRAM_MARKER,
         form_name = form.name,
@@ -1099,10 +1178,17 @@ fn gtk_widget(c: &Control, var: &str, handler: &str) -> String {
             }
         }
         Timer => {
-            s += &format!(
-                "    gtk4::glib::timeout_add_local(std::time::Duration::from_millis({}), || {{ {handler}(); gtk4::glib::ControlFlow::Continue }});\n",
-                c.effective_interval_ms()
-            );
+            // Runtime start/stop lives in the flag + fns
+            // gtk_code emits; here we only honour the
+            // designer Enabled initial state.
+            if c.enabled {
+                s += &format!("    {var}_start();\n");
+            } else {
+                s += &format!(
+                    "    // NOTE: Timer `{}` is disabled in the designer — starts stopped; call {var}_start() to run it.\n",
+                    c.name
+                );
+            }
         }
         GridView | ListView => {
             // Real gtk4 TreeView over a ListStore of
@@ -1388,9 +1474,15 @@ fn gtk_widget(c: &Control, var: &str, handler: &str) -> String {
                 c.font_family.trim()
             };
             let size = if c.font_size > 0 { c.font_size } else { 12 };
+            let style = match (c.font_bold, c.font_italic) {
+                (true, true) => " Bold Italic",
+                (true, false) => " Bold",
+                (false, true) => " Italic",
+                (false, false) => "",
+            };
             s += &format!(
                 "    {var}.set_font_desc(&gtk4::pango::FontDescription::from_string({:?}));\n",
-                format!("{family} {size}")
+                format!("{family}{style} {size}")
             );
             if connect {
                 s += &format!(
@@ -1489,7 +1581,134 @@ fn gtk_widget(c: &Control, var: &str, handler: &str) -> String {
                 s += &format!("    {var}.append(&{btn});\n");
             }
         }
-        FileChooser | MenuButton | MaskBox | TimeBox | WebView => {
+        MenuButton => {
+            // Real gtk4::MenuButton: label + arrow, items
+            // as Buttons in a Popover; picking one fires
+            // the handler with its 0-based index and closes
+            // the popover (COSMIC/Qt handler shape).
+            s += &format!("    let {var} = MenuButton::new();\n");
+            s += &format!("    {var}.set_label(Some({text:?}));\n");
+            s += &format!("    {var}.set_always_show_arrow(true);\n");
+            s += &format!("    let {var}_menu = GtkBox::new(Orientation::Vertical, 2);\n");
+            s += &format!("    let {var}_popover = Popover::new();\n");
+            for (i, item) in c.items.iter().enumerate() {
+                let btn = format!("{var}_item_{i}");
+                s += &format!("    let {btn} = Button::with_label({item:?});\n");
+                if connect {
+                    s += &format!(
+                        "    {{ let popover = {var}_popover.clone(); {btn}.connect_clicked(move |_| {{ {handler}({i}); popover.popdown(); }}); }}\n"
+                    );
+                }
+                s += &format!("    {var}_menu.append(&{btn});\n");
+            }
+            if c.items.is_empty() {
+                s += &format!("    {var}_menu.append(&Label::new(Some(\"(no menu items)\")));\n");
+            }
+            s += &format!("    {var}_popover.set_child(Some(&{var}_menu));\n");
+            s += &format!("    {var}.set_popover(Some(&{var}_popover));\n");
+        }
+        MaskBox => {
+            // Entry validated against the authored mask:
+            // typing that breaks the mask reverts to the
+            // last valid text and never reaches the handler
+            // (COSMIC mask_prefix_ok semantics). The guard
+            // stops the revert's own `changed` recursing.
+            s += &format!("    let {var} = Entry::new();\n");
+            s += &format!("    {var}.set_text({text:?});\n");
+            s += &format!(
+                "    {var}.set_placeholder_text(Some({:?}));\n",
+                mask_skeleton(&c.mask)
+            );
+            if connect {
+                s += &format!(
+                    "    {{ let last = std::rc::Rc::new(std::cell::RefCell::new({text:?}.to_string())); let guard = std::rc::Rc::new(std::cell::Cell::new(false)); {var}.connect_changed(move |e| {{ if guard.get() {{ return; }} let value = e.text().to_string(); if mask_prefix_ok({:?}, &value) {{ if *last.borrow() != value {{ *last.borrow_mut() = value.clone(); {handler}(&value); }} }} else {{ guard.set(true); e.set_text(&last.borrow()); guard.set(false); }} }}); }}\n",
+                    c.mask
+                );
+            }
+        }
+        TimeBox => {
+            // HH:MM Entry plus \u{2212}/+ steppers stepping
+            // 15 minutes, wrapping at midnight (COSMIC
+            // step_time semantics); typing fires the
+            // handler as typed. The guard keeps a stepper's
+            // set_text from double-firing via `changed`.
+            if parse_time(text).is_none() {
+                s += &format!(
+                    "    // NOTE: {} authored time {:?} is not HH:MM \u{2014} steppers reset to 12:00.\n",
+                    c.name, text
+                );
+            }
+            s += &format!("    let {var}_entry = Entry::new();\n");
+            s += &format!("    {var}_entry.set_text({text:?});\n");
+            s += &format!("    {var}_entry.set_placeholder_text(Some(\"HH:MM\"));\n");
+            s += &format!("    {var}_entry.set_hexpand(true);\n");
+            if connect {
+                s += &format!(
+                    "    let {var}_guard = std::rc::Rc::new(std::cell::Cell::new(false));\n"
+                );
+                s += &format!(
+                    "    {{ let guard = {var}_guard.clone(); {var}_entry.connect_changed(move |e| if !guard.get() {{ {handler}(e.text().as_str()); }}); }}\n"
+                );
+            }
+            for (suffix, label, minutes) in [("minus", "\u{2212}", -15), ("plus", "+", 15)] {
+                let btn = format!("{var}_{suffix}");
+                s += &format!("    let {btn} = Button::with_label({label:?});\n");
+                if connect {
+                    s += &format!(
+                        "    {{ let entry = {var}_entry.clone(); let guard = {var}_guard.clone(); {btn}.connect_clicked(move |_| {{ let next = step_time(entry.text().as_str(), {minutes}); guard.set(true); entry.set_text(&next); guard.set(false); {handler}(&next); }}); }}\n"
+                    );
+                }
+            }
+            s += &format!("    let {var} = GtkBox::new(Orientation::Horizontal, 4);\n");
+            s += &format!("    {var}.append(&{var}_entry);\n");
+            s += &format!("    {var}.append(&{var}_minus);\n");
+            s += &format!("    {var}.append(&{var}_plus);\n");
+        }
+        FileChooser => {
+            // Button + chosen-path label (COSMIC shape);
+            // pressing opens the real gtk4::FileDialog
+            // async (open_future on the glib main loop).
+            // Picking updates the label and fires Change
+            // with the path; cancelling leaves both alone
+            // and never calls the handler; other errors
+            // print, never silent. Filter globs ride a
+            // FileFilter, same filter_globs as COSMIC.
+            let label = if c.path.is_empty() {
+                "(no file chosen)".to_string()
+            } else {
+                c.path.clone()
+            };
+            let title = if text.trim().is_empty() {
+                "Choose file".to_string()
+            } else {
+                text.clone()
+            };
+            s += &format!("    let {var}_button = Button::with_label({text:?});\n");
+            s += &format!("    let {var}_path = Label::new(Some({label:?}));\n");
+            s += &format!("    {var}_path.set_xalign(0.0);\n");
+            if connect {
+                let globs = filter_globs(&c.filter);
+                let filter_setup = if globs.is_empty() {
+                    String::new()
+                } else {
+                    let patterns = globs
+                        .iter()
+                        .map(|glob| format!("filter.add_pattern({glob:?}); "))
+                        .collect::<String>();
+                    format!(
+                        "let filter = FileFilter::new(); filter.set_name(Some(\"Files\")); {patterns}let filters = gtk4::gio::ListStore::new::<FileFilter>(); filters.append(&filter); dialog.set_filters(Some(&filters)); "
+                    )
+                };
+                s += &format!(
+                    "    {{ let path_label = {var}_path.clone(); {var}_button.connect_clicked(move |button| {{ let dialog = FileDialog::builder().title({title:?}).modal(true).build(); {filter_setup}let parent = button.root().and_downcast::<gtk4::Window>(); let path_label = path_label.clone(); gtk4::glib::spawn_future_local(async move {{ match dialog.open_future(parent.as_ref()).await {{ Ok(file) => match file.path() {{ Some(path) => {{ let chosen = path.to_string_lossy().into_owned(); path_label.set_text(&chosen); {handler}(&chosen); }} None => eprintln!(\"{}: {{}} is not a local file\", file.uri()), }}, Err(why) if why.matches(gtk4::DialogError::Dismissed) => {{}}, Err(why) => eprintln!(\"{}: file dialog failed: {{why}}\"), }} }}); }}); }}\n",
+                    c.name, c.name
+                );
+            }
+            s += &format!("    let {var} = GtkBox::new(Orientation::Horizontal, 6);\n");
+            s += &format!("    {var}.append(&{var}_button);\n");
+            s += &format!("    {var}.append(&{var}_path);\n");
+        }
+        WebView => {
             let placeholder = format!(
                 "[{}: {} not supported in GTK Stage 1]",
                 c.name,
@@ -1741,8 +1960,10 @@ fn qml_widget(form: &Form, c: &Control, id: &str, handler: &str) -> String {
             format!("Row {{ id: {id}; {geo}{} }}", buttons.join("; "))
         }
         Timer => format!(
-            "Timer {{ id: {id}; interval: {}; running: true; repeat: true; onTriggered: {handler}() }}",
-            c.effective_interval_ms()
+            "// Timer `{}`: designer Enabled = initial running state; {id}.start() / {id}.stop() at runtime.\n    Timer {{ id: {id}; interval: {}; running: {}; repeat: true; onTriggered: {handler}() }}",
+            c.name,
+            c.effective_interval_ms(),
+            c.enabled
         ),
         GridView => {
             // Real Qt TableView over a TableModel: one
@@ -1972,9 +2193,11 @@ fn qml_widget(form: &Form, c: &Control, id: &str, handler: &str) -> String {
                 c.text.clone()
             };
             format!(
-                "Button {{ id: {id}; {geo}text: {}; onClicked: {id}Dialog.open(); FontDialog {{ id: {id}Dialog; selectedFont: Qt.font({{ family: {}, pointSize: {size} }}); onAccepted: {handler}(selectedFont.family + \" \" + selectedFont.pointSize) }} }}",
+                "Button {{ id: {id}; {geo}text: {}; onClicked: {id}Dialog.open(); FontDialog {{ id: {id}Dialog; selectedFont: Qt.font({{ family: {}, pointSize: {size}, bold: {}, italic: {} }}); onAccepted: {handler}(selectedFont.family + \" \" + selectedFont.pointSize) }} }}",
                 qml_string(&label),
-                qml_string(family)
+                qml_string(family),
+                c.font_bold,
+                c.font_italic
             )
         }
         ColorChooser => {
@@ -2612,10 +2835,23 @@ pub fn tok_ui_js_stub(control: &Control, handler: &str) -> String {
                 format!("ui.on(\"{id}{i}\", \"click\", function() {{ {handler}({i}); }});\n")
             })
             .collect(),
-        ControlKind::Timer => format!(
-            "setInterval({handler}, {});\n",
-            control.effective_interval_ms()
-        ),
+        ControlKind::Timer => {
+            let start = if control.enabled {
+                format!("{id}_start();\n")
+            } else {
+                format!(
+                    "// NOTE: Timer `{}` is disabled in the designer — starts stopped; call {id}_start() to run it.\n",
+                    control.name
+                )
+            };
+            format!(
+                "var {id}Interval = null;\n\
+                 function {id}_start() {{ if ({id}Interval === null) {{ {id}Interval = setInterval({handler}, {}); }} }}\n\
+                 function {id}_stop() {{ if ({id}Interval !== null) {{ clearInterval({id}Interval); {id}Interval = null; }} }}\n\
+                 function {id}_running() {{ return {id}Interval !== null; }}\n{start}",
+                control.effective_interval_ms()
+            )
+        }
         _ => format!(
             "// NOTE: tok-ui runtime binds click per id (ui.on) and input/key\n\
              // globally (ui.onInput/ui.onKey) — {} {event} has no per-control\n\
@@ -2672,11 +2908,7 @@ mod tests {
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Gtk).is_none())
             .collect();
-        assert_eq!(
-            gtk_unsupported.len(),
-            5,
-            "GTK gaps: FileChooser, MenuButton, MaskBox, TimeBox, WebView"
-        );
+        assert_eq!(gtk_unsupported.len(), 1, "GTK gap: WebView only");
         let qt_unsupported: Vec<_> = ControlKind::ALL
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Qt).is_none())
@@ -2722,7 +2954,7 @@ mod tests {
         );
         // Unsupported kinds: placeholder + warning, never dropped.
         assert!(generated.code.contains("not supported in GTK Stage 1"));
-        assert_eq!(generated.warnings.len(), 5, "{:?}", generated.warnings);
+        assert_eq!(generated.warnings.len(), 1, "{:?}", generated.warnings);
         assert!(generated.code.contains("WARNING:"));
     }
 
@@ -2736,6 +2968,183 @@ mod tests {
             .contains("pub fn run() -> gtk4::glib::ExitCode"));
         assert!(generated.code.contains("crate::button0_click()"));
         assert!(!generated.code.contains("fn button0_click()"));
+    }
+
+    #[test]
+    fn gtk_menu_mask_time_boxes_generate_real_widgets() {
+        // GTK 48/50: MenuButton/MaskBox/TimeBox are real
+        // widgets now, not placeholders (2026-12-27).
+        for kind in [
+            ControlKind::MenuButton,
+            ControlKind::MaskBox,
+            ControlKind::TimeBox,
+        ] {
+            assert!(Toolkit::Gtk.supports(kind), "{kind:?}");
+            assert!(Toolkit::Gtk.unsupported_reason(kind).is_none());
+        }
+        let mut form = Form::new("FMain", 640, 480);
+        let menu = form.add_control(ControlKind::MenuButton, 10, 10);
+        let menu_id = menu.id.clone();
+        if let Some(c) = form.control_mut(&menu_id) {
+            c.name = "FileMenu".into();
+            c.text = "File".into();
+            c.items = vec!["Open".into(), "Save".into()];
+        }
+        let mask = form.add_control(ControlKind::MaskBox, 10, 60);
+        let mask_id = mask.id.clone();
+        if let Some(c) = form.control_mut(&mask_id) {
+            c.name = "CodeBox".into();
+            c.mask = "##-AA".into();
+            c.text = "12-AB".into();
+        }
+        let time = form.add_control(ControlKind::TimeBox, 10, 110);
+        let time_id = time.id.clone();
+        if let Some(c) = form.control_mut(&time_id) {
+            c.name = "StartTime".into();
+            c.text = "23:45".into();
+        }
+        let generated = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&generated.code).expect("GTK program parses");
+        assert!(generated.warnings.is_empty(), "{:?}", generated.warnings);
+        for needle in [
+            "MenuButton::new()",
+            "set_label(Some(\"File\"))",
+            "set_popover(Some(&file_menu_popover))",
+            "file_menu_click(1); popover.popdown()",
+            "fn file_menu_click(selected: usize)",
+            "fn mask_prefix_ok(mask: &str, value: &str) -> bool",
+            "mask_prefix_ok(\"##-AA\", &value)",
+            "set_placeholder_text(Some(\"__-__\"))",
+            "code_box_change(&value)",
+            "fn step_time(text: &str, minutes: i32) -> String",
+            "step_time(entry.text().as_str(), -15)",
+            "step_time(entry.text().as_str(), 15)",
+            "start_time_change(&next)",
+            "set_placeholder_text(Some(\"HH:MM\"))",
+        ] {
+            assert!(
+                generated.code.contains(needle),
+                "missing {needle}:\n{}",
+                generated.code
+            );
+        }
+        assert_eq!(generated.code.matches("fn mask_prefix_ok").count(), 1);
+        assert_eq!(generated.code.matches("fn step_time").count(), 1);
+        assert!(!generated.code.contains("not supported in GTK"));
+        // UI module: same widgets, crate:: handlers.
+        let module = form_to_gtk_ui_module(&form);
+        syn::parse_str::<syn::File>(&module.code).expect("GTK UI module parses");
+        assert!(
+            module.code.contains("crate::file_menu_click(0)"),
+            "{}",
+            module.code
+        );
+        assert!(module.code.contains("crate::code_box_change(&value)"));
+        // Invalid authored time: honest NOTE, still generates.
+        if let Some(c) = form.control_mut(&time_id) {
+            c.text = "tea time".into();
+        }
+        let generated = form_to_gtk_program(&form);
+        assert!(
+            generated
+                .code
+                .contains("authored time \"tea time\" is not HH:MM"),
+            "{}",
+            generated.code
+        );
+        // Disabled boxes: insensitive, no dead helpers.
+        for id in [&menu_id, &mask_id, &time_id] {
+            form.control_mut(id).unwrap().enabled = false;
+        }
+        let generated = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&generated.code).expect("disabled GTK parses");
+        assert!(
+            !generated.code.contains("fn mask_prefix_ok"),
+            "{}",
+            generated.code
+        );
+        assert!(
+            !generated.code.contains("fn step_time"),
+            "{}",
+            generated.code
+        );
+        assert!(generated.code.contains("set_sensitive(false)"));
+    }
+
+    #[test]
+    fn gtk_file_chooser_generates_real_dialog() {
+        // GTK 49/50: FileChooser is a real async
+        // gtk4::FileDialog now, not a placeholder
+        // (2026-12-29); only WebView (webkit6) remains.
+        assert!(Toolkit::Gtk.supports(ControlKind::FileChooser));
+        assert!(Toolkit::Gtk
+            .unsupported_reason(ControlKind::FileChooser)
+            .is_none());
+        let mut form = Form::new("FMain", 640, 480);
+        let chooser = form.add_control(ControlKind::FileChooser, 10, 10);
+        let chooser_id = chooser.id.clone();
+        if let Some(c) = form.control_mut(&chooser_id) {
+            c.name = "OpenFile".into();
+            c.text = "Open\u{2026}".into();
+            c.filter = "*.png, jpg".into();
+        }
+        let generated = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&generated.code).expect("GTK program parses");
+        assert!(generated.warnings.is_empty(), "{:?}", generated.warnings);
+        for needle in [
+            "use gtk4::gio::prelude::*;",
+            "let open_file_button = Button::with_label(\"Open\u{2026}\");",
+            "let open_file_path = Label::new(Some(\"(no file chosen)\"));",
+            "FileDialog::builder().title(\"Open\u{2026}\").modal(true).build()",
+            "filter.add_pattern(\"*.png\");",
+            "filter.add_pattern(\"*.jpg\");",
+            "dialog.set_filters(Some(&filters));",
+            "gtk4::glib::spawn_future_local(async move",
+            "dialog.open_future(parent.as_ref()).await",
+            "path_label.set_text(&chosen); open_file_change(&chosen);",
+            "why.matches(gtk4::DialogError::Dismissed)",
+            "fn open_file_change(value: &str)",
+        ] {
+            assert!(
+                generated.code.contains(needle),
+                "missing {needle}:\n{}",
+                generated.code
+            );
+        }
+        assert!(!generated.code.contains("not supported in GTK"));
+        // UI module: same dialog, crate:: handler.
+        let module = form_to_gtk_ui_module(&form);
+        syn::parse_str::<syn::File>(&module.code).expect("GTK UI module parses");
+        assert!(
+            module.code.contains("crate::open_file_change(&chosen)"),
+            "{}",
+            module.code
+        );
+        // No filter authored: no filter setup emitted.
+        form.control_mut(&chooser_id).unwrap().filter.clear();
+        let generated = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&generated.code).expect("GTK no-filter parses");
+        assert!(
+            !generated.code.contains("set_filters"),
+            "{}",
+            generated.code
+        );
+        // Disabled: button + label, insensitive, no dialog
+        // closure and no dead gio import.
+        form.control_mut(&chooser_id).unwrap().enabled = false;
+        let generated = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&generated.code).expect("disabled GTK parses");
+        assert!(
+            !generated.code.contains("open_future"),
+            "{}",
+            generated.code
+        );
+        assert!(
+            !generated.code.contains("use gtk4::gio::prelude::*;"),
+            "{}",
+            generated.code
+        );
+        assert!(generated.code.contains("set_sensitive(false)"));
     }
 
     #[test]
@@ -2786,7 +3195,7 @@ mod tests {
 
     #[test]
     fn gap_controls_gtk_and_qml() {
-        // Mapping counts honest: GTK 45/50, Qt 48/50.
+        // Mapping counts honest: GTK 49/50, Qt 48/50.
         let gtk_mapped = ControlKind::ALL
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Gtk).is_some())
@@ -2795,7 +3204,7 @@ mod tests {
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Qt).is_some())
             .count();
-        assert_eq!((gtk_mapped, qt_mapped), (45, 48));
+        assert_eq!((gtk_mapped, qt_mapped), (49, 48));
         let mut form = Form::new("FMain", 900, 600);
         for kind in [
             ControlKind::GridView,
@@ -2920,7 +3329,7 @@ mod tests {
         assert_eq!(Toolkit::Gtk.badge_label(), "GTK");
         assert_eq!(Toolkit::Qt.badge_label(), "Qt");
         assert_eq!(Toolkit::Cosmic.badge_label(), "COSMIC");
-        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 45);
+        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 49);
         assert_eq!(Toolkit::Qt.supported_kinds().len(), 48);
         assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 50);
         assert_eq!(Toolkit::TokUi.supported_kinds().len(), 37);
@@ -2940,16 +3349,21 @@ mod tests {
         }
         // Unsupported hidden by default, revealed greyed
         // (supported=false) with a reason by the toggle.
+        // FileChooser is a real GTK tool since 2026-12-29;
+        // WebView is the remaining hidden one.
         let gtk = all_tools_for_toolkit(Toolkit::Gtk, "filechooser", false);
+        assert_eq!(gtk[0].1[0].kind, ControlKind::FileChooser);
+        assert!(gtk[0].1[0].supported);
+        let gtk = all_tools_for_toolkit(Toolkit::Gtk, "webview", false);
         assert!(gtk.is_empty(), "{gtk:?}");
-        let gtk = all_tools_for_toolkit(Toolkit::Gtk, "filechooser", true);
+        let gtk = all_tools_for_toolkit(Toolkit::Gtk, "webview", true);
         let row = gtk[0].1[0];
-        assert_eq!(row.kind, ControlKind::FileChooser);
+        assert_eq!(row.kind, ControlKind::WebView);
         assert!(!row.supported);
         assert!(Toolkit::Gtk
-            .unsupported_reason(ControlKind::FileChooser)
+            .unsupported_reason(ControlKind::WebView)
             .unwrap()
-            .contains("FileDialog"));
+            .contains("webkit6"));
         // Search within the filtered set.
         let qt = all_tools_for_toolkit(Toolkit::Qt, "calendar", false);
         assert!(qt.is_empty(), "DateBox hidden on Qt: {qt:?}");
@@ -2964,15 +3378,15 @@ mod tests {
     #[test]
     fn form_unsupported_controls_warn_not_removed() {
         let mut form = Form::new("FMain", 640, 480);
-        form.add_control(ControlKind::FileChooser, 0, 0);
+        form.add_control(ControlKind::WebView, 0, 0);
         form.add_control(ControlKind::Button, 0, 60);
         let warnings = form_unsupported_warnings(&form, Toolkit::Gtk);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("FileChooser"), "{warnings:?}");
+        assert!(warnings[0].contains("WebView"), "{warnings:?}");
         assert!(warnings[0].contains("stays on the form"), "{warnings:?}");
         assert_eq!(form.controls.len(), 2, "nothing removed");
         assert!(form_unsupported_warnings(&form, Toolkit::Cosmic).is_empty());
-        assert!(form_unsupported_warnings(&form, Toolkit::Qt).is_empty());
+        assert_eq!(form_unsupported_warnings(&form, Toolkit::Qt).len(), 1);
     }
 
     #[test]
@@ -3081,9 +3495,73 @@ mod tests {
     }
 
     #[test]
+    fn timer_enabled_is_initial_state_and_start_stop_exist() {
+        let mut form = Form::new("FMain", 640, 480);
+        let on = form.add_control(ControlKind::Timer, 10, 10).id.clone();
+        form.control_mut(&on).unwrap().interval_ms = 250;
+        let off = form.add_control(ControlKind::Timer, 10, 60).id.clone();
+        {
+            let c = form.control_mut(&off).unwrap();
+            c.enabled = false;
+            // Hidden chip must not stop a Timer generating.
+            c.visible = false;
+        }
+        let gtk = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&gtk.code).expect("GTK parses");
+        assert!(gtk.code.contains("pub fn timer1_start()"), "{}", gtk.code);
+        assert!(gtk.code.contains("pub fn timer2_stop()"), "{}", gtk.code);
+        assert!(gtk.code.contains("timer1_start();"), "{}", gtk.code);
+        assert!(
+            gtk.code.contains("Timer `Timer2` is disabled"),
+            "{}",
+            gtk.code
+        );
+        let qml = form_to_qml(&form);
+        assert!(qml.code.contains("running: true"), "{}", qml.code);
+        assert!(qml.code.contains("running: false"), "{}", qml.code);
+        assert!(qml.code.contains("interval: 250"), "{}", qml.code);
+        let js = form_to_tok_ui_js(&form);
+        assert!(js.code.contains("function timer1_start()"), "{}", js.code);
+        assert!(js.code.contains("function timer2_stop()"), "{}", js.code);
+        assert!(js.code.contains("timer1_start();"), "{}", js.code);
+        assert!(
+            js.code.contains("Timer `Timer2` is disabled"),
+            "{}",
+            js.code
+        );
+        assert!(!js.code.contains("timer2_start();"), "{}", js.code);
+    }
+
+    #[test]
+    fn font_chooser_bold_italic_reach_gtk_and_qt() {
+        let mut form = Form::new("FMain", 640, 480);
+        let id = form
+            .add_control(ControlKind::FontChooser, 10, 10)
+            .id
+            .clone();
+        let c = form.control_mut(&id).unwrap();
+        c.font_family = "DejaVu Sans".into();
+        c.font_size = 14;
+        c.font_bold = true;
+        c.font_italic = true;
+        let gtk = form_to_gtk_program(&form);
+        assert!(
+            gtk.code.contains("\"DejaVu Sans Bold Italic 14\""),
+            "{}",
+            gtk.code
+        );
+        let qml = form_to_qml(&form);
+        assert!(
+            qml.code.contains("bold: true, italic: true"),
+            "{}",
+            qml.code
+        );
+    }
+
+    #[test]
     fn gap_batch2_toolkit_codegen_and_counts() {
         assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 50);
-        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 45);
+        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 49);
         assert_eq!(Toolkit::Qt.supported_kinds().len(), 48);
         assert_eq!(Toolkit::TokUi.supported_kinds().len(), 37);
         let mut form = Form::new("FMain", 1000, 700);
@@ -3109,11 +3587,14 @@ mod tests {
             "ComboBoxText::new_with_entry",
             "EntryCompletion::new",
             "set_digits(2 as u32)",
-            "not supported in GTK Stage 1",
+            // MaskBox/TimeBox real GTK widgets since
+            // 2026-12-27 (were Stage 1 placeholders).
+            "fn mask_prefix_ok",
+            "fn step_time",
         ] {
             assert!(gtk.code.contains(needle), "GTK missing {needle}");
         }
-        assert_eq!(gtk.warnings.len(), 2, "{:?}", gtk.warnings);
+        assert!(gtk.warnings.is_empty(), "{:?}", gtk.warnings);
         let qml = form_to_qml(&form);
         for needle in [
             "Canvas {",
@@ -3163,11 +3644,12 @@ mod tests {
     #[test]
     fn gap_batch3_toolkit_codegen_and_counts() {
         // Honest counts: COSMIC 50/50 (WebView = Pluto
-        // embed seam placeholder), GTK 45/50 (no webkit6
-        // in template deps), Qt 48/50 (no QtWebEngine
+        // embed seam placeholder), GTK 49/50 (no webkit6
+        // in template deps; FileChooser async dialog real),
+        // Qt 48/50 (no QtWebEngine
         // import), tok-ui 37/50 (no WebView/Font/Color).
         assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 50);
-        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 45);
+        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 49);
         assert_eq!(Toolkit::Qt.supported_kinds().len(), 48);
         assert_eq!(Toolkit::TokUi.supported_kinds().len(), 37);
         for toolkit in [Toolkit::Gtk, Toolkit::Qt, Toolkit::TokUi] {

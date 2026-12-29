@@ -22,16 +22,16 @@ GitHub web UI), **About RustyIDE** shows version, year, licence
 | Gambas IDE | RustyIDE |
 |---|---|
 | Menu + toolbar | Header bar (interface mockup): RustyIDE + File/Edit/Code/View/Help dropdown menus left (native libcosmic menu widget, shortcut labels shown); no code tabs in the title bar (Erin, 2026-12-15 — they sit in a strip across the top of the coding window, below); Build, Debug, Package, Designer, and one Run/Stop toggle right (▶ Run accent, green on hover; while anything runs it reads ■ Stop in red — click or F5 stops it; no separate Stop button anywhere) |
-| Project Browser (Sources/Data tree) | Left panel: the whole project as a recursive tree (nested folders expand/collapse with indent; `src/`/`forms/` start expanded; hidden files and `target/` are not shown) with a text filter, New file/folder, rename and delete in place — click a `.rs` file to edit it, a `.form.json` (▦) to design it (opens/raises the designer window, relaunching it if closed); Outline below lists the open file's structs/fns — click one to jump the cursor there. Project Properties (Explorer header / File menu) sets the startup form, run arguments, environment variables and working directory for Run |
-| Form designer + Toolbox | **Designer** (its own separate window at launch — never docked, no redock/pop-in; closing it never quits the IDE and the Designer header button / Design rail icon / View > Open Designer relaunches it, or raises it if already open): form tabs as pill tabs in its title bar (one per opened form, Flex tab last; each tab only as wide as its text + icon), `+` immediately after the last tab opening a New window form / New dialog form menu, Toolbox on the left with only the twelve most common controls, two side by side running down the side (Erin, 2026-12-15 two-across; 2026-12-16 toolbox split — Button, Label, TextBox, TextArea, CheckBox, RadioGroup, Dropdown, ListBox, Image, Panel, Frame, Tabs) plus an **All Tools…** button opening a big scrollable separate window with all 50 controls grouped Basic / Input / Choice / Containers / Menus & bars / Data & views / Non-visual, each with glyph + short description, search filtering live by name/description/group; picking a tool arms placement and closes the window (Esc/Close closes without arming, closing never quits, reopening raises instead of duplicating), dotted-grid canvas in the centre with Gambas-look controls (raised buttons, sunken entries, caption frames, compound mini-buttons, native check/radio glyphs, dashed non-visual Timer icon, Pluto palette, designer-only paint) plus a wireframe overlay (Joel, 2026-12-23): every visible control/container outlined over the dotted grid (name chip bottom-left, skipped on short face-labelled controls unless selected so it never covers the face), containers double-framed, selected dashed with resize handles; each kind mocks itself recognisably even when empty (Joel, 2026-12-23: "buttons should look like buttons") — raised gloss/shadow button faces, sunken entries with caret/placeholder, stroke checkbox tick, combo arrow cell, slider ticks+grip thumb, segmented progress track, mock tab heads, skeleton rows for empty lists/grids/trees, wireframe-X image placeholder, Properties on the right; Flex tab shows the v5 tree-schema preview with its own inspector |
-| Properties panel (changed = bold) | Designer window, right panel: Name, Text/Label/Placeholder/Title/Content, Items / page titles + page texts (`|` separated), Value/Min/Max/Step, Selected index, Checked, Image path, X, Y, W, H, Bg colour, Visible, Enabled — only the fields the selected control actually has — edits apply live; properties that differ from a fresh control's default are shown **bold** |
+| Project Browser (Sources/Data tree) | Left panel: the whole project as a recursive tree (nested folders expand/collapse with indent; `src/`/`forms/` start expanded; hidden files and `target/` are not shown) with a text filter, New file/folder, rename and delete in place — click a `.rs` file to edit it, a `.form.json` (▦) click a `.form.json` (▦) to design it (opens/raises its `FMain.form` designer tab in the one window); Outline below lists the open file's structs/fns — click one to jump the cursor there. Project Properties (Explorer header / File menu) sets the startup form, run arguments, environment variables and working directory for Run |
+| Form designer + Toolbox | **Designer** (one window, Erin 2026-12-17 Gambas shape — the 2026-12-15 separate designer window and All Tools window are gone): the `FMain.form` typed tab shows the dotted-grid canvas in the centre and the right pane only, with Toolbox|Properties|Links tabs; the integrated toolbox is icon-only in the widened 380px right pane (Joel, 2026-12-23) — all 50 controls grouped Basic / Input / Choice / Containers / Menus & bars / Data & views / Non-visual under category headers, icon grid, search+chips filtering live, single-line tooltip/status names the tool with no wrap/resize on hover; picking a tool arms placement (click canvas to place, drag for rect, click toolbox again to release); canvas controls are Gambas-look (raised buttons, sunken entries, caption frames, compound mini-buttons, native check/radio glyphs, dashed non-visual Timer icon, Pluto palette, designer-only paint) plus a wireframe overlay (Joel, 2026-12-23): every visible control/container outlined over the dotted grid (name chip bottom-left, skipped on short face-labelled controls unless selected so it never covers the face), containers double-framed, selected dashed with resize handles; each kind mocks itself recognisably even when empty (Joel, 2026-12-23: "buttons should look like buttons") — raised gloss/shadow button faces, sunken entries with caret/placeholder, stroke checkbox tick, combo arrow cell, slider ticks+grip thumb, segmented progress track, mock tab heads, skeleton rows for empty lists/grids/trees, wireframe-X image placeholder, Properties/Links are the other right-pane tabs; Flex tab shows the v5 tree-schema preview with its own inspector |
+| Properties panel (changed = bold) | Designer pane, right pane Properties tab: Name, Text/Label/Placeholder/Title/Content, Items / page titles + page texts (`|` separated), Value/Min/Max/Step, Selected index, Checked, Image path, X, Y, W, H, Bg colour, Visible, Enabled — only the fields the selected control actually has — edits apply live; properties that differ from a fresh control's default are shown **bold** |
 | Double-click a control → its event | Double-click a control on the canvas → opens the code file and inserts the handler stub if missing, cursor on the stub |
 | Code editor + syntax highlighting | Main window: code tab strip across the top of the coding window (pill tabs, `rs main.rs` ext chip, dirty dot, selected tab blue `#3E88FF` outline, content-sized, Firefox-style ‹ › overflow arrows + edge fade, no scrollbar, `+` after the last tab for a New Rust/text file; breadcrumb `src › main.rs › fn main` small at the strip's end), multiline editor (libcosmic `TextEditor`) with a line-number gutter inside the coding window (one shared border/background, subtle divider, no circles column — breakpoint line number red, bookmark purple + ⚑, cursor-centred), line count + cursor line shown, Save writes the file, tasks rescanned on save; autocomplete panel under the editor (`.` / `::` trigger, Enter/click accepts); Find/Replace bar (Ctrl+F/Ctrl+H), project Search + Bookmarks bottom tabs, rust-analyzer definition (F12 in code) / hover / rename / format — see Tier 2 Stage 8 below |
 | Tasks (TODO/FIXME) | Bottom Tasks tab: TODO / FIXME / NOTE from the open file, with file + line |
 | Console | Bottom Terminal tab: `cargo check` / `cargo run` output streamed live, monospace |
 | Breakpoints | Bottom Breakpoints tab: list + Jump + Remove (stored in `rustide-breakpoints.json` in the project); F9 / "Breakpoint (F9)" button toggles at the cursor line (line number turns red); Debug tab runs the binary under gdb with step/continue/watches |
 | Problems | Bottom Problems tab: rust-analyzer diagnostics, click a row to jump to it; counts also in the status bar |
-| New Project dialog | Gambas-style "Select a project" modal overlay (libcosmic `Application::dialog`, never in-flow): name field at top (focused, validated inline — Create stays disabled until the name is a valid project name and the target folder is free), 2-column grid of project-type cards in Pluto colours (accent-highlighted selection, double-click a card to create, arrow keys move selection, Escape cancels) — Command-line application, Database application (graphical + SQLite: form, `src/db.rs` rusqlite starter, `.db` file opens in the Database manager), Graphical application (COSMIC, default; HelloWorld form FMain + Button "Hello", GUI `src/main.rs` whose handlers you own, generated `src/f_main_ui.rs`, pinned libcosmic with Wayland + X11 and forced client-side decorations, plain `cargo run` opens the form window), KDE application (Qt 6 via cxx-qt + QML; designer form generates `qml/main.qml`; needs Qt 6 dev libraries + CMake), GNOME application (GTK 4 via gtk4-rs, HeaderBar client-side decorations; designer form generates the GTK UI module; needs system GTK 4 dev libraries), Library — location row, Create / Cancel bottom-right; "Options…" keeps the project-space (git/README/license), toolchain-detection and summary steps. GTK/Qt Stage 1 (2026-12-15): KDE/GNOME are designer projects — same form generates QML/GTK code with a control mapping table and visible warnings for Stage 1 gaps (GTK FileChooser/MenuButton/MaskBox/TimeBox/WebView, Qt DateBox/WebView, container nesting flattened, form menus not generated); compile proof needs system Qt/GTK libraries. Tok/tok-ui target (2026-12-16): Tok application (tok-ui) wizard card — no Cargo, `tokui.toml` + form generating `fmain.tui` (37/50 kinds map to tok-ui primitives, placeholders + warnings for the rest, flow-layout rows by designed y) with tok-js handlers in `fmain.js`, `main.tok` built/run via tokc, Run compiles the component with tokui to HTML+PPM preview, tokc/tokui errors in Problems, `.tok` syntax highlighting in core |
+| New Project dialog | Gambas-style "Select a project" modal overlay (libcosmic `Application::dialog`, never in-flow): name field at top (focused, validated inline — Create stays disabled until the name is a valid project name and the target folder is free), 2-column grid of project-type cards in Pluto colours (accent-highlighted selection, double-click a card to create, arrow keys move selection, Escape cancels) — Command-line application, Database application (graphical + SQLite: form, `src/db.rs` rusqlite starter, `.db` file opens in the Database manager), Graphical application (COSMIC, default; HelloWorld form FMain + Button "Hello", GUI `src/main.rs` whose handlers you own, generated `src/f_main_ui.rs`, pinned libcosmic with Wayland + X11 and forced client-side decorations, plain `cargo run` opens the form window), KDE application (Qt 6 via cxx-qt + QML; designer form generates `qml/main.qml`; needs Qt 6 dev libraries + CMake), GNOME application (GTK 4 via gtk4-rs, HeaderBar client-side decorations; designer form generates the GTK UI module; needs system GTK 4 dev libraries), Library — location row, Create / Cancel bottom-right; "Options…" keeps the project-space (git/README/license), toolchain-detection and summary steps. GTK/Qt Stage 1 (2026-12-15): KDE/GNOME are designer projects — same form generates QML/GTK code with a control mapping table and visible warnings for Stage 1 gaps (GTK WebView, Qt DateBox/WebView, container nesting flattened, form menus not generated); compile proof needs system Qt/GTK libraries. Tok/tok-ui target (2026-12-16): Tok application (tok-ui) wizard card — no Cargo, `tokui.toml` + form generating `fmain.tui` (37/50 kinds map to tok-ui primitives, placeholders + warnings for the rest, flow-layout rows by designed y) with tok-js handlers in `fmain.js`, `main.tok` built/run via tokc, Run compiles the component with tokui to HTML+PPM preview, tokc/tokui errors in Problems, `.tok` syntax highlighting in core |
 | Run with F5 | Header Run / F5 launches the project on a background thread, streaming stdout/stderr; Stop kills it. The rule, logged in the Terminal before the exact cargo command: no form open → `cargo run` (the main binary); a form open in a Graphical project → the form's generated UI module is regenerated from the current design, missing handler stubs are added to `src/main.rs`, then `cargo run` opens the window; a form open in any other project → `src/bin/<form>.rs` is regenerated and run with `cargo run --bin <form>`, the project's own `main.rs` untouched. A hand-written file at a generated path is run as-is, never overwritten. The libcosmic dependency is added to `Cargo.toml` (and logged) only when a form program needs it and it is absent |
 | Status bar | Branch (from `.git/HEAD`), error/warning counts, rust-analyzer status, Ln/Col, UTF-8, language — dark bar, live bits in Pluto blue `#3E88FF` |
 
@@ -54,18 +54,18 @@ Libcosmic-native only, no new deps, same palette, 8px gaps everywhere:
 - Properties: all inputs are the same (Fill) width; "Form FMain — 1 controls" is now "Form FMain — 1 control".
 - Console stays monospace; bottom tabs and the right panel cannot overlap it at any width (proportion layout above). Every visible control is still wired — see the audit below; the polish adds no decorative controls.
 
-## Layout: two windows, designer separate, no redock (2026-12-15)
+## Layout: one window, typed tabs, right pane only (2026-12-17)
 
-RustyIDE opens as **two windows**: the main window (Explorer +
-code) and the form designer in its own **separate window**.
-There is no docked designer and no redock/pop-in option
-(Erin, 2026-12-15, superseding the 2026-12-13 docked launch).
-Closing the designer window leaves the IDE running; the
-Designer header button, the Design rail icon, or View >
-Open Designer relaunches it with the same form/state, or
-raises it if it is already open — never a duplicate.
-Picking a form in the Explorer/Git panel also opens/raises
-it. Whole-centre panels (Git / Database / Icon / AI) cover
+RustyIDE opens as **one window** (Erin, 2026-12-17, Gambas
+shape; supersedes the 2026-12-15 two-window layout below in
+earlier rounds' notes). Explorer narrow left, typed tabs
+across the top: `FMain.form` is the designer pane (canvas
+centre, right pane only with Toolbox|Properties|Links tabs),
+`FMain.class` is the code pane full width with the right pane
+hidden. The Designer header button, the Design rail icon, or
+View > Open Designer opens/raises the `.form` tab — no
+separate designer or All Tools window. Picking a form in the
+Explorer/Git panel also opens/raises its tab. Whole-centre panels (Git / Database / Icon / AI) cover
 the main window's code pane; collapsing the panel from the
 rail returns the code pane. Tabs everywhere — code tab
 strip, designer title-bar form tabs, bottom-panel tabs —
@@ -89,15 +89,12 @@ when narrow instead of squeezing.
   Tasks | Breakpoints | Problems | Debug | Profile | Translations |
   Search | Bookmarks, status bar (branch + change count,
   diagnostics, rust-analyzer, Ln/Col, Spaces: N, UTF-8, language).
-- Designer window: its title bar carries the form pill tabs (one
-  per opened `.form.json`, Flex tab, `+` immediately after the
-  last tab for a new window/dialog form) beside the "Designer"
-  heading and window controls — no Pop in button. Toolbox left
-  (two controls side by side down the side), dotted-grid canvas
-  centre with the Delete/Duplicate/…/Generate and Z-order button
-  rows centred in the blank space underneath it (Erin,
-  2026-12-15), Properties right, status bar with control count
-  left, Grid snap/Undo/Redo/zoom centred, sync state right.
+- Designer pane (`FMain.form` tab): dotted-grid canvas centre,
+  right pane only (380px) with Toolbox|Properties|Links tabs —
+  icon-only toolbox (category headers, icon grid, search+chips,
+  single-line tooltip/status), Properties, and Links (control ->
+  event -> handler -> touched controls, ⚠ unlinked, click creates
+  stub). No left toolbox, no separate window.
 - Pluto Dark by default, Erin's palette exactly: `#2E2E2E` dark
   grey background/surfaces/canvas, `#434343` hover (and the
   selected pill tab's raised fill), `#FFFFFF` text, `#3E88FF`
@@ -109,7 +106,7 @@ when narrow instead of squeezing.
   hover `#434343` too. Settings offers Pluto Light (dark text on
   light, Pluto-blue accent), Pluto Purple (Pluto Dark surfaces,
   purple accent) and High Contrast Dark; themes apply live
-  across both windows and persist.
+  across the window and persist.
 
 Not built (mockup shows them, the IDE does not fake them): Run/Help
 dropdown menus (Build/Debug/Package/Designer/Run are header buttons;
@@ -117,9 +114,8 @@ File/Edit/Code/View/Help menus are real); minimap (the
 pinned text editor exposes no minimap); icon-rail Search / Extensions
 buttons (no search or extensions yet); an Output tab (no separate output
 channel — Terminal is the output). Keyboard shortcuts are
-routed per window: designer keys only fire while the designer
-is focused (the event listener carries the window id); F5/F10/F11
-stay global.
+routed by focus: designer keys only fire while the designer
+pane is focused; F5/F10/F11 stay global.
 
 **Designer Tier 1 essentials (2026-12-13, Gambas parity):**
 arrow keys nudge 1 unit (Shift = 20-unit grid step), Ctrl+arrows
@@ -344,7 +340,7 @@ switch — `EditorContent` is not cloneable).
   shortcuts (Ctrl+N/O/S/Shift+S/Q, Ctrl+Z/Shift+Z, Ctrl+X/C/V/A/F,
   Ctrl+H, Ctrl+Shift+F). **View**: Explorer /
   Source Control / Database / Icon Editor / AI Assistant panels,
-  Open Designer (relaunch/raise the designer window), Designer Toolbox,
+  Open Designer (open/raise the `.form` tab), Designer Toolbox,
   Designer Properties, Grid Snap, Terminal (bottom panel), Status Bar, Outline,
   Breadcrumbs, Theme submenu, Zoom In/Out/Reset, Toggle Maximize.
   View toggles write the same Settings fields the Settings dialog
@@ -406,7 +402,7 @@ Every visible button is wired — there are no decorative controls:
   buttons retired into the File menu so the header stays uncrowded.
 - Project Browser: every file button opens that file; the Open path field
   opens a project folder by path.
-- Designer (separate window): Toolbox buttons arm placement (the armed one says "✓ placing"); Delete selected removes the
+- Designer (`.form` tab, right-pane Toolbox): Toolbox buttons arm placement (the armed one says "✓ placing"); Delete selected removes the
   selected control; "Generate program → src/bin" writes a complete,
   compilable libcosmic program for the form to `src/bin/<form>.rs` in the
   open project (controls at their designed absolute positions, state,
@@ -416,7 +412,16 @@ Every visible button is wired — there are no decorative controls:
   behind `src/main.rs` instead). It refuses to overwrite a file RustyIDE
   did not generate, and adds the pinned libcosmic dependency to
   `Cargo.toml` (logged) when the project lacks one. Hidden controls (Visible off) do not paint on the canvas
-  and are omitted from the generated program.
+  and are omitted from the generated program — except the non-visual Timer,
+  which still generates and ticks. Designer Font family/size/bold/italic
+  (control, else form font) emit in generated COSMIC code for text,
+  entries (`.size().font()`) and CheckBox/Toggler (`.text_size().font()`);
+  kinds with no libcosmic font hook (Dropdown, SpinBox, menus) carry an
+  honest NOTE in the generated source. Timer Enabled is the initial
+  running state: generated programs expose `timer1_start()` /
+  `timer1_stop()` / `timer1_running()` for handlers (Qt: QML Timer
+  `start()`/`stop()`; tok-js: same-named functions over
+  `setInterval`/`clearInterval`).
 - Code tab: Code > Toggle Breakpoint (F9) / F9 toggles a breakpoint
   at the cursor line; Breakpoints tab Remove buttons remove them.
   Code > Go to Definition/Hover/Rename…/Format/Toggle Bookmark do
@@ -698,8 +703,11 @@ Every visible button is wired — there are no decorative controls:
 
 ## What is NOT built yet
 
-- **Online help** —
-  Gambas has it; RustyIDE does not yet.
+- **Online help wiki page** — the Help > Online Help menu item
+  is built and opens the GitHub wiki in the browser, but the
+  wiki's first page must be created once via the GitHub web UI
+  (page content source: `docs/HELP.md`); until then the link
+  lands on GitHub's create-wiki prompt.
   (Autocomplete, debugger stepping, the Git manager, the package
   builder, the profiler, the layout-sketch fix, the translation
   manager, the DB manager and the icon editor from this list are
@@ -711,7 +719,7 @@ Every visible button is wired — there are no decorative controls:
 scripts/run-gate.sh   # cargo test + clippy + fmt --check
 ```
 
-Gate: `cargo test --workspace` (549 tests: 381 in rustide-core + 168 in rustide,
+Gate: `cargo test --workspace` (560 tests: 385 in rustide-core + 175 in rustide,
 plus 14 ignored live tests — run them explicitly with
 `cargo test -p rustide --bin rustide live_gdb_breakpoint_round_trip -- --ignored`,
 `cargo test -p rustide-core live_git_round_trip -- --ignored`,
@@ -792,16 +800,16 @@ layout code:
 - Open Folder portal picker opens a project.
 - **Resize check (v4 fix):** maximise, then un-maximise to ~1024x700 — the form's blue title bar and dot grid stop at the canvas column (never over Properties or the bottom rows), no panel is clipped, the Console spans the full window width with its scrollbar at the right edge, nothing overlaps; then maximise again, same. At ~800x600 the same must hold.
 - **Header check:** "RustyIDE" once, File/Edit/Code/View/Help left, no code tabs in the title bar, Build/Debug/Package/Designer/▶ Run right; code pill tabs in the strip across the top of the coding window, readable at ~1024px; open 7+ files and check ‹ › overflow arrows + edge fade, no scrollbar; `+` after the last code tab offers New Rust file / New text file.
-- **Designer window check (2026-12-15):** launches as two windows (main + designer separate, Toolbox left with two controls side by side down the side / canvas centre with under-canvas button rows centred / Properties right, form pill tabs + `+` in its title bar, no Pop in/Undock anywhere); tabs in the designer title bar, the code tab strip and the bottom panel are only as wide as their text + icon, `+` immediately after the last tab, leftover bar space empty; closing the designer window leaves the IDE running and Designer button / Design rail icon / View > Open Designer relaunches it with the same form (already open: raises it, no duplicate). Git/Database/Icon/AI panels cover the main code pane and collapsing them returns it.
+- **One-window designer check (2026-12-17/23):** launches as one window; `FMain.form` tab = canvas centre + right pane only (Toolbox|Properties|Links, icon-only toolbox in 380px, category headers, search+chips, tooltip/status single line no wrap/resize on hover), `FMain.class` tab = code full width, right pane hidden; Designer button / Design rail icon / View > Open Designer opens/raises the `.form` tab (no separate designer/All Tools window). Drag a toolbox icon onto the canvas — drops at cursor; release on the toolbox — click-arms. Git/Database/Icon/AI panels cover the code pane and collapsing them returns it.
 - **Palette check (2026-12-13):** flat `#2E2E2E` everywhere including header chrome, `#434343` on hover (tabs, `+` menus, header/toolbox buttons) and on the selected pill tab, white text, `#3E88FF` accent, `#A1C0EB` secondary, `#CF7DFF` highlight; no Ubuntu purple/orange.
-- **Right-panel check (v4):** Toolbox and Properties are visibly two sections with a divider between them; Properties inputs shrink with the panel, no input is clipped at the right edge.
+- **Right-panel check:** Toolbox|Properties|Links are tabs in the one right pane (380px in the designer); Properties inputs shrink with the panel, no input is clipped at the right edge.
 - **Polish check (v1.1):** open Design and Code tabs at 1024x700 and maximised — the tab row stays on one line (path truncated with …), Toolbox items look like buttons, "Form FMain — 1 control" reads right, editor text is not jammed against its border.
 - **Control resize check (2026-12-13):** place a Button — eight white
   handles appear on selection; drag each corner/edge — it resizes live,
   Properties X/Y/W/H track, cursor changes direction over handles;
   with Grid snap on (status-bar toggle) the moving edge lands on the
   20-unit grid, off it resizes freely; Ctrl+Z undoes the whole resize
-  in one step, Ctrl+Y redoes; in the designer window; Save, reopen —
+  in one step, Ctrl+Y redoes; in the designer pane; Save, reopen —
   size persists.
 - **Tier 1 designer check (2026-12-13):** place two controls;
   arrows nudge 1, Shift+arrows 20, Ctrl+arrows resize; Ctrl+A
@@ -819,7 +827,7 @@ layout code:
   Events list shows checkmarks for existing handlers and inserts
   missing stubs; hierarchy list selects a hidden/overlapped
   control; Ctrl+S saves while designer focused; F4/F6 hide/show
-  Properties/Toolbox; F12 flips designer/code. In the designer window.
+  Properties/Toolbox; F12 flips designer/code. In the designer pane.
 - **Tier 2 multi-select check (2026-12-15):** place three
   controls; Ctrl-click two (borders on both, primary highlight),
   Ctrl-click one again (drops out); Ctrl-click empty space
@@ -832,7 +840,7 @@ layout code:
   says so); drag a bounding-box corner handle (set scales);
   Properties Align/Distribute/Same-size buttons and
   Ctrl+Alt+L/H/W keys; place-mode click, double-click handler
-  jump, and single resize still behave. In the designer window.
+  jump, and single resize still behave. In the designer pane.
 - **Tier 2 menu-editor check (2026-12-15):** in Properties →
   Menus (scroll to the bottom), + Add menu, rename it File,
   + Item in File, rename Open…, shortcut Ctrl+O; add a
@@ -845,7 +853,7 @@ layout code:
   the handler (Terminal/println), clicking Quit fires too.
   Add a View menu with a checkable Word Wrap — tick flips in
   the menu and the handler prints the state. ↑/↓ reorder,
-  ✕ remove, Ctrl+Z undoes each step. In the designer window.
+  ✕ remove, Ctrl+Z undoes each step. In the designer pane.
 - **Tier 2 containers check (2026-12-15):** place a Panel,
   place a Button inside it (Terminal: embedded in Panel1);
   drag the Panel (Button follows, one Ctrl+Z undoes both);
@@ -861,7 +869,7 @@ layout code:
   2, switch pages in Properties Selected index (children swap);
   duplicate the Panel (children copied), delete the Panel
   (children go too, one Ctrl+Z restores); Run — generated
-  window shows children inside their containers. In the designer window.
+  window shows children inside their containers. In the designer pane.
 - **Drag check (v3 fix):** drag a control across the form — it must stay under the cursor with no jump on the first move. (Was: `CursorMoved` carried window-absolute coordinates into the canvas-relative mapping, so a drag jumped by bounds.x/scale right and bounds.y/scale down.) Click-to-place a control — it must land where clicked.
 
 ## Layout

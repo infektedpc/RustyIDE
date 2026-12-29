@@ -3,6 +3,66 @@
 Version numbers bump by stage (semver): minor for a milestone
 shape/feature set, patch for fixes.
 
+## Unreleased
+
+- **GTK FileChooser** (2026-12-29): GTK mapping 48/50 →
+  49/50 — FileChooser is a real Button + chosen-path label
+  opening the async `gtk4::FileDialog`
+  (`open_future` on the glib main loop, modal, parented to
+  the form window); picking updates the label and fires
+  Change with the path, cancelling (`DialogError::Dismissed`)
+  leaves both alone and never calls the handler, other
+  errors print. Authored filter globs ride a `FileFilter`
+  (same `filter_globs` as COSMIC). Only WebView (webkit6,
+  not in the GNOME template deps) remains a GTK placeholder.
+  Generated-code compile proof still owed on a box with
+  system GTK 4 dev libraries.
+
+- **GTK MenuButton/MaskBox/TimeBox** (2026-12-27): GTK
+  mapping 45/50 → 48/50 — MenuButton is a real
+  `gtk4::MenuButton` + Popover of item Buttons (handler
+  gets the 0-based index, popover closes on pick),
+  MaskBox a mask-validated Entry (typing that breaks the
+  mask reverts, never reaches the handler), TimeBox an
+  HH:MM Entry with −/+ 15-minute steppers wrapping at
+  midnight — COSMIC semantics on GTK. Only FileChooser
+  (async FileDialog) and WebView (webkit6) remain GTK
+  placeholders. Timer Properties hint corrected: runtime
+  start/stop exists (2026-12-26), hint said it did not.
+
+- **Icon-only toolbox + wireframe** (Joel, 2026-12-23): integrated
+  Gambas-style icon-only toolbox in the widened 380px right pane
+  (category headers, icon grid, single-line tooltip/status names
+  the tool with no wrap/resize on hover, search+chips); canvas
+  wireframe overlay outlining every visible control/container,
+  containers double-framed, selected dashed with resize handles;
+  each kind mocks itself recognisably even when empty.
+- **Designer drag fix** (2026-12-24): visual drag-and-drop had
+  never fired in the real UI; the drag mouse_area now lives inside
+  the toolbox button, so dragging an icon onto the canvas drops
+  at the cursor and releasing on the toolbox click-arms.
+- **Font properties reach generated COSMIC code** (2026-12-26):
+  TextBox/SearchBox/PasswordBox/MaskBox/TimeBox/DateBox/ComboBox
+  entries emit `.size().font()`, CheckBox/Toggler emit
+  `.text_size().font()` (family/size/bold/italic, form-font
+  inheritance included) instead of a designer-only NOTE; kinds
+  with no libcosmic font hook (Dropdown, SpinBox, menus…) still
+  NOTE honestly. The Properties hint now reads the same
+  `codegen::font_emits` list instead of a drifted copy.
+- **Timer runtime start/stop** (2026-12-26): designer Enabled is
+  the initial running state on every toolkit, no longer the
+  whole story — generated COSMIC/GTK programs expose
+  `timer1_start()` / `timer1_stop()` / `timer1_running()`
+  handlers can call, Qt uses the QML Timer's native
+  `start()`/`stop()`, tok-js gets `timer1_start/stop/running`
+  over `setInterval`/`clearInterval`. A hidden (Visible off)
+  Timer now also generates on GTK/Qt/tok-ui, matching COSMIC.
+- **README/HELP drift** (2026-12-26): two-window/designer-window/
+  All Tools wording reconciled to the one-window
+  Toolbox|Properties|Links shape; Online Help is built (menu
+  opens the wiki) — only the wiki's first page is still owed,
+  via the GitHub web UI from `docs/HELP.md`.
+
 ## 0.2.0 — 2026-12-17
 
 - **One window, Gambas shape** (Erin): typed tabs across the top —
