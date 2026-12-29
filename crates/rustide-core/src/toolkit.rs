@@ -20,8 +20,8 @@
 
 use crate::codegen::{snake_ident, GENERATED_PROGRAM_MARKER};
 use crate::form::{
-    filter_globs, flatten_tree_nodes, format_value, mask_skeleton, parse_time, BorderStyle,
-    Control, ControlKind, Form, SelectionMode,
+    filter_globs, flatten_tree_nodes, format_value, mask_skeleton, parse_iso_date, parse_time,
+    BorderStyle, Control, ControlKind, Form, SelectionMode,
 };
 use crate::project::ProjectKind;
 use std::collections::HashSet;
@@ -116,9 +116,6 @@ impl Toolkit {
             return None;
         }
         Some(match (self, kind) {
-            (Toolkit::Qt, ControlKind::DateBox) => {
-                "Qt Quick Controls has no calendar widget in the template imports — Generate emits a named placeholder".to_string()
-            }
             (Toolkit::TokUi, ControlKind::TextArea) => {
                 "tok-ui input is single-line (no multiline primitive yet) — Generate emits a named placeholder".to_string()
             }
@@ -367,11 +364,12 @@ pub fn control_mapping(kind: ControlKind, toolkit: Toolkit) -> Option<&'static s
         (Toolkit::Qt, URLLabel) => "Label (rich-text link)",
         (Toolkit::Qt, LCDLabel) => "Label (monospace)",
         (Toolkit::Qt, ButtonBox) => "DialogButtonBox",
+        (Toolkit::Qt, DateBox) => "Button + Popup calendar (composed, no extra import)",
         // Qt Quick Controls has no calendar widget in the
         // template's import set, and WebView needs the
         // QtWebEngine import the template lacks;
         // placeholder + warning.
-        (Toolkit::Qt, DateBox) | (Toolkit::Qt, WebView) => return None,
+        (Toolkit::Qt, WebView) => return None,
         // tok-ui primitives (SPEC.md, 30 primitives).
         // Flow layout only — no absolute x/y; codegen
         // groups controls into rows by designed y.
@@ -1171,6 +1169,23 @@ fn gtk_widget(c: &Control, var: &str, handler: &str) -> String {
         }
         DateBox => {
             s += &format!("    let {var} = Calendar::new();\n");
+            // Authored date first, handler second: selecting
+            // the initial day must not fire Change at startup
+            // (COSMIC opens on the authored date too).
+            match parse_iso_date(&c.text) {
+                Some((year, month, day)) => {
+                    s += &format!(
+                        "    if let Ok(date) = gtk4::glib::DateTime::from_local({year}, {month}, {day}, 0, 0, 0.0) {{ {var}.select_day(&date); }}\n"
+                    );
+                }
+                None if !c.text.trim().is_empty() => {
+                    s += &format!(
+                        "    // NOTE: authored date {:?} is not YYYY-MM-DD — calendar opens on today.\n",
+                        c.text.trim()
+                    );
+                }
+                None => {}
+            }
             if connect {
                 s += &format!(
                     "    {var}.connect_day_selected(|cal| {handler}(cal.date().format(\"%Y-%m-%d\").map(|d| d.to_string()).as_deref().unwrap_or(\"\")));\n"
@@ -1809,6 +1824,7 @@ pub fn form_to_qml(form: &Form) -> GeneratedToolkitForm {
             | ControlKind::ComboBox
             | ControlKind::MaskBox
             | ControlKind::TimeBox
+            | ControlKind::DateBox
             | ControlKind::FileChooser
             | ControlKind::WebView
             | ControlKind::FontChooser
@@ -2333,10 +2349,58 @@ fn qml_widget(form: &Form, c: &Control, id: &str, handler: &str) -> String {
                 c.name, c.url
             ))
         ),
-        DateBox => format!(
-            "Label {{ id: {id}; {geo}text: {} }}",
-            qml_string(&format!("[{}: DateBox not supported in Qt Stage 1]", c.name))
-        ),
+        DateBox => {
+            // Qt Quick Controls has no calendar widget, so
+            // compose one from the template imports alone
+            // (Button + Popup + Grid/Repeater): authored
+            // YYYY-MM-DD opens selected on its month, blank
+            // or invalid opens on today, picking a day
+            // updates the button and fires Change with the
+            // ISO date — COSMIC/GTK semantics, no new import
+            // and no designer chrome in the generated QML.
+            let authored = parse_iso_date(&c.text);
+            let (selected, view_year, view_month) = match authored {
+                Some((year, month, _)) => (
+                    qml_string(c.text.trim()),
+                    year.to_string(),
+                    (month - 1).to_string(),
+                ),
+                None => (
+                    qml_string(""),
+                    "new Date().getFullYear()".to_string(),
+                    "new Date().getMonth()".to_string(),
+                ),
+            };
+            let label = if c.text.trim().is_empty() {
+                "Pick date \u{25be}".to_string()
+            } else {
+                c.text.trim().to_string()
+            };
+            let note = if authored.is_none() && !c.text.trim().is_empty() {
+                format!(
+                    "// NOTE: authored date {:?} is not YYYY-MM-DD — calendar opens on today.\n    ",
+                    c.text.trim()
+                )
+            } else {
+                String::new()
+            };
+            // Disabled: button shows the date, popup never
+            // opens and the handler is not wired.
+            let open = if c.enabled {
+                format!("onClicked: {id}Popup.open(); ")
+            } else {
+                String::new()
+            };
+            let pick = if c.enabled {
+                format!("{handler}(value); ")
+            } else {
+                String::new()
+            };
+            format!(
+                "{note}Button {{ id: {id}; {geo}text: {}; {open}Popup {{ id: {id}Popup; modal: true; focus: true; width: 308; height: 352; x: 0; y: parent.height; property string selected: {selected}; property int viewYear: {view_year}; property int viewMonth: {view_month}; function pad(n) {{ return (n < 10 ? \"0\" : \"\") + n; }} function iso(y, m, d) {{ return y + \"-\" + pad(m + 1) + \"-\" + pad(d); }} function daysInMonth(y, m) {{ return new Date(y, m + 1, 0).getDate(); }} function firstWeekday(y, m) {{ return new Date(y, m, 1).getDay(); }} function shift(delta) {{ var d = new Date(viewYear, viewMonth + delta, 1); viewYear = d.getFullYear(); viewMonth = d.getMonth(); }} Column {{ anchors.fill: parent; spacing: 6; Row {{ width: parent.width; Button {{ text: \"<\"; width: 44; onClicked: {id}Popup.shift(-1) }} Label {{ width: parent.width - 88; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; height: parent.height; text: Qt.formatDate(new Date({id}Popup.viewYear, {id}Popup.viewMonth, 1), \"MMMM yyyy\") }} Button {{ text: \">\"; width: 44; onClicked: {id}Popup.shift(1) }} }} Grid {{ columns: 7; spacing: 2; Repeater {{ model: [\"Su\", \"Mo\", \"Tu\", \"We\", \"Th\", \"Fr\", \"Sa\"]; Label {{ required property var modelData; width: 40; horizontalAlignment: Text.AlignHCenter; text: modelData }} }} }} Grid {{ columns: 7; spacing: 2; Repeater {{ model: 42; delegate: Button {{ required property int index; property int day: index - {id}Popup.firstWeekday({id}Popup.viewYear, {id}Popup.viewMonth) + 1; property bool inMonth: day >= 1 && day <= {id}Popup.daysInMonth({id}Popup.viewYear, {id}Popup.viewMonth); width: 40; height: 34; opacity: inMonth ? 1 : 0; enabled: inMonth; text: inMonth ? day : \"\"; highlighted: inMonth && {id}Popup.selected === {id}Popup.iso({id}Popup.viewYear, {id}Popup.viewMonth, day); onClicked: {{ var value = {id}Popup.iso({id}Popup.viewYear, {id}Popup.viewMonth, day); {id}Popup.selected = value; {id}.text = value; {id}Popup.close(); {pick}}} }} }} }} }} }} }}",
+                qml_string(&label)
+            )
+        }
     };
     // Gambas uniform properties inside the element:
     // ToolTip (attached property), Font, Tag (a real
@@ -2955,7 +3019,7 @@ mod tests {
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Qt).is_none())
             .collect();
-        assert_eq!(qt_unsupported.len(), 2, "Qt Stage 1 gaps: DateBox, WebView");
+        assert_eq!(qt_unsupported.len(), 1, "Qt Stage 1 gap: WebView only");
         // tok-ui honest count: 37/50 (13 kinds have no
         // primitive yet — see unsupported_reason).
         assert_eq!(Toolkit::TokUi.supported_kinds().len(), 37);
@@ -3200,7 +3264,9 @@ mod tests {
         assert!(generated.code.contains("onClicked: button0_click()"));
         assert!(generated.code.contains("ComboBox"));
         assert!(generated.code.contains("not supported in Qt Stage 1"));
-        assert_eq!(generated.warnings.len(), 2, "{:?}", generated.warnings);
+        // Only WebView warns now (DateBox is a composed
+        // Popup calendar since 2026-12-29).
+        assert_eq!(generated.warnings.len(), 1, "{:?}", generated.warnings);
         // Balanced braces: cheap QML syntax sanity in sandbox.
         assert_eq!(
             generated.code.matches('{').count(),
@@ -3237,7 +3303,7 @@ mod tests {
 
     #[test]
     fn gap_controls_gtk_and_qml() {
-        // Mapping counts honest: GTK 50/50, Qt 48/50.
+        // Mapping counts honest: GTK 50/50, Qt 49/50.
         let gtk_mapped = ControlKind::ALL
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Gtk).is_some())
@@ -3246,7 +3312,7 @@ mod tests {
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Qt).is_some())
             .count();
-        assert_eq!((gtk_mapped, qt_mapped), (50, 48));
+        assert_eq!((gtk_mapped, qt_mapped), (50, 49));
         let mut form = Form::new("FMain", 900, 600);
         for kind in [
             ControlKind::GridView,
@@ -3372,7 +3438,7 @@ mod tests {
         assert_eq!(Toolkit::Qt.badge_label(), "Qt");
         assert_eq!(Toolkit::Cosmic.badge_label(), "COSMIC");
         assert_eq!(Toolkit::Gtk.supported_kinds().len(), 50);
-        assert_eq!(Toolkit::Qt.supported_kinds().len(), 48);
+        assert_eq!(Toolkit::Qt.supported_kinds().len(), 49);
         assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 50);
         assert_eq!(Toolkit::TokUi.supported_kinds().len(), 37);
         // tok-ui common panel: 10 of 12 (TextArea and
@@ -3406,7 +3472,8 @@ mod tests {
             .is_none());
         // Search within the filtered set.
         let qt = all_tools_for_toolkit(Toolkit::Qt, "calendar", false);
-        assert!(qt.is_empty(), "DateBox hidden on Qt: {qt:?}");
+        assert_eq!(qt[0].1[0].kind, ControlKind::DateBox);
+        assert!(qt[0].1[0].supported, "DateBox shows on Qt: {qt:?}");
         let qt = all_tools_for_toolkit(Toolkit::Qt, "button", false);
         assert!(qt.iter().flat_map(|(_, r)| r).all(|r| r.supported));
         assert!(qt
@@ -3604,7 +3671,7 @@ mod tests {
     fn gap_batch2_toolkit_codegen_and_counts() {
         assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 50);
         assert_eq!(Toolkit::Gtk.supported_kinds().len(), 50);
-        assert_eq!(Toolkit::Qt.supported_kinds().len(), 48);
+        assert_eq!(Toolkit::Qt.supported_kinds().len(), 49);
         assert_eq!(Toolkit::TokUi.supported_kinds().len(), 37);
         let mut form = Form::new("FMain", 1000, 700);
         for kind in [
@@ -3684,6 +3751,108 @@ mod tests {
         );
     }
     #[test]
+    fn qt_datebox_generates_composed_calendar_and_gtk_opens_authored() {
+        // Qt 48/50 -> 49/50 (2026-12-29): DateBox is a
+        // Button + Popup calendar composed from the template
+        // imports; only WebView (QtWebEngine) remains.
+        // GTK DateBox also opens on the authored date now
+        // (it silently opened on today before).
+        assert!(Toolkit::Qt.supports(ControlKind::DateBox));
+        assert!(Toolkit::Qt
+            .unsupported_reason(ControlKind::DateBox)
+            .is_none());
+        let mut form = Form::new("FMain", 640, 480);
+        let date = form.add_control(ControlKind::DateBox, 10, 10);
+        let date_id = date.id.clone();
+        if let Some(c) = form.control_mut(&date_id) {
+            c.name = "StartDate".into();
+            c.text = "2024-02-29".into();
+        }
+        let qml = form_to_qml(&form);
+        assert!(qml.warnings.is_empty(), "{:?}", qml.warnings);
+        for needle in [
+            "function start_date_change(value)",
+            "text: \"2024-02-29\"",
+            "onClicked: startDatePopup.open()",
+            "property string selected: \"2024-02-29\"",
+            "property int viewYear: 2024",
+            "property int viewMonth: 1",
+            "function daysInMonth(y, m) { return new Date(y, m + 1, 0).getDate(); }",
+            "startDatePopup.shift(-1)",
+            "startDatePopup.shift(1)",
+            "model: 42",
+            "start_date_change(value);",
+        ] {
+            assert!(qml.code.contains(needle), "missing {needle}:\n{}", qml.code);
+        }
+        assert!(!qml.code.contains("not supported in Qt"));
+        assert!(!qml.code.contains("QtWebEngine"));
+        assert_eq!(
+            qml.code.matches('{').count(),
+            qml.code.matches('}').count(),
+            "QML braces balanced:\n{}",
+            qml.code
+        );
+        // GTK: authored leap day selected before the
+        // day-selected handler connects (no startup Change).
+        let gtk = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&gtk.code).expect("GTK DateBox parses");
+        assert!(gtk.warnings.is_empty(), "{:?}", gtk.warnings);
+        let select_at = gtk
+            .code
+            .find("DateTime::from_local(2024, 2, 29, 0, 0, 0.0)")
+            .unwrap();
+        let connect_at = gtk.code.find("connect_day_selected").unwrap();
+        assert!(select_at < connect_at, "{}", gtk.code);
+        assert!(gtk.code.contains("start_date.select_day(&date)"));
+        let module = form_to_gtk_ui_module(&form);
+        syn::parse_str::<syn::File>(&module.code).expect("GTK DateBox module parses");
+        assert!(module.code.contains("crate::start_date_change("));
+        // Blank: Qt opens on today, button invites a pick;
+        // GTK emits no select_day and no NOTE.
+        form.control_mut(&date_id).unwrap().text.clear();
+        let qml = form_to_qml(&form);
+        assert!(qml
+            .code
+            .contains("property int viewYear: new Date().getFullYear()"));
+        assert!(qml.code.contains("Pick date"));
+        let gtk = form_to_gtk_program(&form);
+        assert!(!gtk.code.contains("select_day"), "{}", gtk.code);
+        assert!(!gtk.code.contains("authored date"), "{}", gtk.code);
+        // Invalid authored date: honest NOTE both sides,
+        // calendar opens on today, still generates.
+        form.control_mut(&date_id).unwrap().text = "2026-02-29".into();
+        let qml = form_to_qml(&form);
+        assert!(
+            qml.code
+                .contains("authored date \"2026-02-29\" is not YYYY-MM-DD"),
+            "{}",
+            qml.code
+        );
+        let gtk = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&gtk.code).expect("GTK invalid date parses");
+        assert!(
+            gtk.code
+                .contains("authored date \"2026-02-29\" is not YYYY-MM-DD"),
+            "{}",
+            gtk.code
+        );
+        assert!(!gtk.code.contains("select_day"), "{}", gtk.code);
+        // Disabled Qt: date shows, popup never opens,
+        // handler not wired.
+        form.control_mut(&date_id).unwrap().text = "2026-12-15".into();
+        form.control_mut(&date_id).unwrap().enabled = false;
+        let qml = form_to_qml(&form);
+        assert!(qml.code.contains("enabled: false"), "{}", qml.code);
+        assert!(!qml.code.contains("startDatePopup.open()"), "{}", qml.code);
+        assert!(
+            !qml.code.contains("start_date_change(value);"),
+            "{}",
+            qml.code
+        );
+    }
+
+    #[test]
     fn gtk_webview_generates_real_webkit_page() {
         // GTK 50/50: WebView is a live webkit6 page
         // (2026-12-29), the last GTK placeholder gone.
@@ -3756,11 +3925,11 @@ mod tests {
         // Honest counts: COSMIC 50/50 (WebView = Pluto
         // embed seam placeholder), GTK 50/50 (WebView =
         // real webkit6 page, FileChooser async dialog),
-        // Qt 48/50 (no QtWebEngine
+        // Qt 49/50 (no QtWebEngine
         // import), tok-ui 37/50 (no WebView/Font/Color).
         assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 50);
         assert_eq!(Toolkit::Gtk.supported_kinds().len(), 50);
-        assert_eq!(Toolkit::Qt.supported_kinds().len(), 48);
+        assert_eq!(Toolkit::Qt.supported_kinds().len(), 49);
         assert_eq!(Toolkit::TokUi.supported_kinds().len(), 37);
         for toolkit in [Toolkit::Qt, Toolkit::TokUi] {
             assert!(!toolkit.supports(ControlKind::WebView), "{toolkit:?}");

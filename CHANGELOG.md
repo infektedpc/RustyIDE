@@ -5,6 +5,20 @@ shape/feature set, patch for fixes.
 
 ## Unreleased
 
+- **Qt DateBox + GTK authored date** (2026-12-29): Qt
+  mapping 48/50 → 49/50 — DateBox is a Button + Popup
+  calendar composed from the KDE template imports alone
+  (month grid, prev/next, authored `YYYY-MM-DD` opens
+  selected on its month, blank/invalid opens on today
+  with a NOTE for invalid, picking fires Change with the
+  ISO date, disabled shows the date and never opens).
+  Only WebView (QtWebEngine) remains a Qt placeholder.
+  GTK DateBox now also opens on the authored date
+  (`select_day` before the handler connects, so no
+  startup Change) instead of silently opening on today.
+  Generated-code compile proof still owed on a box with
+  system Qt 6 / GTK 4 dev libraries.
+
 - **GTK WebView** (2026-12-29): GTK mapping 49/50 →
   50/50 — WebView is a live `webkit6::WebView` page
   (webkit6 0.4, paired with the template's gtk4 0.9):

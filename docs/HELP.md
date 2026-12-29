@@ -61,7 +61,7 @@ This is the full help. It is the source for the online wiki page
   title bar shows the project GUI toolkit — a GTK project's form is a
   GTK form and its Toolbox shows just GTK tools (all 50;
   WebView is a live webkit6 page),
-  Qt shows 48 (DateBox/WebView unmapped), COSMIC all 50, TOK-UI 37
+  Qt shows 49 (WebView unmapped; DateBox is a composed Popup calendar), COSMIC all 50, TOK-UI 37
   (TextArea, Dropdown, PasswordBox, SpinBox, DateBox, ColorButton,
   FileChooser, DrawingArea, Splitter, MaskBox, WebView, FontChooser
   and ColorChooser have no tok-ui

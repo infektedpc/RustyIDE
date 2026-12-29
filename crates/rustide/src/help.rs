@@ -58,7 +58,7 @@ pub const KEY_POINTS: &[HelpSection] = &[
         title: "Designer",
         points: &[
             "Right pane only: Toolbox | Properties | Links tabs. Links: control -> event -> handler, ⚠ unlinked (click creates stub in .class), touched controls as chips. Toolbox tab: Gambas-style icon grid under category headers, search + category chips; hover an icon for its name (tooltip + status line). Click a control, then click canvas. F6 Toolbox tab, F4 Properties tab; selecting a control keeps the current tab.",
-            "Toolkit is automatic from the project (badge in designer title bar): GTK = just GTK tools (all 50), Qt = 48, COSMIC = all 50, TOK-UI = 37 (tok-ui primitives; WebView/FontChooser/ColorChooser among those with none yet). Show unsupported reveals greyed kinds with reasons. Switch in Project Properties.",
+            "Toolkit is automatic from the project (badge in designer title bar): GTK = just GTK tools (all 50), Qt = 49 (WebView only unmapped), COSMIC = all 50, TOK-UI = 37 (tok-ui primitives; WebView/FontChooser/ColorChooser among those with none yet). Show unsupported reveals greyed kinds with reasons. Switch in Project Properties.",
             "Drag to move, handles to resize; snap to grid + controls with alignment guides. Ctrl-click multi-selects, arrows nudge.",
             "Double-click a control to jump to its event handler in code (stub inserted if missing).",
             "Properties tab (right pane): control selected = its properties (incl. ToolTip, Tag, Border, Shortcut, Arrangement); nothing selected = the form itself. Bold label = changed from default.",

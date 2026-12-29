@@ -33035,14 +33035,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         app.project = Some(Project::new("gtk-app", ProjectKind::Gnome, &dir));
-        app.toolbox_pending = Some(ControlKind::DateBox);
+        app.toolbox_pending = Some(ControlKind::WebView);
         app.project_properties_open();
         assert_eq!(app.project_dialog.as_ref().unwrap().toolkit, Toolkit::Gtk);
         let _ = app.update(Message::ProjectToolkitSelected(Toolkit::Qt));
         app.project_properties_save();
         assert_eq!(app.designer_toolkit(), Toolkit::Qt);
-        assert_eq!(app.designer_toolkit().supported_kinds().len(), 48);
-        // DateBox unsupported on Qt: armed tool disarmed.
+        assert_eq!(app.designer_toolkit().supported_kinds().len(), 49);
+        // WebView unsupported on Qt: armed tool disarmed.
         assert_eq!(app.toolbox_pending, None);
         assert!(logged(&app, "GUI toolkit switched GTK -> Qt"));
         let _ = std::fs::remove_dir_all(&dir);
