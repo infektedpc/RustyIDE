@@ -83,6 +83,9 @@ pub struct RunPlan {
     pub regenerate: Option<RunRegeneration>,
     /// Add the libcosmic dependency to Cargo.toml if absent.
     pub ensure_libcosmic: bool,
+    /// Add the webkit6 dependency to Cargo.toml if absent
+    /// (GTK form with a visible WebView being regenerated).
+    pub ensure_webkit6: bool,
     /// Insert missing handler stubs into `src/main.rs` first
     /// (UI-module path only; the standalone program carries its
     /// own handlers).
@@ -110,6 +113,7 @@ pub fn plan_run(project_path: &Path, form: Option<&Form>) -> RunPlan {
             explanation: "Run: no form open — running the project's main binary.".to_string(),
             regenerate: None,
             ensure_libcosmic: false,
+            ensure_webkit6: false,
             insert_handler_stubs: false,
         };
     };
@@ -145,6 +149,7 @@ pub fn plan_run(project_path: &Path, form: Option<&Form>) -> RunPlan {
             explanation,
             regenerate,
             ensure_libcosmic: false,
+            ensure_webkit6: false,
             insert_handler_stubs: false,
         };
     }
@@ -183,6 +188,9 @@ pub fn plan_run(project_path: &Path, form: Option<&Form>) -> RunPlan {
             explanation,
             regenerate,
             ensure_libcosmic: !is_gtk,
+            ensure_webkit6: is_gtk
+                && regenerate.is_some()
+                && crate::toolkit::form_needs_webkit6(form),
             insert_handler_stubs: regenerate.is_some(),
         };
     }
@@ -216,6 +224,7 @@ pub fn plan_run(project_path: &Path, form: Option<&Form>) -> RunPlan {
         explanation,
         regenerate,
         ensure_libcosmic: !is_gtk,
+        ensure_webkit6: is_gtk && regenerate.is_some() && crate::toolkit::form_needs_webkit6(form),
         insert_handler_stubs: false,
     }
 }
@@ -262,6 +271,7 @@ fn plan_run_tok_ui(project_path: &Path, form: Option<&Form>) -> RunPlan {
                         ),
                         regenerate,
                         ensure_libcosmic: false,
+            ensure_webkit6: false,
                         insert_handler_stubs: regenerate.is_some(),
                     }
                 }
@@ -275,6 +285,7 @@ fn plan_run_tok_ui(project_path: &Path, form: Option<&Form>) -> RunPlan {
                     ),
                     regenerate,
                     ensure_libcosmic: false,
+            ensure_webkit6: false,
                     insert_handler_stubs: regenerate.is_some(),
                 },
             }
@@ -299,6 +310,7 @@ fn plan_run_tok_ui(project_path: &Path, form: Option<&Form>) -> RunPlan {
                     ),
                     regenerate: None,
                     ensure_libcosmic: false,
+            ensure_webkit6: false,
                     insert_handler_stubs: false,
                 }
             }
@@ -312,6 +324,7 @@ fn plan_run_tok_ui(project_path: &Path, form: Option<&Form>) -> RunPlan {
                 ),
                 regenerate: None,
                 ensure_libcosmic: false,
+                ensure_webkit6: false,
                 insert_handler_stubs: false,
             },
         },
@@ -631,6 +644,14 @@ mod tests {
             "GTK project must not gain libcosmic"
         );
         assert!(plan.insert_handler_stubs);
+        assert!(!plan.ensure_webkit6, "no WebView, no webkit6");
+        // Same GNOME project, form gains a WebView: Run
+        // must ensure the webkit6 dependency it generates.
+        let mut web_form = form.clone();
+        web_form.add_control(crate::form::ControlKind::WebView, 10, 200);
+        let plan = plan_run(&dir, Some(&web_form));
+        assert!(plan.ensure_webkit6);
+        assert!(!plan.ensure_libcosmic);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

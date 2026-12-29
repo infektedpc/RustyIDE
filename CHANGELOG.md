@@ -5,6 +5,24 @@ shape/feature set, patch for fixes.
 
 ## Unreleased
 
+- **GTK WebView** (2026-12-29): GTK mapping 49/50 →
+  50/50 — WebView is a live `webkit6::WebView` page
+  (webkit6 0.4, paired with the template's gtk4 0.9):
+  authored URL loads at startup, Load handler receives
+  the final URI on `LoadEvent::Finished` (handlers
+  connect before `load_uri`), load failures print and
+  show WebKit's error page, blank URL starts blank with
+  a NOTE, disabled loads inert with no handler wired.
+  No designer chrome in generated code — page alone, no
+  seam/address bar. The GNOME template stays
+  webkit-free: Run/Generate add `webkit6 = "0.4"` to
+  Cargo.toml (logged) only when the form carries a
+  visible WebView, so WebView-free projects need no
+  `libwebkitgtk-6.0-dev`. COSMIC keeps the Pluto embed
+  seam; Qt/tok-ui still placeholder-warn. Generated-code
+  compile proof still owed on a box with system
+  GTK 4 + WebKitGTK 6 dev libraries.
+
 - **GTK FileChooser** (2026-12-29): GTK mapping 48/50 →
   49/50 — FileChooser is a real Button + chosen-path label
   opening the async `gtk4::FileDialog`

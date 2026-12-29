@@ -295,6 +295,15 @@ pub const LIBCOSMIC_DEPENDENCY: &str = "libcosmic = { git = \"https://github.com
 /// rusqlite version and bundled-SQLite setup as the IDE's own
 /// DB manager (`db.rs`), so no system sqlite3 is needed and
 /// the generated project and the DB manager agree on format.
+/// The WebKitGTK dependency a GTK form with a WebView
+/// needs: webkit6 0.4 pairs with the GNOME template's
+/// gtk4 0.9. Not in the template itself — a GNOME project
+/// without a WebView must not need the system WebKitGTK
+/// dev libraries (`libwebkitgtk-6.0-dev`) to build; Run /
+/// Generate add it (and say so) only when the form carries
+/// a visible WebView, like libcosmic above.
+pub const WEBKIT6_DEPENDENCY: &str = "webkit6 = \"0.4\"";
+
 pub const RUSQLITE_DEPENDENCY: &str = "rusqlite = { version = \"0.38\", features = [\"bundled\"] }";
 
 /// Cargo.toml content for a new project. Graphical projects get
@@ -335,14 +344,26 @@ pub fn cargo_toml_content(name: &str, kind: ProjectKind) -> String {
 /// under an existing `[dependencies]` table when there is one,
 /// else a new table is appended.
 pub fn ensure_libcosmic_dependency(cargo_toml: &str) -> Option<String> {
-    if cargo_toml.contains("libcosmic") {
+    ensure_dependency(cargo_toml, "libcosmic", LIBCOSMIC_DEPENDENCY)
+}
+
+/// Add the webkit6 dependency to a Cargo.toml that lacks
+/// one (GTK WebView; see [`WEBKIT6_DEPENDENCY`]). Same
+/// contract as [`ensure_libcosmic_dependency`]: `None`
+/// when already mentioned, the user's pin wins.
+pub fn ensure_webkit6_dependency(cargo_toml: &str) -> Option<String> {
+    ensure_dependency(cargo_toml, "webkit6", WEBKIT6_DEPENDENCY)
+}
+
+fn ensure_dependency(cargo_toml: &str, name: &str, dependency: &str) -> Option<String> {
+    if cargo_toml.contains(name) {
         return None;
     }
     if let Some(pos) = cargo_toml.find("[dependencies]\n") {
         let insert_at = pos + "[dependencies]\n".len();
-        let mut out = String::with_capacity(cargo_toml.len() + LIBCOSMIC_DEPENDENCY.len() + 1);
+        let mut out = String::with_capacity(cargo_toml.len() + dependency.len() + 1);
         out.push_str(&cargo_toml[..insert_at]);
-        out.push_str(LIBCOSMIC_DEPENDENCY);
+        out.push_str(dependency);
         out.push('\n');
         out.push_str(&cargo_toml[insert_at..]);
         Some(out)
@@ -352,7 +373,7 @@ pub fn ensure_libcosmic_dependency(cargo_toml: &str) -> Option<String> {
             out.push('\n');
         }
         out.push_str("\n[dependencies]\n");
-        out.push_str(LIBCOSMIC_DEPENDENCY);
+        out.push_str(dependency);
         out.push('\n');
         Some(out)
     }
@@ -929,6 +950,22 @@ mod tests {
         let cargo = fs::read_to_string(project.cargo_toml_path()).unwrap();
         assert!(cargo.contains(LIBCOSMIC_DEPENDENCY), "{cargo}");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ensure_webkit6_dependency_cases() {
+        let out = ensure_webkit6_dependency(
+            "[package]\nname = \"x\"\n\n[dependencies]\ngtk4 = \"0.9\"\n",
+        )
+        .unwrap();
+        assert!(
+            out.contains(&format!("[dependencies]\n{WEBKIT6_DEPENDENCY}\ngtk4")),
+            "{out}"
+        );
+        assert!(ensure_webkit6_dependency("webkit6 = \"0.4\"\n").is_none());
+        // GNOME template stays webkit-free until a WebView
+        // actually needs it.
+        assert!(!cargo_toml_content("App", ProjectKind::Gnome).contains("webkit6"));
     }
 
     #[test]

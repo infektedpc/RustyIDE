@@ -99,9 +99,9 @@ use rustide_core::profile::{
     self, ProfileEvent, ProfileReport, DEFAULT_SAMPLE_INTERVAL, PROFILE_BUILD_ENV,
 };
 use rustide_core::project::{
-    detect_project_kind, ensure_libcosmic_dependency, git_branch, scaffold_project,
-    scaffold_project_with_options, validate_project_name, LicenseChoice, Project, ProjectKind,
-    ProjectOptions,
+    detect_project_kind, ensure_libcosmic_dependency, ensure_webkit6_dependency, git_branch,
+    scaffold_project, scaffold_project_with_options, validate_project_name, LicenseChoice, Project,
+    ProjectKind, ProjectOptions,
 };
 use rustide_core::project_config::{self, EnvVar, ProjectConfig, ResolvedRunConfig};
 use rustide_core::run::{plan_run, OutputLine, RunRegeneration, Running};
@@ -12944,6 +12944,9 @@ impl App {
         if plan.ensure_libcosmic && !self.ensure_libcosmic_dep(&project_path) {
             return;
         }
+        if plan.ensure_webkit6 && !self.ensure_webkit6_dep(&project_path) {
+            return;
+        }
         if let (Some(regen), Some(form)) = (plan.regenerate, prepared.form.clone()) {
             // Generate respects the project toolkit (GTK/Qt
             // Stage 1): GNOME regenerates the GTK module/bin,
@@ -13149,6 +13152,23 @@ impl App {
     /// is absent. Logged when added; false (and logged) when
     /// the manifest cannot be read or written.
     fn ensure_libcosmic_dep(&mut self, project_path: &std::path::Path) -> bool {
+        self.ensure_dep(project_path, "libcosmic", ensure_libcosmic_dependency)
+    }
+
+    /// Same for webkit6 (GTK WebView): added only when the
+    /// generated GTK code actually emits a WebView, so a
+    /// WebView-free GNOME project never gains the system
+    /// WebKitGTK dev-library requirement.
+    fn ensure_webkit6_dep(&mut self, project_path: &std::path::Path) -> bool {
+        self.ensure_dep(project_path, "webkit6", ensure_webkit6_dependency)
+    }
+
+    fn ensure_dep(
+        &mut self,
+        project_path: &std::path::Path,
+        name: &str,
+        ensure: fn(&str) -> Option<String>,
+    ) -> bool {
         let manifest = project_path.join("Cargo.toml");
         let current = match std::fs::read_to_string(&manifest) {
             Ok(c) => c,
@@ -13160,12 +13180,12 @@ impl App {
                 return false;
             }
         };
-        match ensure_libcosmic_dependency(&current) {
+        match ensure(&current) {
             None => true,
             Some(updated) => match std::fs::write(&manifest, updated) {
                 Ok(()) => {
                     self.log(format!(
-                        "Added the libcosmic dependency to {} (the generated form program needs it).",
+                        "Added the {name} dependency to {} (the generated form program needs it).",
                         manifest.display()
                     ));
                     true
@@ -14801,6 +14821,13 @@ impl App {
             }
         }
         if toolkit == Toolkit::Cosmic && !self.ensure_libcosmic_dep(&project_path) {
+            self.bottom_tab = BottomTab::Console;
+            return;
+        }
+        if toolkit == Toolkit::Gtk
+            && toolkit::form_needs_webkit6(&form)
+            && !self.ensure_webkit6_dep(&project_path)
+        {
             self.bottom_tab = BottomTab::Console;
             return;
         }
@@ -29993,7 +30020,7 @@ impl App {
                         );
                     }
                     items.push(widget::text(if c.kind == ControlKind::WebView {
-                        "Pluto flagship: COSMIC generates the embed seam (address bar + Load handler, warned in code) until Pluto's web view embeds; GTK/Qt/tok-ui have no WebView mapping yet and placeholder-warn."
+                        "Pluto flagship: COSMIC generates the embed seam (address bar + Load handler, warned in code) until Pluto's web view embeds; GTK generates a live webkit6 page (Load gets the final URL; Run/Generate add the webkit6 dependency); Qt/tok-ui placeholder-warn."
                     } else {
                         "Text is the link caption; URL is the target. Generated COSMIC/GTK/Qt open it as a link; tok-ui shows a label (warned)."
                     }).into());
@@ -32969,35 +32996,35 @@ mod tests {
         ));
         assert_eq!(app.designer_toolkit(), Toolkit::Gtk);
         assert_eq!(app.designer_toolkit().badge_label(), "GTK");
-        assert_eq!(app.designer_toolkit().supported_kinds().len(), 49);
+        assert_eq!(app.designer_toolkit().supported_kinds().len(), 50);
         // Toggle default off, fresh open resets it.
         assert!(!app.all_tools_show_unsupported);
         let _ = app.update(Message::OpenAllTools);
         let _ = app.update(Message::AllToolsShowUnsupportedToggled(true));
         assert!(app.all_tools_show_unsupported);
-        // Unsupported pick refused visibly, nothing armed,
-        // window stays open.
+        // WebView is a real GTK tool now (webkit6,
+        // 2026-12-29): the pick arms placement.
         let _ = app.update(Message::AllToolsSelected(ControlKind::WebView));
-        assert_eq!(app.toolbox_pending, None);
-        assert_eq!(app.all_tools_window, None);
-        assert!(logged(&app, "not placeable in a GTK project"));
+        assert_eq!(app.toolbox_pending, Some(ControlKind::WebView));
+        app.toolbox_pending = None;
         let _ = app.update(Message::AllToolsCloseRequested);
         assert!(!app.all_tools_show_unsupported);
-        // MenuButton is a real GTK widget now (2026-12-27):
-        // side pick arms it. Side pick of a still-unsupported
-        // kind (WebView) is refused.
+        // MenuButton/WebView are real GTK widgets: side
+        // picks arm them (GTK maps all 50 now).
         let _ = app.update(Message::ToolboxSelected(ControlKind::MenuButton));
         assert_eq!(app.toolbox_pending, Some(ControlKind::MenuButton));
         app.toolbox_pending = None;
         let _ = app.update(Message::ToolboxSelected(ControlKind::WebView));
-        assert_eq!(app.toolbox_pending, None);
-        // Existing unsupported control warns, stays put.
+        assert_eq!(app.toolbox_pending, Some(ControlKind::WebView));
+        app.toolbox_pending = None;
+        // Existing WebView on a GTK form: supported, no
+        // unsupported warning, stays put.
         let mut form = Form::new("FMain", 640, 480);
         form.add_control(ControlKind::WebView, 0, 0);
         app.form = Some(form);
         let warnings =
             toolkit::form_unsupported_warnings(app.form.as_ref().unwrap(), app.designer_toolkit());
-        assert_eq!(warnings.len(), 1);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(app.form.as_ref().unwrap().controls.len(), 1);
         // Switch toolkit in Project Properties: save
         // applies immediately (temp project dir).

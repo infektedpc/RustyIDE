@@ -149,9 +149,6 @@ impl Toolkit {
             (Toolkit::TokUi, ControlKind::FileChooser) => {
                 "tok-ui has no file picker primitive yet (runtime services own files) — Generate emits a named placeholder".to_string()
             }
-            (Toolkit::Gtk, ControlKind::WebView) => {
-                "GTK WebView needs the webkit6 crate, which is not in the GNOME template dependencies — Generate emits a named placeholder (COSMIC carries the Pluto embed seam)".to_string()
-            }
             (Toolkit::Qt, ControlKind::WebView) => {
                 "Qt WebView needs the QtWebEngine import, which is not in the KDE template — Generate emits a named placeholder (COSMIC carries the Pluto embed seam)".to_string()
             }
@@ -320,9 +317,7 @@ pub fn control_mapping(kind: ControlKind, toolkit: Toolkit) -> Option<&'static s
         (Toolkit::Gtk, MaskBox) => "gtk4::Entry (mask-validated)",
         (Toolkit::Gtk, TimeBox) => "gtk4::Entry + \u{2212}/+ steppers (HH:MM)",
         (Toolkit::Gtk, FileChooser) => "gtk4::Button + FileDialog (async open)",
-        // WebView needs webkit6 (not in the GNOME
-        // template deps); placeholder + warning until then.
-        (Toolkit::Gtk, WebView) => return None,
+        (Toolkit::Gtk, WebView) => "webkit6::WebView",
         // Qt Quick Controls (QML).
         (Toolkit::Qt, Button) => "Button",
         (Toolkit::Qt, Label) => "Label",
@@ -747,6 +742,16 @@ pub fn form_to_gtk_ui_module(form: &Form) -> GeneratedToolkitForm {
     gtk_code(form, true)
 }
 
+/// True when generating `form` for GTK emits webkit6 code
+/// (a visible WebView) — Run/Generate then ensure the
+/// webkit6 dependency, which the GNOME template omits so
+/// WebView-free projects need no WebKitGTK dev libraries.
+pub fn form_needs_webkit6(form: &Form) -> bool {
+    form.controls
+        .iter()
+        .any(|c| c.visible && c.kind == ControlKind::WebView)
+}
+
 fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
     let warnings = generation_warnings(form, Toolkit::Gtk);
     let handlers = handler_names(form);
@@ -926,6 +931,20 @@ fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
     } else {
         ""
     };
+    // WebView's load_uri / connect_load_changed ride
+    // webkit6's prelude; import it only when a visible
+    // WebView emits them, so other forms neither warn
+    // nor need the webkit6 dependency at all.
+    let webkit_import = if form_needs_webkit6(form) {
+        "use webkit6::prelude::*;\n"
+    } else {
+        ""
+    };
+    let webkit_note = if form_needs_webkit6(form) {
+        "//! WebView needs the webkit6 crate + system WebKitGTK 6 dev libraries (`libwebkitgtk-6.0-dev`).\n"
+    } else {
+        ""
+    };
     let app_id = format!("com.example.{}", snake_ident(&form.name));
     let entry = if ui_module {
         format!(
@@ -952,8 +971,8 @@ fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
     };
     let code = format!(
         "//! {marker} {form_name} for GTK 4 — do not edit; the designer regenerates it.\n\
-         //! Build needs system GTK 4 dev libraries (`libgtk-4-dev`).\n{warnings}\n\
-         use gtk4::prelude::*;\n{gio_import}\
+         //! Build needs system GTK 4 dev libraries (`libgtk-4-dev`).\n{webkit_note}{warnings}\n\
+         use gtk4::prelude::*;\n{gio_import}{webkit_import}\
          use gtk4::{{Application, ApplicationWindow, Box as GtkBox, Button, Calendar, CellRendererText, CheckButton, ColorDialog, ColorDialogButton, ComboBoxText, DrawingArea, DropDown, Entry, EntryCompletion, Expander, FileDialog, FileFilter, Fixed, FontDialog, FontDialogButton, Frame, GestureClick, HeaderBar, IconView, Label, LinkButton, ListBox, ListStore, MenuButton, Notebook, Orientation, Paned, PasswordEntry, Picture, Popover, ProgressBar, Scale, ScrolledWindow, SearchEntry, Separator, SpinButton, Spinner, Switch, TextView, TreeStore, TreeView, TreeViewColumn}};\n\n\
          {tags_const}{timer_fns}{entry_helpers}{entry}\n\
          fn build_ui(app: &Application) {{\n    let fixed = Fixed::new();\n{body}    let window = ApplicationWindow::builder().application(app).title({title:?}).default_width({w}).default_height({h}).child(&fixed).build();\n    window.set_titlebar(Some(&HeaderBar::new()));\n    window.present();\n}}\n\n{stubs}",
@@ -1709,12 +1728,35 @@ fn gtk_widget(c: &Control, var: &str, handler: &str) -> String {
             s += &format!("    {var}.append(&{var}_path);\n");
         }
         WebView => {
-            let placeholder = format!(
-                "[{}: {} not supported in GTK Stage 1]",
-                c.name,
-                c.kind.label()
-            );
-            s += &format!("    let {var} = Label::new(Some({placeholder:?}));\n");
+            // Real embedded page (webkit6::WebView, the
+            // WebKitGTK 6 binding paired with gtk4 0.9) —
+            // GTK is the one toolkit with a live WebView;
+            // COSMIC keeps the Pluto embed seam, Qt/tok-ui
+            // placeholder-warn. Handlers connect before
+            // load_uri so the Finished event cannot race
+            // past them; Load receives the final URI (after
+            // redirects), load failures print and still
+            // show WebKit's error page (return false).
+            // No designer chrome: the generated widget is
+            // the page alone, no address bar / seam panel.
+            s += &format!("    let {var} = webkit6::WebView::new();\n");
+            if connect {
+                s += &format!(
+                    "    {var}.connect_load_changed(|view, event| if event == webkit6::LoadEvent::Finished {{ {handler}(view.uri().as_deref().unwrap_or(\"\")); }});\n"
+                );
+                s += &format!(
+                    "    {var}.connect_load_failed(|_, _, uri, error| {{ eprintln!(\"{}: failed to load {{uri}}: {{error}}\"); false }});\n",
+                    c.name
+                );
+            }
+            if c.url.trim().is_empty() {
+                s += &format!(
+                    "    // NOTE: {} has no URL set \u{2014} the WebView starts blank.\n",
+                    c.name
+                );
+            } else {
+                s += &format!("    {var}.load_uri({:?});\n", c.url.trim());
+            }
         }
     }
     s
@@ -2908,7 +2950,7 @@ mod tests {
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Gtk).is_none())
             .collect();
-        assert_eq!(gtk_unsupported.len(), 1, "GTK gap: WebView only");
+        assert_eq!(gtk_unsupported.len(), 0, "GTK maps all 50");
         let qt_unsupported: Vec<_> = ControlKind::ALL
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Qt).is_none())
@@ -2952,10 +2994,11 @@ mod tests {
             "{}",
             generated.code
         );
-        // Unsupported kinds: placeholder + warning, never dropped.
-        assert!(generated.code.contains("not supported in GTK Stage 1"));
-        assert_eq!(generated.warnings.len(), 1, "{:?}", generated.warnings);
-        assert!(generated.code.contains("WARNING:"));
+        // All 50 kinds map on GTK now: no placeholder,
+        // no warning, WebView is the real webkit6 widget.
+        assert!(!generated.code.contains("not supported in GTK"));
+        assert!(generated.warnings.is_empty(), "{:?}", generated.warnings);
+        assert!(generated.code.contains("webkit6::WebView::new()"));
     }
 
     #[test]
@@ -3073,9 +3116,8 @@ mod tests {
 
     #[test]
     fn gtk_file_chooser_generates_real_dialog() {
-        // GTK 49/50: FileChooser is a real async
-        // gtk4::FileDialog now, not a placeholder
-        // (2026-12-29); only WebView (webkit6) remains.
+        // FileChooser is a real async gtk4::FileDialog
+        // now, not a placeholder (2026-12-29).
         assert!(Toolkit::Gtk.supports(ControlKind::FileChooser));
         assert!(Toolkit::Gtk
             .unsupported_reason(ControlKind::FileChooser)
@@ -3195,7 +3237,7 @@ mod tests {
 
     #[test]
     fn gap_controls_gtk_and_qml() {
-        // Mapping counts honest: GTK 49/50, Qt 48/50.
+        // Mapping counts honest: GTK 50/50, Qt 48/50.
         let gtk_mapped = ControlKind::ALL
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Gtk).is_some())
@@ -3204,7 +3246,7 @@ mod tests {
             .iter()
             .filter(|k| control_mapping(**k, Toolkit::Qt).is_some())
             .count();
-        assert_eq!((gtk_mapped, qt_mapped), (49, 48));
+        assert_eq!((gtk_mapped, qt_mapped), (50, 48));
         let mut form = Form::new("FMain", 900, 600);
         for kind in [
             ControlKind::GridView,
@@ -3329,7 +3371,7 @@ mod tests {
         assert_eq!(Toolkit::Gtk.badge_label(), "GTK");
         assert_eq!(Toolkit::Qt.badge_label(), "Qt");
         assert_eq!(Toolkit::Cosmic.badge_label(), "COSMIC");
-        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 49);
+        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 50);
         assert_eq!(Toolkit::Qt.supported_kinds().len(), 48);
         assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 50);
         assert_eq!(Toolkit::TokUi.supported_kinds().len(), 37);
@@ -3349,21 +3391,19 @@ mod tests {
         }
         // Unsupported hidden by default, revealed greyed
         // (supported=false) with a reason by the toggle.
-        // FileChooser is a real GTK tool since 2026-12-29;
-        // WebView is the remaining hidden one.
+        // GTK maps all 50 since WebView landed on webkit6
+        // (2026-12-29): FileChooser and WebView both show
+        // as real, supported tools.
         let gtk = all_tools_for_toolkit(Toolkit::Gtk, "filechooser", false);
         assert_eq!(gtk[0].1[0].kind, ControlKind::FileChooser);
         assert!(gtk[0].1[0].supported);
         let gtk = all_tools_for_toolkit(Toolkit::Gtk, "webview", false);
-        assert!(gtk.is_empty(), "{gtk:?}");
-        let gtk = all_tools_for_toolkit(Toolkit::Gtk, "webview", true);
         let row = gtk[0].1[0];
         assert_eq!(row.kind, ControlKind::WebView);
-        assert!(!row.supported);
+        assert!(row.supported);
         assert!(Toolkit::Gtk
             .unsupported_reason(ControlKind::WebView)
-            .unwrap()
-            .contains("webkit6"));
+            .is_none());
         // Search within the filtered set.
         let qt = all_tools_for_toolkit(Toolkit::Qt, "calendar", false);
         assert!(qt.is_empty(), "DateBox hidden on Qt: {qt:?}");
@@ -3380,7 +3420,9 @@ mod tests {
         let mut form = Form::new("FMain", 640, 480);
         form.add_control(ControlKind::WebView, 0, 0);
         form.add_control(ControlKind::Button, 0, 60);
-        let warnings = form_unsupported_warnings(&form, Toolkit::Gtk);
+        // GTK maps WebView (webkit6) now: no warning.
+        assert!(form_unsupported_warnings(&form, Toolkit::Gtk).is_empty());
+        let warnings = form_unsupported_warnings(&form, Toolkit::Qt);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("WebView"), "{warnings:?}");
         assert!(warnings[0].contains("stays on the form"), "{warnings:?}");
@@ -3561,7 +3603,7 @@ mod tests {
     #[test]
     fn gap_batch2_toolkit_codegen_and_counts() {
         assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 50);
-        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 49);
+        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 50);
         assert_eq!(Toolkit::Qt.supported_kinds().len(), 48);
         assert_eq!(Toolkit::TokUi.supported_kinds().len(), 37);
         let mut form = Form::new("FMain", 1000, 700);
@@ -3642,17 +3684,85 @@ mod tests {
         );
     }
     #[test]
+    fn gtk_webview_generates_real_webkit_page() {
+        // GTK 50/50: WebView is a live webkit6 page
+        // (2026-12-29), the last GTK placeholder gone.
+        let mut form = Form::new("FMain", 800, 600);
+        let web = form.add_control(ControlKind::WebView, 10, 10);
+        let web_id = web.id.clone();
+        if let Some(c) = form.control_mut(&web_id) {
+            c.name = "Browser".into();
+            c.url = " https://example.com/docs ".into();
+        }
+        assert!(form_needs_webkit6(&form));
+        let generated = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&generated.code).expect("GTK program parses");
+        assert!(generated.warnings.is_empty(), "{:?}", generated.warnings);
+        for needle in [
+            "use webkit6::prelude::*;",
+            "libwebkitgtk-6.0-dev",
+            "let browser = webkit6::WebView::new();",
+            "browser.connect_load_changed(|view, event| if event == webkit6::LoadEvent::Finished { browser_load(view.uri().as_deref().unwrap_or(\"\")); });",
+            "browser.connect_load_failed(",
+            "Browser: failed to load {uri}: {error}",
+            "browser.load_uri(\"https://example.com/docs\");",
+            "fn browser_load(value: &str)",
+        ] {
+            assert!(
+                generated.code.contains(needle),
+                "missing {needle}:\n{}",
+                generated.code
+            );
+        }
+        // Handlers connect before load_uri (no missed
+        // Finished), and no designer chrome leaks into
+        // the generated program: no seam/address-bar/
+        // placeholder paint, just the page widget.
+        let connect_at = generated.code.find("connect_load_changed").unwrap();
+        let load_at = generated.code.find("load_uri").unwrap();
+        assert!(connect_at < load_at, "{}", generated.code);
+        for chrome in ["Pluto embed seam", "not supported in GTK", "◎", "Address"] {
+            assert!(!generated.code.contains(chrome), "chrome leak {chrome}");
+        }
+        // UI module: same page, crate:: handler.
+        let module = form_to_gtk_ui_module(&form);
+        syn::parse_str::<syn::File>(&module.code).expect("GTK UI module parses");
+        assert!(module.code.contains("crate::browser_load(view.uri()"));
+        // Blank URL: honest NOTE, no load_uri, still real.
+        form.control_mut(&web_id).unwrap().url = String::new();
+        let generated = form_to_gtk_program(&form);
+        assert!(generated.code.contains("has no URL set"));
+        assert!(!generated.code.contains(".load_uri("));
+        // Disabled: page still loads, handler not wired.
+        form.control_mut(&web_id).unwrap().url = "https://example.com".into();
+        form.control_mut(&web_id).unwrap().enabled = false;
+        let generated = form_to_gtk_program(&form);
+        assert!(generated.code.contains("load_uri(\"https://example.com\")"));
+        assert!(!generated.code.contains("connect_load_changed"));
+        assert!(generated.code.contains("set_sensitive(false)"));
+        // Hidden WebView: generates nothing, needs no dep.
+        form.control_mut(&web_id).unwrap().visible = false;
+        assert!(!form_needs_webkit6(&form));
+        let generated = form_to_gtk_program(&form);
+        assert!(!generated.code.contains("webkit6"), "{}", generated.code);
+        // WebView-free form: no webkit import at all, so
+        // the GNOME template needs no WebKitGTK libraries.
+        let plain = Form::new("FMain", 640, 480);
+        assert!(!form_to_gtk_program(&plain).code.contains("webkit6"));
+    }
+
+    #[test]
     fn gap_batch3_toolkit_codegen_and_counts() {
         // Honest counts: COSMIC 50/50 (WebView = Pluto
-        // embed seam placeholder), GTK 49/50 (no webkit6
-        // in template deps; FileChooser async dialog real),
+        // embed seam placeholder), GTK 50/50 (WebView =
+        // real webkit6 page, FileChooser async dialog),
         // Qt 48/50 (no QtWebEngine
         // import), tok-ui 37/50 (no WebView/Font/Color).
         assert_eq!(Toolkit::Cosmic.supported_kinds().len(), 50);
-        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 49);
+        assert_eq!(Toolkit::Gtk.supported_kinds().len(), 50);
         assert_eq!(Toolkit::Qt.supported_kinds().len(), 48);
         assert_eq!(Toolkit::TokUi.supported_kinds().len(), 37);
-        for toolkit in [Toolkit::Gtk, Toolkit::Qt, Toolkit::TokUi] {
+        for toolkit in [Toolkit::Qt, Toolkit::TokUi] {
             assert!(!toolkit.supports(ControlKind::WebView), "{toolkit:?}");
             assert!(
                 toolkit
@@ -3663,10 +3773,14 @@ mod tests {
             );
         }
         assert!(Toolkit::Cosmic.supports(ControlKind::WebView));
+        assert!(Toolkit::Gtk.supports(ControlKind::WebView));
         assert!(Toolkit::Gtk
             .unsupported_reason(ControlKind::WebView)
-            .unwrap()
-            .contains("webkit6"));
+            .is_none());
+        assert_eq!(
+            control_mapping(ControlKind::WebView, Toolkit::Gtk),
+            Some("webkit6::WebView")
+        );
         assert!(Toolkit::Qt
             .unsupported_reason(ControlKind::WebView)
             .unwrap()
@@ -3723,7 +3837,11 @@ mod tests {
             "connect_selection_changed",
             "LinkButton::with_label",
             "add_css_class(\"monospace\")",
-            "not supported in GTK Stage 1",
+            "use webkit6::prelude::*;",
+            "webkit6::WebView::new()",
+            "load_uri(\"https://example.com\")",
+            "connect_load_changed",
+            "web_view1_load(view.uri().as_deref().unwrap_or(\"\"))",
             "fn file_view1_select(selected: usize)",
             "fn font_chooser1_change(value: &str)",
             "fn expander1_toggle(checked: bool)",
@@ -3736,15 +3854,8 @@ mod tests {
                 gtk.code
             );
         }
-        assert_eq!(
-            gtk.warnings
-                .iter()
-                .filter(|w| w.contains("no GTK 4") && w.contains("placeholder"))
-                .count(),
-            1,
-            "{:?}",
-            gtk.warnings
-        );
+        assert!(gtk.warnings.is_empty(), "{:?}", gtk.warnings);
+        assert!(!gtk.code.contains("not supported in GTK"));
 
         let qml = form_to_qml(&form);
         for needle in [

@@ -59,8 +59,8 @@ This is the full help. It is the source for the online wiki page
   on the canvas to move them. No separate All Tools window.
 - **Toolkit is automatic** (Gambas-style): the badge in the designer
   title bar shows the project GUI toolkit — a GTK project's form is a
-  GTK form and its Toolbox shows just GTK tools (49 of 50;
-  WebView has no GTK mapping yet — it needs webkit6),
+  GTK form and its Toolbox shows just GTK tools (all 50;
+  WebView is a live webkit6 page),
   Qt shows 48 (DateBox/WebView unmapped), COSMIC all 50, TOK-UI 37
   (TextArea, Dropdown, PasswordBox, SpinBox, DateBox, ColorButton,
   FileChooser, DrawingArea, Splitter, MaskBox, WebView, FontChooser
@@ -127,8 +127,10 @@ This is the full help. It is the source for the online wiki page
   colour, Draw event on click), HBox, VBox, Splitter, Spring.
 - **Web & files** (toolbox): WebView (URL property;
   Pluto embed seam on COSMIC — address bar + Load handler, warned in
-  generated code until Pluto's web view embeds; GTK/Qt/tok-ui
-  placeholder-warn), FileView/DirView (folder path + authored items),
+  generated code until Pluto's web view embeds; GTK generates a
+  live webkit6 page — Load receives the final URL, Run/Generate
+  add the webkit6 dependency, build needs libwebkitgtk-6.0-dev;
+  Qt/tok-ui placeholder-warn), FileView/DirView (folder path + authored items),
   IconView (icon grid), FontChooser, ColorChooser, Expander
   (collapsible container, Expanded toggle), URLLabel (caption + URL),
   LCDLabel (seven-segment readout), ButtonBox (dialog buttons,
