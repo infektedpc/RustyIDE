@@ -59,13 +59,13 @@ This is the full help. It is the source for the online wiki page
   on the canvas to move them. No separate All Tools window.
 - **Toolkit is automatic** (Gambas-style): the badge in the designer
   title bar shows the project GUI toolkit — a GTK project's form is a
-  GTK form and its Toolbox/All Tools show just GTK tools (45 of 50;
-  FileChooser/MenuButton/MaskBox/TimeBox/WebView have no GTK mapping yet),
+  GTK form and its Toolbox shows just GTK tools (49 of 50;
+  WebView has no GTK mapping yet — it needs webkit6),
   Qt shows 48 (DateBox/WebView unmapped), COSMIC all 50, TOK-UI 37
   (TextArea, Dropdown, PasswordBox, SpinBox, DateBox, ColorButton,
   FileChooser, DrawingArea, Splitter, MaskBox, WebView, FontChooser
   and ColorChooser have no tok-ui
-  primitive yet; the side panel shows ten common tools).
+  primitive yet).
   tok-ui is flow layout, so generated rows group controls by
   designed y and exact canvas positions are approximated — the
   Generate warnings say so. **Show unsupported** in the Toolbox
@@ -109,7 +109,13 @@ This is the full help. It is the source for the online wiki page
   enabled state and control-specific values. With nothing selected it
   edits the form itself (title, size, background, font). Changed-from-
   default labels are bold. The panel also lists the form's events and
-  control hierarchy, and the menu editor for form menus.
+  control hierarchy, and the menu editor for form menus. Font
+  family/size/bold/italic emit in generated code (entries and
+  CheckBox/Toggler included; a few kinds with no font hook say so
+  in Properties and in a generated NOTE). A Timer's Enabled is its
+  initial running state — handlers call `timer1_start()` /
+  `timer1_stop()` / `timer1_running()` in generated COSMIC/GTK/
+  tok-js code (Qt: the QML Timer's `start()`/`stop()`).
 - **Generate program → src/bin** writes a standalone program for the
   form. Run (below) regenerates what it needs automatically.
 - Containers (Panel/Frame/Tabs/HBox/VBox/Splitter/Expander) really contain:
@@ -117,9 +123,9 @@ This is the full help. It is the source for the online wiki page
   HBox/VBox flow children in a row/column (Spacing/Padding, Spring
   absorbs leftover space); Splitter has two panes (drop side picks
   the pane, Ratio + Vertical split in Properties).
-- **Drawing & layout** (All Tools): DrawingArea (paint surface, Bg
+- **Drawing & layout** (toolbox): DrawingArea (paint surface, Bg
   colour, Draw event on click), HBox, VBox, Splitter, Spring.
-- **Web & files** (All Tools, gap batch 3): WebView (URL property;
+- **Web & files** (toolbox): WebView (URL property;
   Pluto embed seam on COSMIC — address bar + Load handler, warned in
   generated code until Pluto's web view embeds; GTK/Qt/tok-ui
   placeholder-warn), FileView/DirView (folder path + authored items),
@@ -131,7 +137,7 @@ This is the full help. It is the source for the online wiki page
   item), ValueBox (formatted number, Format like `#,##0.00`),
   MaskBox (Mask like `###-##-####`; # digit, A letter, * any),
   TimeBox (HH:MM text, steppers in the generated program).
-- **Data & views** (All Tools): GridView (columns + rows, cell
+- **Data & views** (toolbox): GridView (columns + rows, cell
   selection), TreeView (nested nodes, expand/collapse) and ListView
   (multi-column, row selection). Properties edits Columns
   (`Name | Value`), Rows (`Alpha | 1; Beta | 2`) or Nodes
@@ -183,7 +189,7 @@ This is the full help. It is the source for the online wiki page
 
 ## Flex designer
 
-- The **Flex** tab in the designer window edits tree-schema forms
+- The **Flex** tab in the designer pane edits tree-schema forms
   (`.form.ron` in `forms/`). If the project has none yet, a labelled
   sample login is shown — it is not saved to the project until you
   choose "Save sample as project form".

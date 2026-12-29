@@ -29762,7 +29762,7 @@ impl App {
                         Message::PropIntervalChanged,
                     ));
                     items.push(widget::text(
-                        "Non-visual: the canvas chip is designer-only. The generated program ticks every interval while Enabled (design-time — no runtime start/stop yet); Visible off hides the chip but still ticks. Intervals under 10 ms generate as 10 ms.",
+                        "Non-visual: the canvas chip is designer-only. Enabled is the initial state — handlers can call timer1_start() / timer1_stop() / timer1_running() (named after this Timer) at runtime; Visible off hides the chip but still ticks. Intervals under 10 ms generate as 10 ms.",
                     ).into());
                 }
                 if c.kind == ControlKind::DateBox {
@@ -30194,20 +30194,9 @@ impl App {
                     .into(),
                 );
                 if c.kind.has_font() {
-                    // Keep in sync with codegen::font_emits.
-                    let emits = matches!(
-                        c.kind,
-                        ControlKind::Button
-                            | ControlKind::Label
-                            | ControlKind::Panel
-                            | ControlKind::Frame
-                            | ControlKind::ScrollArea
-                            | ControlKind::Tabs
-                            | ControlKind::RadioGroup
-                            | ControlKind::TextArea
-                            | ControlKind::ColorButton
-                            | ControlKind::StatusBar
-                    );
+                    // Single source: codegen::font_emits (the
+                    // copy that lived here had drifted).
+                    let emits = codegen::font_emits(c.kind);
                     items.extend(self.font_editor(
                         &c.font_family,
                         c.font_size,
@@ -32980,7 +32969,7 @@ mod tests {
         ));
         assert_eq!(app.designer_toolkit(), Toolkit::Gtk);
         assert_eq!(app.designer_toolkit().badge_label(), "GTK");
-        assert_eq!(app.designer_toolkit().supported_kinds().len(), 45);
+        assert_eq!(app.designer_toolkit().supported_kinds().len(), 49);
         // Toggle default off, fresh open resets it.
         assert!(!app.all_tools_show_unsupported);
         let _ = app.update(Message::OpenAllTools);
@@ -32988,18 +32977,23 @@ mod tests {
         assert!(app.all_tools_show_unsupported);
         // Unsupported pick refused visibly, nothing armed,
         // window stays open.
-        let _ = app.update(Message::AllToolsSelected(ControlKind::FileChooser));
+        let _ = app.update(Message::AllToolsSelected(ControlKind::WebView));
         assert_eq!(app.toolbox_pending, None);
         assert_eq!(app.all_tools_window, None);
         assert!(logged(&app, "not placeable in a GTK project"));
         let _ = app.update(Message::AllToolsCloseRequested);
         assert!(!app.all_tools_show_unsupported);
-        // Side pick of unsupported kind refused too.
+        // MenuButton is a real GTK widget now (2026-12-27):
+        // side pick arms it. Side pick of a still-unsupported
+        // kind (WebView) is refused.
         let _ = app.update(Message::ToolboxSelected(ControlKind::MenuButton));
+        assert_eq!(app.toolbox_pending, Some(ControlKind::MenuButton));
+        app.toolbox_pending = None;
+        let _ = app.update(Message::ToolboxSelected(ControlKind::WebView));
         assert_eq!(app.toolbox_pending, None);
         // Existing unsupported control warns, stays put.
         let mut form = Form::new("FMain", 640, 480);
-        form.add_control(ControlKind::FileChooser, 0, 0);
+        form.add_control(ControlKind::WebView, 0, 0);
         app.form = Some(form);
         let warnings =
             toolkit::form_unsupported_warnings(app.form.as_ref().unwrap(), app.designer_toolkit());
