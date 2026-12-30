@@ -130,7 +130,9 @@ This is the full help. It is the source for the online wiki page
   generated code until Pluto's web view embeds; GTK generates a
   live webkit6 page — Load receives the final URL, Run/Generate
   add the webkit6 dependency, build needs libwebkitgtk-6.0-dev;
-  Qt/tok-ui placeholder-warn), FileView/DirView (folder path + authored items),
+  Qt generates an external-open seam panel — address + Go opens the
+  system browser and fires Load, warned, QtWebEngine not in the KDE
+  template; tok-ui placeholder-warns), FileView/DirView (folder path + authored items),
   IconView (icon grid), FontChooser, ColorChooser, Expander
   (collapsible container, Expanded toggle), URLLabel (caption + URL),
   LCDLabel (seven-segment readout), ButtonBox (dialog buttons,

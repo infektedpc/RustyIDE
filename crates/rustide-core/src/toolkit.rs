@@ -147,7 +147,7 @@ impl Toolkit {
                 "tok-ui has no file picker primitive yet (runtime services own files) — Generate emits a named placeholder".to_string()
             }
             (Toolkit::Qt, ControlKind::WebView) => {
-                "Qt WebView needs the QtWebEngine import, which is not in the KDE template — Generate emits a named placeholder (COSMIC carries the Pluto embed seam)".to_string()
+                "Qt WebView needs QtWebEngine, which is not in the KDE template — Generate emits an external-open seam placeholder panel (address + Go opens the system browser and fires Load, COSMIC seam semantics), not an embedded page".to_string()
             }
             (Toolkit::TokUi, ControlKind::WebView) => {
                 "tok-ui has no webview/browser primitive yet (the Pluto embed seam is COSMIC-only) — Generate emits a named placeholder".to_string()
@@ -365,10 +365,12 @@ pub fn control_mapping(kind: ControlKind, toolkit: Toolkit) -> Option<&'static s
         (Toolkit::Qt, LCDLabel) => "Label (monospace)",
         (Toolkit::Qt, ButtonBox) => "DialogButtonBox",
         (Toolkit::Qt, DateBox) => "Button + Popup calendar (composed, no extra import)",
-        // Qt Quick Controls has no calendar widget in the
-        // template's import set, and WebView needs the
-        // QtWebEngine import the template lacks;
-        // placeholder + warning.
+        // WebView needs QtWebEngine, which the KDE
+        // template lacks (import + QtWebEngine::initialize
+        // before QGuiApplication, neither exposed by
+        // cxx-qt-lib) — still unmapped (49/50), but the
+        // placeholder is a working external-open seam
+        // panel, warned at generation.
         (Toolkit::Qt, WebView) => return None,
         // tok-ui primitives (SPEC.md, 30 primitives).
         // Flow layout only — no absolute x/y; codegen
@@ -2342,13 +2344,33 @@ fn qml_widget(form: &Form, c: &Control, id: &str, handler: &str) -> String {
                 buttons.join("; ")
             )
         }
-        WebView => format!(
-            "Label {{ id: {id}; {geo}text: {} }}",
-            qml_string(&format!(
-                "[{}: WebView not supported in Qt Stage 1 — QtWebEngine import not in template; {}]",
-                c.name, c.url
-            ))
-        ),
+        WebView => {
+            // External-open seam, mirroring the COSMIC
+            // Pluto embed seam: QtWebEngine is not in the
+            // KDE template (and cxx-qt-lib exposes no
+            // QtWebEngine::initialize), so no page renders
+            // inside the window — address field + Go opens
+            // http(s) URLs in the system browser and fires
+            // Load with the entered URL; anything else is
+            // refused out loud, never opened. Still a
+            // placeholder: mapping stays None (Qt 49/50)
+            // and generation warns. Disabled shows the
+            // authored URL with no Go/Enter wiring.
+            let go = if c.enabled {
+                format!("onClicked: {id}.go(); ")
+            } else {
+                String::new()
+            };
+            let accept = if c.enabled {
+                format!("onAccepted: {id}.go(); ")
+            } else {
+                String::new()
+            };
+            format!(
+                "Frame {{ id: {id}; {geo}function go() {{ var value = {id}Address.text.trim(); if (value.indexOf(\"https://\") !== 0 && value.indexOf(\"http://\") !== 0) {{ console.log(\"not opening \" + value + \": only http(s) URLs open externally\"); return; }} {handler}(value); Qt.openUrlExternally(value); }} Column {{ anchors.fill: parent; spacing: 6; Row {{ width: parent.width; spacing: 6; TextField {{ id: {id}Address; width: parent.width - 76; text: {}; placeholderText: \"https://\\u2026\"; {accept}}} Button {{ text: \"Go\"; width: 70; {go}}} }} Label {{ width: parent.width; wrapMode: Text.Wrap; text: \"WebView \\u2014 no embedded page in Qt Stage 1 (QtWebEngine is not in the KDE template). Go opens the URL in your system browser and fires the Load handler.\" }} }} }}",
+                qml_string(c.url.trim())
+            )
+        }
         DateBox => {
             // Qt Quick Controls has no calendar widget, so
             // compose one from the template imports alone
@@ -3263,7 +3285,7 @@ mod tests {
         assert!(generated.code.contains("function button0_click()"));
         assert!(generated.code.contains("onClicked: button0_click()"));
         assert!(generated.code.contains("ComboBox"));
-        assert!(generated.code.contains("not supported in Qt Stage 1"));
+        assert!(generated.code.contains("no embedded page in Qt Stage 1"));
         // Only WebView warns now (DateBox is a composed
         // Popup calendar since 2026-12-29).
         assert_eq!(generated.warnings.len(), 1, "{:?}", generated.warnings);
@@ -3274,6 +3296,71 @@ mod tests {
             "{}",
             generated.code
         );
+    }
+
+    #[test]
+    fn qt_webview_generates_external_open_seam() {
+        // Qt stays 49/50: WebView is not a live page
+        // (QtWebEngine not in the KDE template), but the
+        // placeholder is now the COSMIC seam shape —
+        // address + Go opens http(s) externally and fires
+        // Load — instead of a dead label.
+        assert!(!Toolkit::Qt.supports(ControlKind::WebView));
+        assert!(Toolkit::Qt
+            .unsupported_reason(ControlKind::WebView)
+            .unwrap()
+            .contains("external-open seam"));
+        let mut form = Form::new("FMain", 640, 480);
+        let web = form.add_control(ControlKind::WebView, 10, 10);
+        let web_id = web.id.clone();
+        if let Some(c) = form.control_mut(&web_id) {
+            c.name = "Browser".into();
+            c.url = " https://example.com/start ".into();
+        }
+        let qml = form_to_qml(&form);
+        assert_eq!(qml.warnings.len(), 1, "{:?}", qml.warnings);
+        assert!(qml.warnings[0].contains("visible placeholder"));
+        for needle in [
+            "function browser_load(value)",
+            "Frame { id: browser;",
+            "TextField { id: browserAddress;",
+            "text: \"https://example.com/start\"",
+            "onAccepted: browser.go();",
+            "Button { text: \"Go\"; width: 70; onClicked: browser.go(); }",
+            "browser_load(value); Qt.openUrlExternally(value);",
+            "only http(s) URLs open externally",
+            "no embedded page in Qt Stage 1",
+        ] {
+            assert!(qml.code.contains(needle), "missing {needle}:\n{}", qml.code);
+        }
+        // No new import: template imports alone, so a
+        // WebView form still loads without QtWebEngine.
+        assert!(!qml.code.contains("import QtWebEngine"), "{}", qml.code);
+        assert_eq!(
+            qml.code.matches('{').count(),
+            qml.code.matches('}').count(),
+            "QML braces balanced:\n{}",
+            qml.code
+        );
+        // Disabled: URL shown, no Go/Enter wiring, handler
+        // stub still generated but unreachable.
+        form.control_mut(&web_id).unwrap().enabled = false;
+        let qml = form_to_qml(&form);
+        assert!(qml.code.contains("enabled: false"), "{}", qml.code);
+        assert!(!qml.code.contains("browser.go()"), "{}", qml.code);
+        assert!(
+            qml.code.contains("text: \"https://example.com/start\""),
+            "{}",
+            qml.code
+        );
+        // Blank URL: address starts empty with the https
+        // placeholder; Go refuses non-http(s) out loud.
+        let c = form.control_mut(&web_id).unwrap();
+        c.enabled = true;
+        c.url.clear();
+        let qml = form_to_qml(&form);
+        assert!(qml.code.contains("text: \"\""), "{}", qml.code);
+        assert!(qml.code.contains("placeholderText:"), "{}", qml.code);
     }
 
     #[test]
@@ -4036,7 +4123,7 @@ mod tests {
             "textFormat: Text.RichText",
             "onLinkActivated",
             "DialogButtonBox {",
-            "WebView not supported in Qt Stage 1",
+            "no embedded page in Qt Stage 1",
             "function file_view1_select(selected)",
             "function font_chooser1_change(value)",
             "function expander1_toggle(checked)",

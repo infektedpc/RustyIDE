@@ -64,7 +64,7 @@ pub const KEY_POINTS: &[HelpSection] = &[
             "Properties tab (right pane): control selected = its properties (incl. ToolTip, Tag, Border, Shortcut, Arrangement); nothing selected = the form itself. Bold label = changed from default.",
             "Rows under the canvas: Delete/Duplicate/Copy/Cut/Paste/Lock/Generate, Z-order, Grid snap/Undo/Redo/zoom Fit.",
             "Drop a control onto Panel/Frame/ScrollArea/Tabs to embed it; drag out to un-embed.",
-            "Data & views in the Toolbox tab: GridView/TreeView/ListView/WebView/FileView/DirView/IconView — URL/folder/items in Properties. WebView is the Pluto embed seam on COSMIC (warned); on GTK it is a live webkit6 page.",
+            "Data & views in the Toolbox tab: GridView/TreeView/ListView/WebView/FileView/DirView/IconView — URL/folder/items in Properties. WebView is the Pluto embed seam on COSMIC (warned), an external-open seam panel on Qt (address + Go, warned — QtWebEngine not in the KDE template); on GTK it is a live webkit6 page.",
             "Gambas look: raised buttons, sunken entries, caption frames, compound mini-buttons — designer paint only.",
         ],
     },

@@ -30020,7 +30020,7 @@ impl App {
                         );
                     }
                     items.push(widget::text(if c.kind == ControlKind::WebView {
-                        "Pluto flagship: COSMIC generates the embed seam (address bar + Load handler, warned in code) until Pluto's web view embeds; GTK generates a live webkit6 page (Load gets the final URL; Run/Generate add the webkit6 dependency); Qt/tok-ui placeholder-warn."
+                        "Pluto flagship: COSMIC generates the embed seam (address bar + Load handler, warned in code) until Pluto's web view embeds; GTK generates a live webkit6 page (Load gets the final URL; Run/Generate add the webkit6 dependency); Qt generates an external-open seam panel (address + Go opens the system browser, fires Load, warned); tok-ui placeholder-warns."
                     } else {
                         "Text is the link caption; URL is the target. Generated COSMIC/GTK/Qt open it as a link; tok-ui shows a label (warned)."
                     }).into());

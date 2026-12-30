@@ -5,6 +5,20 @@ shape/feature set, patch for fixes.
 
 ## Unreleased
 
+- **Qt WebView seam panel** (2026-12-29): Qt mapping
+  stays an honest 49/50 — WebView is still not a live
+  page (QtWebEngine is not in the KDE template and
+  cxx-qt-lib exposes no `QtWebEngine::initialize`), but
+  the placeholder is no longer a dead label: Generate
+  emits the COSMIC seam shape in QML from the template
+  imports alone (address field + Go/Enter opens http(s)
+  URLs in the system browser via `Qt.openUrlExternally`
+  and fires Load with the entered URL; non-http(s) is
+  refused out loud; disabled shows the authored URL
+  unwired). Generation still warns; no QtWebEngine
+  import, so WebView forms load without it. Generated
+  QML compile/run proof still owed on Joel's box.
+
 - **Qt DateBox + GTK authored date** (2026-12-29): Qt
   mapping 48/50 → 49/50 — DateBox is a Button + Popup
   calendar composed from the KDE template imports alone
