@@ -45,7 +45,7 @@
 //!
 //! Graceful degradation, same as the LSP client: when no `gdb`
 //! binary is found the client reports [`DapStatus::NotFound`],
-//! logs one console line telling Joel how to install it, and the
+//! logs one console line telling the user how to install it, and the
 //! IDE keeps working — the Debug button stays visible but the
 //! session never starts, and no debug control pretends to work.
 //! All tests here are headless (payload shapes, canned probe JSON,

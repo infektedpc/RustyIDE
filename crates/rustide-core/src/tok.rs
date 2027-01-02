@@ -1,4 +1,4 @@
-//! Tok / tok-ui tool discovery and diagnostics (Erin,
+//! Tok / tok-ui tool discovery and diagnostics (
 //! 2026-12-16: bolt Tok + tok-ui into RustyIDE).
 //!
 //! The IDE does not bundle the Tok compiler or the tok-ui

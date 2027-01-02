@@ -1,3 +1,15 @@
+//! RustyIDE binary entry point. Three modes, chosen by argv in
+//! `main`: the GUI (default), `--mcp` (headless project server
+//! for an outside AI assistant), and `--export-font` (writes
+//! the installable Tok Mono TTF). Module map for the GUI:
+//! `app` owns the whole window (state, messages, rendering),
+//! `flex` is the flex-tree designer canvas widget, `lsp` and
+//! `dap` are the rust-analyzer / gdb child-process clients
+//! whose events surface in the editor and Debug tab, and
+//! `help` holds the offline Help/About content. All
+//! GUI-independent logic lives in the `rustide-core` crate so
+//! it stays unit-testable without a compositor.
+
 mod app;
 mod dap;
 mod flex;
@@ -6,6 +18,11 @@ mod lsp;
 
 use std::path::PathBuf;
 
+/// Process entry: dispatch `--mcp` / `--export-font` /
+/// `--help` before any GUI setup, otherwise load settings and
+/// the Tok Mono font, restore the remembered window size, and
+/// hand control to libcosmic with `app::App` as the
+/// application type (its `init`/`update`/`view` drive the UI).
 fn main() -> cosmic::iced::Result {
     let args: Vec<String> = std::env::args().collect();
     // MCP server mode: an outside AI hooks into the project
@@ -68,9 +85,9 @@ fn main() -> cosmic::iced::Result {
         std::process::exit(0);
     }
     // Forced client-side decorations on Wayland and X11
-    // alike (Erin, 2026-12-13): our header bar with the
+    // alike (2026-12-13): our header bar with the
     // title-bar tabs is the decoration, never the WM's.
-    // Tok Mono everywhere (Erin, 2026-12-16): build
+    // Tok Mono everywhere (2026-12-16): build
     // the TTF from the stroke source and load it into
     // iced's font system before the first frame, then
     // make it the default font unless Settings says
@@ -88,7 +105,7 @@ fn main() -> cosmic::iced::Result {
         );
         app::set_font_choice(rustide_core::settings::FontChoice::System);
     }
-    // Window state (Erin, 2026-12-17): initial size from
+    // Window state (2026-12-17): initial size from
     // the remembered un-maximized geometry (maximized /
     // position restore happens on the Opened event in
     // app.rs — libcosmic app Settings carries size only).

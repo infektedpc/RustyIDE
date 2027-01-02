@@ -8,7 +8,7 @@
 //! compile time and the contrast pairs can be asserted
 //! numerically in headless tests — the light theme in
 //! particular must never put white text on an off-white
-//! background (Joel cannot read that).
+//! background (unreadable at low vision).
 //!
 //! Authored content is not themed: a form control's own
 //! bg/fg colours, icon pixels and icon-editor swatches are
@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 /// The themes Settings offers. `PlutoDark` is the default:
-/// Erin's Pluto palette exactly (2026-12-13) — `#2E2E2E`
+/// the Pluto palette exactly (2026-12-13) — `#2E2E2E`
 /// dark grey background/surfaces/canvas, `#434343` hover,
 /// `#FFFFFF` text, `#3E88FF` accent, `#A1C0EB` secondary,
 /// `#CF7DFF` highlight purple, `#232323` status bar. No
@@ -160,18 +160,18 @@ pub struct ThemePalette {
     /// Icon-editor pixel grid (with alpha).
     pub icon_grid: &'static str,
     pub icon_grid_alpha: f32,
-    /// Run button hover fill (Joel: green on hover, every
+    /// Run button hover fill (green on hover, every
     /// theme) and its text colour.
     pub run_green: &'static str,
     pub on_run_green: &'static str,
-    /// Stop button fill while something runs (Joel: the same
+    /// Stop button fill while something runs (the same
     /// button turns red) and its text colour.
     pub stop_red: &'static str,
     pub on_stop_red: &'static str,
 }
 
 const PLUTO_DARK: ThemePalette = ThemePalette {
-    // Erin's Pluto palette exactly: flat #2E2E2E everywhere,
+    // the Pluto palette exactly: flat #2E2E2E everywhere,
     // regions separated by 1px borders, #434343 on hover.
     background: "#2E2E2E",
     surface: "#2E2E2E",
@@ -476,7 +476,7 @@ mod tests {
 
     #[test]
     fn designer_wireframe_chrome_is_visible_in_every_theme() {
-        // Joel, 2026-12-23 (Gambas screenshot): every
+        // 2026-12-23 (Gambas screenshot): every
         // control/container on the designer canvas gets a
         // visible wireframe outline + name label over a
         // dotted grid. Faint alphas made empty controls
@@ -509,7 +509,7 @@ mod tests {
 
     #[test]
     fn pluto_dark_is_erins_palette_exactly() {
-        // Erin, 2026-12-13: background dark grey #2E2E2E,
+        // 2026-12-13: background dark grey #2E2E2E,
         // hover #434343, white text, accent #3E88FF,
         // secondary #A1C0EB, highlight purple #CF7DFF.
         let p = ThemeId::PlutoDark.palette();
@@ -581,7 +581,7 @@ mod tests {
                 let ratio = contrast_ratio(fg, bg).unwrap();
                 // One documented exception, same shape as the
                 // canvas title below: Pluto Dark's accent text
-                // is Erin's exact #3E88FF on her exact #2E2E2E
+                // is the exact #3E88FF on her exact #2E2E2E
                 // background — 3.99:1 by construction, and
                 // neither colour may move. It still clears
                 // 3.5:1, and every other pair in every theme
@@ -600,7 +600,7 @@ mod tests {
                 );
             }
             // The designer title strip is the one exception:
-            // Pluto Dark keeps Joel's exact current white-on-
+            // Pluto Dark keeps the exact current white-on-
             // #3E88FF strip (3.4:1, unchanged by design); every
             // other theme's strip clears AA.
             let title = contrast_ratio(p.canvas_title_text, p.canvas_title_background).unwrap();

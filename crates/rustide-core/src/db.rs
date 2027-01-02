@@ -1263,10 +1263,10 @@ mod tests {
                 shout TEXT GENERATED ALWAYS AS (upper(name)) STORED)",
         )
         .expect("create people");
-        db.run_query("INSERT INTO people (name, age, score) VALUES ('Joel', 40, 9.5)")
+        db.run_query("INSERT INTO people (name, age, score) VALUES ('Alex', 40, 9.5)")
             .expect("insert 1");
         db.run_query(
-            "INSERT INTO people (name, age, score, photo) VALUES ('Erin', NULL, 10.0, x'01020304')",
+            "INSERT INTO people (name, age, score, photo) VALUES ('Blair', NULL, 10.0, x'01020304')",
         )
         .expect("insert 2");
         db.run_query("INSERT INTO people (name, age) VALUES ('Sam', 7)")
@@ -1405,13 +1405,13 @@ mod tests {
         assert!(page.editable);
         assert_eq!(page.total, 3);
         assert_eq!(page.showing_line(), "showing 1–3 of 3 rows");
-        assert_eq!(page.rows[0][1], DbValue::Text("Joel".to_string()));
+        assert_eq!(page.rows[0][1], DbValue::Text("Alex".to_string()));
         assert_eq!(page.rows[1][2], DbValue::Null);
         assert_eq!(page.rows[1][2].display(), "NULL");
         assert_eq!(page.rows[1][4], DbValue::Blob(4));
         assert_eq!(page.rows[1][4].display(), "<blob 4 bytes>");
         assert_eq!(page.rows[1][4].edit_text(), None);
-        assert_eq!(page.rows[0][5], DbValue::Text("JOEL".to_string()));
+        assert_eq!(page.rows[0][5], DbValue::Text("ALEX".to_string()));
         assert!(page.rowids.iter().all(|r| r.is_some()));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1447,14 +1447,14 @@ mod tests {
         let (dir, mut db) = people_db("edit");
         let table = people_table(&mut db);
         let page = db.table_page(&table, 0).unwrap();
-        // Update Joel's age by rowid.
+        // Update Alex's age by rowid.
         let affected = db
             .update_row(
                 &table,
                 page.rowids[0],
                 &page.rows[0],
                 &[
-                    ("name".to_string(), DbValue::Text("Joel".to_string())),
+                    ("name".to_string(), DbValue::Text("Alex".to_string())),
                     ("age".to_string(), DbValue::Integer(41)),
                 ],
             )

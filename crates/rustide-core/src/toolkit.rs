@@ -33,7 +33,7 @@ pub enum Toolkit {
     Gtk,
     Qt,
     /// tok-ui component (`.tui`) + tok-js handlers — the
-    /// Tok family's own UI target (Erin, 2026-12-16).
+    /// Tok family's own UI target (2026-12-16).
     /// Syntax/API per `tok-ui/SPEC.md` + `runtime/`:
     /// 30 flow-layout primitives, `id=` binding,
     /// `ui.on(id, "click", fn)` in the runtime prelude.
@@ -60,7 +60,7 @@ impl Toolkit {
     }
 
     /// Short badge shown in the designer header / form tab
-    /// row (Erin, 2026-12-16: the project's GUI toolkit is
+    /// row (2026-12-16: the project's GUI toolkit is
     /// automatic, Gambas-style — a GTK project's form is a
     /// GTK form and its Toolbox shows just GTK tools).
     pub fn badge_label(self) -> &'static str {
@@ -73,7 +73,7 @@ impl Toolkit {
     }
 
     /// Identity accent for badge/canvas/wizard chrome:
-    /// the softer active/selected purple (Erin state
+    /// the softer active/selected purple (state rule
     /// rule: active softer, hover vibrant, non-active
     /// greyed outline). Only tok-ui carries its own.
     pub fn identity_accent(self) -> Option<&'static str> {
@@ -192,7 +192,7 @@ pub struct ToolRow {
     pub supported: bool,
 }
 
-/// All Tools groups for a project toolkit (Erin,
+/// All Tools groups for a project toolkit (
 /// 2026-12-16: "shows you just gtk tools to lessen all the
 /// mess"): only kinds with a real mapping, unless
 /// `show_unsupported` reveals the rest greyed. Search
@@ -524,14 +524,9 @@ pub fn generation_warnings(form: &Form, toolkit: Toolkit) -> Vec<String> {
             ));
         }
         match toolkit {
-            Toolkit::Gtk => {
-                if control.kind == ControlKind::Button && control.parsed_shortcut().is_some() {
-                    warnings.push(format!(
-                        "{} Shortcut '{}' is not wired for GTK in Stage 1 — it stays in the .form.json (COSMIC/Qt fire it).",
-                        control.name, control.shortcut
-                    ));
-                }
-            }
+            // GTK wires a Button's Shortcut on the window
+            // (see gtk_code) — no warning, COSMIC/Qt parity.
+            Toolkit::Gtk => {}
             Toolkit::Qt => {
                 if !control.border.is_none() {
                     warnings.push(format!(
@@ -945,6 +940,123 @@ fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
     } else {
         ""
     };
+    // Gambas Shortcut property for GTK: a Button's shortcut
+    // fires its Click from anywhere in the window (COSMIC/
+    // Qt parity), via one EventControllerKey on the window.
+    // Claim order mirrors Form::property_warnings exactly —
+    // enabled menu items claim first (menus themselves are
+    // not generated for GTK yet, warned above), then enabled
+    // Buttons in form order; a duplicate, disabled, or
+    // non-Button shortcut never wires (the warning says so).
+    // A hidden Button still claims (it is not generated, so
+    // it cannot fire, and a visible duplicate stays silent
+    // exactly as warned).
+    let mut claimed: Vec<crate::form::Shortcut> = Vec::new();
+    for menu in &form.menus {
+        fn claim(items: &[crate::form::MenuItem], claimed: &mut Vec<crate::form::Shortcut>) {
+            for item in items {
+                if item.enabled {
+                    if let Some(shortcut) = item.parsed_shortcut() {
+                        claimed.push(shortcut);
+                    }
+                }
+                claim(&item.children, claimed);
+            }
+        }
+        claim(&menu.items, &mut claimed);
+    }
+    let mut shortcut_arms = String::new();
+    for control in &form.controls {
+        if control.kind != ControlKind::Button || !control.enabled {
+            continue;
+        }
+        let Some(shortcut) = control.parsed_shortcut() else {
+            continue;
+        };
+        if claimed.contains(&shortcut) {
+            continue;
+        }
+        claimed.push(shortcut.clone());
+        if !control.visible {
+            continue;
+        }
+        let Some(handler) = visible
+            .iter()
+            .zip(&handlers)
+            .find(|(c, _)| c.id == control.id)
+            .map(|(_, handler)| call(handler))
+        else {
+            continue;
+        };
+        let mut mods: Vec<&str> = Vec::new();
+        if shortcut.ctrl {
+            mods.push("gtk4::gdk::ModifierType::CONTROL_MASK");
+        }
+        if shortcut.alt {
+            mods.push("gtk4::gdk::ModifierType::ALT_MASK");
+        }
+        if shortcut.shift {
+            mods.push("gtk4::gdk::ModifierType::SHIFT_MASK");
+        }
+        if shortcut.super_key {
+            mods.push("gtk4::gdk::ModifierType::SUPER_MASK");
+        }
+        let mods = if mods.is_empty() {
+            "gtk4::gdk::ModifierType::empty()".to_string()
+        } else {
+            mods.join(" | ")
+        };
+        // Named keys compare against the gdk keysym
+        // constants; a single character compares against the
+        // keyval's unicode, case-insensitively (Ctrl+s and
+        // Ctrl+S are the same authored shortcut).
+        let key_test = if shortcut.is_named_key() {
+            let names: &[&str] = match shortcut.key.as_str() {
+                "Escape" => &["Escape"],
+                "Enter" => &["Return", "KP_Enter"],
+                "Tab" => &["Tab"],
+                "Space" => &["space"],
+                "Backspace" => &["BackSpace"],
+                "Delete" => &["Delete"],
+                "Insert" => &["Insert"],
+                "Home" => &["Home"],
+                "End" => &["End"],
+                "PageUp" => &["Page_Up"],
+                "PageDown" => &["Page_Down"],
+                "ArrowUp" => &["Up"],
+                "ArrowDown" => &["Down"],
+                "ArrowLeft" => &["Left"],
+                "ArrowRight" => &["Right"],
+                // F1..F24: the authored spelling is the
+                // gdk keysym spelling.
+                _ => &[],
+            };
+            if names.is_empty() {
+                format!("keyval == gtk4::gdk::Key::{}", shortcut.key)
+            } else {
+                names
+                    .iter()
+                    .map(|name| format!("keyval == gtk4::gdk::Key::{name}"))
+                    .collect::<Vec<_>>()
+                    .join(" || ")
+            }
+        } else {
+            let ch = shortcut.key.chars().next().unwrap_or('?');
+            format!("matches!(keyval.to_unicode(), Some(c) if c.eq_ignore_ascii_case(&{ch:?}))")
+        };
+        shortcut_arms.push_str(&format!(
+            "        // {} Shortcut property — {}\n        if mods == {mods} && ({key_test}) {{ {handler}(); return gtk4::glib::Propagation::Stop; }}\n",
+            control.name,
+            shortcut.format()
+        ));
+    }
+    let shortcut_setup = if shortcut_arms.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "    // Button Shortcut properties fire their Click\n    // window-wide; modifiers must match exactly (caps/\n    // num lock state is masked out before comparing).\n    {{\n        let keys = gtk4::EventControllerKey::new();\n        keys.connect_key_pressed(|_, keyval, _, state| {{\n            let mods = state & (gtk4::gdk::ModifierType::CONTROL_MASK | gtk4::gdk::ModifierType::ALT_MASK | gtk4::gdk::ModifierType::SHIFT_MASK | gtk4::gdk::ModifierType::SUPER_MASK);\n{shortcut_arms}            gtk4::glib::Propagation::Proceed\n        }});\n        window.add_controller(keys);\n    }}\n"
+        )
+    };
     let app_id = format!("com.example.{}", snake_ident(&form.name));
     let entry = if ui_module {
         format!(
@@ -975,7 +1087,7 @@ fn gtk_code(form: &Form, ui_module: bool) -> GeneratedToolkitForm {
          use gtk4::prelude::*;\n{gio_import}{webkit_import}\
          use gtk4::{{Application, ApplicationWindow, Box as GtkBox, Button, Calendar, CellRendererText, CheckButton, ColorDialog, ColorDialogButton, ComboBoxText, DrawingArea, DropDown, Entry, EntryCompletion, Expander, FileDialog, FileFilter, Fixed, FontDialog, FontDialogButton, Frame, GestureClick, HeaderBar, IconView, Label, LinkButton, ListBox, ListStore, MenuButton, Notebook, Orientation, Paned, PasswordEntry, Picture, Popover, ProgressBar, Scale, ScrolledWindow, SearchEntry, Separator, SpinButton, Spinner, Switch, TextView, TreeStore, TreeView, TreeViewColumn}};\n\n\
          {tags_const}{timer_fns}{entry_helpers}{entry}\n\
-         fn build_ui(app: &Application) {{\n    let fixed = Fixed::new();\n{body}    let window = ApplicationWindow::builder().application(app).title({title:?}).default_width({w}).default_height({h}).child(&fixed).build();\n    window.set_titlebar(Some(&HeaderBar::new()));\n    window.present();\n}}\n\n{stubs}",
+         fn build_ui(app: &Application) {{\n    let fixed = Fixed::new();\n{body}    let window = ApplicationWindow::builder().application(app).title({title:?}).default_width({w}).default_height({h}).child(&fixed).build();\n    window.set_titlebar(Some(&HeaderBar::new()));\n{shortcut_setup}    window.present();\n}}\n\n{stubs}",
         marker = GENERATED_PROGRAM_MARKER,
         form_name = form.name,
         warnings = warning_comments(&warnings, "//!"),
@@ -1785,6 +1897,18 @@ fn qml_string(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+/// JS statements computing `externalOk` for a trimmed
+/// `value`, mirroring `helpers::external_url_ok` (the one
+/// external-open rule) in generated QML. Shared by the Qt
+/// WebView `go()` and the Qt URLLabel link handler so the
+/// two Qt seams cannot drift apart again: the URLLabel
+/// used to open any link unguarded and fire its handler
+/// first, and the WebView regex missed DEL/C1 controls
+/// (`\u007f`–`\u009f`) that the Rust rule refuses via
+/// `char::is_control` (JS `\s` does not cover U+0085
+/// either, so the explicit range is load-bearing).
+const QML_EXTERNAL_URL_CHECK_JS: &str = r#"var lower = value.toLowerCase(); var rest = lower.indexOf("https://") === 0 ? value.substring(8) : lower.indexOf("http://") === 0 ? value.substring(7) : ""; var authority = rest.split(/[/?#]/)[0].split("@").pop(); var host = authority; var port = ""; if (authority.charAt(0) === "[") { var close = authority.indexOf("]"); host = close < 0 ? "" : authority.substring(0, close + 1); port = close < 0 ? "x" : authority.substring(close + 1); if (port !== "") { port = port.charAt(0) === ":" ? port.substring(1) : "x"; } } else { var colon = authority.indexOf(":"); if (colon >= 0) { host = authority.substring(0, colon); port = authority.substring(colon + 1); } } var portBad = port !== "" && !(/^[0-9]+$/.test(port) && parseInt(port, 10) <= 65535); var externalOk = !(rest === "" || host === "" || host === "[]" || portBad || /[\s\\\u0000-\u001f\u007f-\u009f]/.test(value));"#;
+
 fn camel_ident(name: &str) -> String {
     let snake = snake_ident(name);
     let mut out = String::new();
@@ -2309,9 +2433,17 @@ fn qml_widget(form: &Form, c: &Control, id: &str, handler: &str) -> String {
                 escape(&c.url),
                 escape(if c.text.is_empty() { &c.url } else { &c.text })
             );
+            // Same external-open rule as every other seam
+            // (helpers::external_url_ok, mirrored in JS):
+            // only http(s) with a host opens, refused out
+            // loud, and Click fires only when the open
+            // actually succeeded — never for a refused or
+            // failed link. (This arm used to open any
+            // authored href unguarded, handler first.)
             format!(
-                "Label {{ id: {id}; {geo}text: {}; textFormat: Text.RichText; onLinkActivated: function(link) {{ {handler}(); Qt.openUrlExternally(link) }} }}",
-                qml_string(&link)
+                "Label {{ id: {id}; {geo}text: {}; textFormat: Text.RichText; onLinkActivated: function(link) {{ var value = link.trim(); {check} if (!externalOk) {{ console.log(\"not opening \" + value + \": only http(s) URLs with a host open externally\"); return; }} if (Qt.openUrlExternally(value)) {{ {handler}(); }} else {{ console.log(\"could not open \" + value + \" in the system browser\"); }} }} }}",
+                qml_string(&link),
+                check = QML_EXTERNAL_URL_CHECK_JS
             )
         }
         LCDLabel => {
@@ -2351,8 +2483,11 @@ fn qml_widget(form: &Form, c: &Control, id: &str, handler: &str) -> String {
             // QtWebEngine::initialize), so no page renders
             // inside the window — address field + Go opens
             // http(s) URLs in the system browser and fires
-            // Load with the entered URL; anything else is
-            // refused out loud, never opened. Still a
+            // Load with the entered URL only when the open
+            // succeeds; anything else (non-http(s), no
+            // host, whitespace/backslashes — the shared
+            // helpers::external_url_ok rule, mirrored in
+            // JS) is refused out loud, never opened. Still a
             // placeholder: mapping stays None (Qt 49/50)
             // and generation warns. Disabled shows the
             // authored URL with no Go/Enter wiring.
@@ -2367,8 +2502,9 @@ fn qml_widget(form: &Form, c: &Control, id: &str, handler: &str) -> String {
                 String::new()
             };
             format!(
-                "Frame {{ id: {id}; {geo}function go() {{ var value = {id}Address.text.trim(); if (value.indexOf(\"https://\") !== 0 && value.indexOf(\"http://\") !== 0) {{ console.log(\"not opening \" + value + \": only http(s) URLs open externally\"); return; }} {handler}(value); Qt.openUrlExternally(value); }} Column {{ anchors.fill: parent; spacing: 6; Row {{ width: parent.width; spacing: 6; TextField {{ id: {id}Address; width: parent.width - 76; text: {}; placeholderText: \"https://\\u2026\"; {accept}}} Button {{ text: \"Go\"; width: 70; {go}}} }} Label {{ width: parent.width; wrapMode: Text.Wrap; text: \"WebView \\u2014 no embedded page in Qt Stage 1 (QtWebEngine is not in the KDE template). Go opens the URL in your system browser and fires the Load handler.\" }} }} }}",
-                qml_string(c.url.trim())
+                "Frame {{ id: {id}; {geo}function go() {{ var value = {id}Address.text.trim(); {check} if (!externalOk) {{ console.log(\"not opening \" + value + \": only http(s) URLs with a host open externally\"); return; }} if (Qt.openUrlExternally(value)) {{ {handler}(value); }} else {{ console.log(\"could not open \" + value + \" in the system browser\"); }} }} Column {{ anchors.fill: parent; spacing: 6; Row {{ width: parent.width; spacing: 6; TextField {{ id: {id}Address; width: parent.width - 76; text: {}; placeholderText: \"https://\\u2026\"; {accept}}} Button {{ text: \"Go\"; width: 70; {go}}} }} Label {{ width: parent.width; wrapMode: Text.Wrap; text: \"WebView \\u2014 no embedded page in Qt Stage 1 (QtWebEngine is not in the KDE template). Go opens the URL in your system browser and fires the Load handler.\" }} }} }}",
+                qml_string(c.url.trim()),
+                check = QML_EXTERNAL_URL_CHECK_JS
             )
         }
         DateBox => {
@@ -3327,8 +3463,18 @@ mod tests {
             "text: \"https://example.com/start\"",
             "onAccepted: browser.go();",
             "Button { text: \"Go\"; width: 70; onClicked: browser.go(); }",
-            "browser_load(value); Qt.openUrlExternally(value);",
-            "only http(s) URLs open externally",
+            // Load fires only when the external open
+            // succeeds; scheme match is case-insensitive
+            // and a host is required (shared seam rule).
+            "if (Qt.openUrlExternally(value)) { browser_load(value); }",
+            "value.toLowerCase()",
+            "host === \"\"",
+            // Bad ports refuse too (helpers mirror).
+            "parseInt(port, 10) <= 65535",
+            // DEL/C1 controls refuse too (JS \s misses
+            // U+0085; the explicit range covers it).
+            r"\u007f-\u009f",
+            "only http(s) URLs with a host open externally",
             "no embedded page in Qt Stage 1",
         ] {
             assert!(qml.code.contains(needle), "missing {needle}:\n{}", qml.code);
@@ -3361,6 +3507,47 @@ mod tests {
         let qml = form_to_qml(&form);
         assert!(qml.code.contains("text: \"\""), "{}", qml.code);
         assert!(qml.code.contains("placeholderText:"), "{}", qml.code);
+    }
+
+    #[test]
+    fn qt_urllabel_opens_only_through_the_shared_seam_rule() {
+        // The Qt URLLabel used to open any authored href
+        // unguarded and fire Click first. It now runs the
+        // same JS check as the WebView go() (one shared
+        // snippet, QML_EXTERNAL_URL_CHECK_JS) and fires
+        // Click only when the open succeeded.
+        let mut form = Form::new("FMain", 640, 480);
+        let link = form.add_control(ControlKind::URLLabel, 10, 10);
+        let link_id = link.id.clone();
+        if let Some(c) = form.control_mut(&link_id) {
+            c.name = "Docs".into();
+            c.text = "Docs".into();
+            c.url = "https://example.com/docs".into();
+        }
+        let qml = form_to_qml(&form);
+        for needle in [
+            "onLinkActivated: function(link) { var value = link.trim();",
+            "var externalOk = !(",
+            r"\u007f-\u009f",
+            "if (!externalOk) { console.log(\"not opening \"",
+            "if (Qt.openUrlExternally(value)) { docs_click(); }",
+            "only http(s) URLs with a host open externally",
+        ] {
+            assert!(qml.code.contains(needle), "missing {needle}:\n{}", qml.code);
+        }
+        // The old unguarded shape is gone.
+        assert!(
+            !qml.code
+                .contains("docs_click(); Qt.openUrlExternally(link)"),
+            "{}",
+            qml.code
+        );
+        assert_eq!(
+            qml.code.matches('{').count(),
+            qml.code.matches('}').count(),
+            "QML braces balanced:\n{}",
+            qml.code
+        );
     }
 
     #[test]
@@ -3480,12 +3667,22 @@ mod tests {
         assert!(gtk.code.contains("row-7"), "{}", gtk.code);
         assert!(gtk.code.contains("font-family"), "{}", gtk.code);
         assert!(gtk.code.contains("border: 2px outset"), "{}", gtk.code);
+        // GTK wires the Button Shortcut window-wide now
+        // (COSMIC/Qt parity) — no not-wired warning.
         assert!(
-            gtk.warnings
-                .iter()
-                .any(|w| w.contains("Shortcut") && w.contains("GTK")),
+            !gtk.warnings.iter().any(|w| w.contains("Shortcut")),
             "{:?}",
             gtk.warnings
+        );
+        assert!(
+            gtk.code.contains("gtk4::EventControllerKey::new()"),
+            "{}",
+            gtk.code
+        );
+        assert!(
+            gtk.code.contains("CONTROL_MASK") && gtk.code.contains("eq_ignore_ascii_case(&'S')"),
+            "{}",
+            gtk.code
         );
         let qml = form_to_qml(&form);
         assert!(
@@ -3518,8 +3715,77 @@ mod tests {
     }
 
     #[test]
+    fn gtk_button_shortcuts_wire_first_claim_only() {
+        // COSMIC/Qt parity: GTK fires a Button's Shortcut
+        // window-wide. Claim order matches
+        // property_warnings: menu first, then enabled
+        // Buttons in form order; duplicates, disabled and
+        // hidden buttons never wire.
+        let mut form = Form::new("FMain", 640, 480);
+        let mut menu = crate::form::FormMenu::new("File");
+        let mut open = crate::form::MenuItem::new("Open");
+        open.shortcut = "Ctrl+O".into();
+        menu.items.push(open);
+        form.menus.push(menu);
+        let add = |form: &mut Form, shortcut: &str, enabled: bool, visible: bool| {
+            let id = form.add_control(ControlKind::Button, 10, 10).id.clone();
+            let c = form.control_mut(&id).unwrap();
+            c.shortcut = shortcut.into();
+            c.enabled = enabled;
+            c.visible = visible;
+        };
+        add(&mut form, "Ctrl+S", true, true); // Button1: wires
+        add(&mut form, "ctrl+s", true, true); // duplicate: silent
+        add(&mut form, "Ctrl+O", true, true); // menu claimed it
+        add(&mut form, "Alt+F4", false, true); // disabled
+        add(&mut form, "F5", true, false); // hidden: claims, no wire
+        add(&mut form, "F5", true, true); // duplicate of hidden
+        add(&mut form, "Shift+Enter", true, true); // named key wires
+        let gtk = form_to_gtk_program(&form);
+        syn::parse_str::<syn::File>(&gtk.code).expect("GTK parses");
+        assert_eq!(
+            gtk.code.matches("EventControllerKey::new()").count(),
+            1,
+            "{}",
+            gtk.code
+        );
+        assert!(gtk.code.contains("button1_click(); return"), "{}", gtk.code);
+        assert!(
+            gtk.code.contains("gtk4::gdk::Key::Return")
+                && gtk.code.contains("gtk4::gdk::Key::KP_Enter")
+                && gtk.code.contains("SHIFT_MASK"),
+            "{}",
+            gtk.code
+        );
+        for absent in [
+            "button2_click(); return",
+            "button3_click(); return",
+            "button4_click(); return",
+            "button5_click(); return",
+            "button6_click(); return",
+            "Key::F4",
+            "Key::F5",
+        ] {
+            assert!(!gtk.code.contains(absent), "{absent} in {}", gtk.code);
+        }
+        // Exact-modifier compare, lock state masked out.
+        assert!(gtk.code.contains("let mods = state & ("), "{}", gtk.code);
+        // UI module calls the crate-root handler.
+        let module = form_to_gtk_ui_module(&form);
+        syn::parse_str::<syn::File>(&module.code).expect("GTK module parses");
+        assert!(
+            module.code.contains("crate::button1_click(); return"),
+            "{}",
+            module.code
+        );
+        // No shortcut anywhere: no controller emitted.
+        let plain = form_to_gtk_program(&Form::new("FMain", 640, 480));
+        assert!(!plain.code.contains("EventControllerKey"), "{}", plain.code);
+    }
+
+    #[test]
     fn toolkit_filtered_toolbox_counts_and_toggle() {
-        // Erin, 2026-12-16: GTK project shows just GTK
+        // 2026-12-16: GTK project shows just GTK
         // tools. Counts from the mapping table.
         assert_eq!(Toolkit::Gtk.badge_label(), "GTK");
         assert_eq!(Toolkit::Qt.badge_label(), "Qt");

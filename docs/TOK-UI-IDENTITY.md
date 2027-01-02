@@ -1,6 +1,6 @@
 # tok-ui visual identity
 
-Erin, 2026-12-16: RustyIDE first, then identity — designed
+2026-12-16: RustyIDE first, then identity — designed
 inside the designer that generates tok-ui components.
 Palette direction, her words: *"vibrant blues and purples
 for highlighted items, softer ones for accent color and
@@ -88,7 +88,7 @@ identity colours:
   outline. **Hover**: vibrant. **Non-active**: greyed
   outline only.
 - **Focus**: vibrant-blue ring.
-- Radius **4px** on badges, cards, buttons, tabs (Erin,
+- Radius **4px** on badges, cards, buttons, tabs (
   2026-12-17: step away from the pill/capsule look). Spacing
   scale **4 / 8 / 16px**. Nothing pill-round except the
   dot; nothing sharp-cornered except sunken wells (3px).
@@ -129,7 +129,7 @@ corner. Reads at 16px as "dark tile, purple dot".
 
 ## Type
 
-- **Tok Mono** is the identity monospace (Erin,
+- **Tok Mono** is the identity monospace (
   2026-12-16): dotted zero, 1/l/I/| all unlike,
   rn ≠ m, designed to read in photos of a screen.
   Spec: `docs/TOK-FONT.md`; specimen:

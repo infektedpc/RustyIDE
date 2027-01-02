@@ -5,7 +5,7 @@
 //!
 //! Why gdb and not `perf`: gdb is already the debugger's
 //! dependency (backlog round 2), so the profiler needs no new
-//! install on Joel's box. `perf` would need the linux-perf
+//! install on the test machine. `perf` would need the linux-perf
 //! package AND a relaxed `kernel.perf_event_paranoid` (the
 //! sandbox has neither: no perf binary, paranoid = 4, which
 //! forbids unprivileged sampling outright), so a perf backend

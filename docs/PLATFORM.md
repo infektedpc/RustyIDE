@@ -1,6 +1,6 @@
 # Cross-platform plan
 
-Stage 1 audit + fixes, 2026-12-17 (Erin: keep trucking).
+Stage 1 audit + fixes, 2026-12-17 (keep trucking).
 Linux is the proven platform; macOS/Windows are **not
 claimed** until CI builds them and a human runs them.
 
@@ -55,7 +55,7 @@ claimed** until CI builds them and a human runs them.
 `.github/workflows/platforms.yml` (in tree): cargo
 check + core tests on ubuntu/macos/windows runners.
 **Snapshot pushes cannot land workflow files** — this
-file needs a push from Joel's box or the GitHub web UI
+file needs a push from the test machine or the GitHub web UI
 before it runs. Until it is green there, macOS/Windows
 support is a plan, not a claim.
 

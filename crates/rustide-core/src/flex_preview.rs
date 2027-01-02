@@ -1,5 +1,5 @@
 //! Flex Stage A: live-preview state + viewport presets +
-//! `.form.ron` discovery/loading (Erin's 2026-12-14 design,
+//! `.form.ron` discovery/loading (2026-12-14 design,
 //! reality-checked against the real [`crate::ui_schema`] types).
 //!
 //! The preview interpreter in the app crate renders the design
@@ -167,7 +167,7 @@ impl PreviewState {
     }
 }
 
-/// Preview viewport size presets (Erin's paste, verbatim
+/// Preview viewport size presets (the reference paste, verbatim
 /// sizes). `Fluid` fills the designer pane; the fixed presets
 /// render the form at exactly that size, centred in the pane
 /// and scrollable when the pane is smaller.
@@ -414,7 +414,7 @@ mod tests {
         });
         state.apply(PreviewEvent::TextChanged {
             id: "name".into(),
-            value: "Erin".into(),
+            value: "Blair".into(),
         });
         state.apply(PreviewEvent::FloatChanged {
             id: "volume".into(),
@@ -429,7 +429,7 @@ mod tests {
             handler: Some("OkClicked".into()),
         });
         assert!(!state.bool_or("agree", true));
-        assert_eq!(state.text_or_empty("name"), "Erin");
+        assert_eq!(state.text_or_empty("name"), "Blair");
         assert_eq!(state.float_or("volume", 0.0), 75.0);
         assert_eq!(state.selected_or("choice", None), Some(0));
         assert!(summary.contains("pressed ×1"), "{summary}");

@@ -1,5 +1,5 @@
 //! Project setup support for the New Project wizard and Import
-//! Project (menu round, Joel 2026-12-13): real toolchain
+//! Project (menu round, 2026-12-13): real toolchain
 //! detection, import inspection, and the editor find matcher.
 //! No GUI dependencies; detection runs the actual commands and
 //! reports what they actually said — never a guessed version.

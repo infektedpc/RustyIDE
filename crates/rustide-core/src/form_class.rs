@@ -1,4 +1,4 @@
-//! `.form` / `.class` pairing (Erin, 2026-12-17, Gambas
+//! `.form` / `.class` pairing (2026-12-17, Gambas
 //! shape): `forms/FMain.form.json` presents as `FMain.form`
 //! (designer pane); its handler Rust file presents as
 //! `FMain.class` (code pane). New projects put handlers in

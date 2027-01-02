@@ -90,7 +90,7 @@ pub fn canvas_to_form(t: CanvasTransform, px: f32, py: f32) -> (f32, f32) {
 /// was fed straight into the canvas-relative mapping, which never
 /// subtracts the bounds origin. A drag then jumped by
 /// `bounds.x / scale` right and `bounds.y / scale` down on the
-/// first move — hundreds of form units at Joel's layout
+/// first move — hundreds of form units at the reference layout
 /// (bounds.x ~250–300px, scale ~0.8–1.0) — while press/select/place
 /// were correct, because they go through `position_in()`. The two
 /// coordinate spaces must never be mixed silently: press uses
@@ -333,7 +333,7 @@ pub fn context_menu_row_at(
 /// guarantee.
 pub const SIDE_LEFT_WIDTH: f32 = 230.0;
 /// Right pane (Toolbox|Properties|Links) width. Widened
-/// 260 -> 380 (Joel, 2026-12-23: "the toolbox needs
+/// 260 -> 380 (2026-12-23: "the toolbox needs
 /// widening", clarified: so the tooltip/status
 /// description fits on ONE line with no glitchy
 /// wrap/resize). The longest supported tooltip is 58
@@ -341,7 +341,7 @@ pub const SIDE_LEFT_WIDTH: f32 = 230.0;
 /// URL property)"); at 12px in the status strip that
 /// needs ~350px, which 260 never had — it wrapped to
 /// two lines and the grid below jumped. Icon-only grid
-/// stays icon-only (Erin/Hootie spec); cells just get
+/// stays icon-only (the design spec); cells just get
 /// bigger, and Properties fields stop truncating too.
 pub const SIDE_RIGHT_WIDTH: f32 = 380.0;
 
@@ -462,7 +462,7 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> String {
 }
 
 /// Smallest size a resize drag can shrink a control to, in
-/// form units (the Mockup Maker's minima — Erin's reference
+/// form units (the Mockup Maker's minima — the reference
 /// for designer interaction, 2026-12-13). A control typed
 /// smaller in Properties keeps its size until a resize drag
 /// touches that axis; the drag never inverts or zeroes it.
@@ -1268,7 +1268,7 @@ mod tests {
 
     #[test]
     fn truncate_middle_keeps_short_paths_and_ellipsises_long_ones() {
-        let short = "/home/joel/project/src/main.rs";
+        let short = "/home/user/project/src/main.rs";
         assert_eq!(truncate_middle(short, 48), short);
         let long = "/home/infektedpc/workspace/rustide/examples/hello-world/src/main.rs";
         let t = truncate_middle(long, 48);
@@ -1414,7 +1414,7 @@ mod tests {
         assert!((c - 414.0).abs() < 0.01, "centre at 1024 is {c}");
         let (l2, _c2, r2) = middle_row_widths(1000.0, SIDE_LEFT_WIDTH, SIDE_RIGHT_WIDTH);
         assert!((l2 - 230.0).abs() < 0.01 && (r2 - 380.0).abs() < 0.01);
-        // Toolbox widening (Joel, 2026-12-23): status
+        // Toolbox widening (2026-12-23): status
         // strip inner width (pane - 16 padding - 12 strip
         // padding) must hold the longest 58-char tooltip
         // on one 12px line (~6px/char), and icon cells

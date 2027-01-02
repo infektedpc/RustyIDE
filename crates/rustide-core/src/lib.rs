@@ -2,6 +2,23 @@
 //! event-stub code generation, TODO/FIXME task scanning, breakpoints
 //! and process-output streaming. No GUI dependencies: everything here
 //! is unit-testable headlessly.
+//!
+//! How the modules link to the UI in the `rustide` app crate:
+//! `form`/`layout`/`toolkit`/`theme`/`identity` back the form
+//! designer canvas, Toolbox, Properties pane and palette;
+//! `codegen`/`ast_inject`/`ui_schema`/`form_class`/`links` turn
+//! designer edits into generated Rust and event-handler stubs;
+//! `project`/`scaffold`/`setup`/`package`/`platform` back the
+//! New Project wizard, Explorer and packaging actions;
+//! `highlight`/`outline`/`search`/`bookmarks`/`tasks`/
+//! `breakpoints` feed the editor, Outline and bottom tabs;
+//! `run`/`console`/`profile`/`git`/`db` back Run/Stop, the
+//! Terminal, Profile, Git and Database panels; `settings`/
+//! `i18n` persist preferences and translations; `ai`/`mcp`/
+//! `icon` serve the AI panel, the `--mcp` server mode and the
+//! icon editor; `tok`/`tok_font`/`tok_ttf`/`flex_preview`/
+//! `helpers`/`explorer`/`history` support the Tok target, the
+//! identity font, the Flex preview and designer undo/redo.
 
 pub mod ai;
 pub mod ast_inject;

@@ -1,4 +1,4 @@
-//! Cross-platform stage 1 (Erin, 2026-12-17: keep
+//! Cross-platform stage 1 (2026-12-17: keep
 //! trucking): the OS-specific seams in one place —
 //! opening URLs, home/config directories, executable
 //! suffix — so Linux, macOS and Windows each get their
@@ -165,32 +165,32 @@ mod tests {
     #[test]
     fn config_dir_per_os() {
         let env = |key: &str| match key {
-            "HOME" => Some("/home/erin".to_string()),
-            "APPDATA" => Some("C:\\Users\\erin\\AppData\\Roaming".to_string()),
+            "HOME" => Some("/home/user".to_string()),
+            "APPDATA" => Some("C:\\Users\\user\\AppData\\Roaming".to_string()),
             _ => None,
         };
         assert_eq!(
             config_dir_for(Os::Linux, "rustide", &env),
-            Some(PathBuf::from("/home/erin/.config/rustide"))
+            Some(PathBuf::from("/home/user/.config/rustide"))
         );
         let xdg = |key: &str| match key {
-            "XDG_CONFIG_HOME" => Some("/home/erin/.cfg".to_string()),
-            "HOME" => Some("/home/erin".to_string()),
+            "XDG_CONFIG_HOME" => Some("/home/user/.cfg".to_string()),
+            "HOME" => Some("/home/user".to_string()),
             _ => None,
         };
         assert_eq!(
             config_dir_for(Os::Linux, "rustide", &xdg),
-            Some(PathBuf::from("/home/erin/.cfg/rustide"))
+            Some(PathBuf::from("/home/user/.cfg/rustide"))
         );
         assert_eq!(
             config_dir_for(Os::MacOs, "rustide", &env),
             Some(PathBuf::from(
-                "/home/erin/Library/Application Support/rustide"
+                "/home/user/Library/Application Support/rustide"
             ))
         );
         assert_eq!(
             config_dir_for(Os::Windows, "rustide", &env),
-            Some(PathBuf::from("C:\\Users\\erin\\AppData\\Roaming").join("rustide"))
+            Some(PathBuf::from("C:\\Users\\user\\AppData\\Roaming").join("rustide"))
         );
         assert_eq!(config_dir_for(Os::Linux, "rustide", &|_| None), None);
     }

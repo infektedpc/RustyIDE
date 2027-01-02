@@ -1,16 +1,16 @@
 //! RustyIDE: a Gambas-style visual Rust IDE, in the layout
-//! of Joel's interface mockup (2026-12-10), refined by Erin
+//! of the interface mockup (2026-12-10), refined in review
 //! (2026-12-13, 2026-12-15): two windows at launch — the
 //! main window and the designer in its own separate window.
 //! There is no docked designer and no redock/pop-in option
-//! (Erin, 2026-12-15, superseding the 2026-12-13 docked
+//! (2026-12-15, superseding the 2026-12-13 docked
 //! launch): closing the designer window leaves the IDE
 //! running, and the Designer header button / Design rail
 //! icon / View > Open Designer relaunches it (or raises it
 //! if already open).
 //!
 //! * main window — header bar with RustyIDE + menu buttons
-//!   (no code tabs there — Erin, 2026-12-15), left icon
+//!   (no code tabs there — 2026-12-15), left icon
 //!   rail, Explorer tree + Outline beside the coding
 //!   window, whose top strip carries the code file tabs
 //!   (breadcrumb small at its end) above the editor;
@@ -18,13 +18,13 @@
 //!   Debug | Profile | Translations | Search | Bookmarks
 //!   panel and status bar below. Tabs everywhere are only
 //!   as wide as their text + icon (+ close × where present)
-//!   and never stretch to fill their bar (Erin, 2026-12-15);
+//!   and never stretch to fill their bar (2026-12-15);
 //!   leftover bar space stays empty and "+" sits immediately
 //!   after the last tab.
 //! * designer window — client-decorated (libcosmic
 //!   multi-window): the form tabs + "+" live in its title
 //!   bar row itself, same row as the "Designer" heading and
-//!   the window controls (Erin, 2026-12-13); Toolbox left,
+//!   the window controls (2026-12-13); Toolbox left,
 //!   canvas centre, Properties right. Closing it never
 //!   quits the IDE and never docks it; relaunching reopens
 //!   it with the same form/state.
@@ -33,6 +33,17 @@
 //! verified by build / test / clippy / fmt plus the headless core
 //! tests. Every visible control is wired to a real action (see the
 //! audit in README.md); nothing is a decorative button.
+//!
+//! Code structure: `App` holds all window state, `Message` is
+//! every event the UI can raise (menu/rail/tab clicks, editor
+//! and designer gestures, worker completions), `update` is the
+//! single state-transition function for those messages, `view`
+//! renders the main window from state, `dialog` renders the
+//! modal overlay when one is open, and `subscription` wires
+//! keyboard/window events plus worker wake-ups into messages.
+//! Background work (cargo runs, LSP/DAP clients, packaging)
+//! runs on threads and reports back as messages; pure logic
+//! is delegated to the `rustide-core` crate.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -128,7 +139,7 @@ use crate::flex::{
 use crate::lsp::{CompletionItem, LspDiagnostic, LspEvent, LspLocation, LspStatus};
 
 // Colours come from the selected theme's palette
-// (`rustide_core::theme`): Pluto Dark is Joel's exact palette
+// (`rustide_core::theme`): Pluto Dark is the exact palette
 // (#2E2E2E canvas, #3E88FF accent, #A1C0EB glow trail,
 // #CF7DFF highlight, #232323 status bar) and the current
 // look; the other themes redefine every role.
@@ -144,7 +155,7 @@ const REPLACE_INPUT_ID: &str = "replace-input";
 /// Widget id of the Search tab's query input (Ctrl+Shift+F).
 const SEARCH_INPUT_ID: &str = "search-input";
 /// Widget id of the All Tools search box, so opening the
-/// window focuses it ready to type (Erin, 2026-12-16).
+/// window focuses it ready to type (2026-12-16).
 const ALL_TOOLS_SEARCH_ID: &str = "all-tools-search";
 /// Widget id of the Rename dialog's name input.
 const RENAME_INPUT_ID: &str = "rename-input";
@@ -228,7 +239,7 @@ fn nowrap_text<'a>(
 /// Project Properties, Help reader, New Project wizard). libcosmic's vertical scrollbar floats
 /// over the content's right edge (8px default, no layout
 /// space), so a plain 4px column padding left the Settings
-/// toggle switches' right edge clipped under it (Erin photo,
+/// toggle switches' right edge clipped under it (reference photo,
 /// 2026-12-15). 16px clears the scrollbar with an 8px gap;
 /// the same inset keeps sliders, text inputs and Fill
 /// buttons off the edge too. Dialog action buttons (Close /
@@ -372,7 +383,7 @@ fn wireframe_tag(name: &str, max_px: f32) -> Option<String> {
     Some(truncate_ellipsis(name, fits as usize))
 }
 
-// Gambas-look designer rendering (Erin, 2026-12-16:
+// Gambas-look designer rendering (2026-12-16:
 // "then do gambas look controls"): classic native-style
 // widgets in the Pluto palette — raised buttons, sunken
 // entries, etched frames, compound mini-buttons. Purely
@@ -446,7 +457,7 @@ fn canvas_bevel(
     );
 }
 
-/// Raised push-button face (Joel, 2026-12-23: "buttons
+/// Raised push-button face (2026-12-23: "buttons
 /// should look like buttons"): drop shadow, gloss band
 /// across the top half, shade along the bottom, then the
 /// two-step bevel. Designer-only mock paint — the
@@ -600,7 +611,7 @@ fn canvas_mock_rows(
 /// Whether the wireframe name chip paints for a control.
 /// Short face-labelled controls (a 36px Button, CheckBox,
 /// Combo…) skip the chip unless selected: the chip used
-/// to cover the very face Joel wants recognisable, and
+/// to cover the very face that must stay recognisable, and
 /// the caption already names it. Taller controls and
 /// containers keep the chip (bottom-left).
 fn wireframe_chip_visible(kind: ControlKind, h: f32, selected: bool) -> bool {
@@ -841,7 +852,7 @@ fn palette_srgba(hex: &str) -> cosmic::cosmic_theme::palette::Srgba {
 }
 
 /// The libcosmic theme for a Settings theme choice. Every
-/// theme — Pluto Dark included (Stage 4, Erin 2026-12-13:
+/// theme — Pluto Dark included (Stage 4, 2026-12-13:
 /// the header/window chrome must be Pluto too, not libcosmic
 /// stock dark) — is a real custom theme built from the
 /// palette (background / containers / accent / text tint),
@@ -884,13 +895,13 @@ fn cosmic_theme_for_font(theme: ThemeId, choice: FontChoice) -> cosmic::Theme {
     builder.secondary_container_bg = Some(palette_srgba(palette.surface_alt));
     let mut built = builder.build();
     if choice == FontChoice::TokMono {
-        // Our font everywhere (Erin, 2026-12-16):
+        // Our font everywhere (2026-12-16):
         // theme interface + mono fonts both Tok Mono,
         // so every libcosmic widget follows.
         built.font = cosmic::cosmic_theme::FontConfig::new("Tok Mono");
         built.mono_font = cosmic::cosmic_theme::FontConfig::new("Tok Mono");
     }
-    // Corner roundness (Erin, 2026-12-17: step away from
+    // Corner roundness (2026-12-17: step away from
     // the pill/capsule look): libcosmic defaults are
     // capsule (radius_xl 160, radius_m 16); ours are
     // xs 2 / s 4 / m 4 / l 6 / xl 4, so standard buttons,
@@ -947,7 +958,7 @@ pub enum DesignerActive {
     Flex,
 }
 
-/// One typed tab in the single window (Erin, 2026-12-17,
+/// One typed tab in the single window (2026-12-17,
 /// Gambas shape): `.form` designer pane, `.class` code pane,
 /// plain file, Flex. Toolbox+Properties show only for
 /// Form/Flex; code/file tabs get the full width.
@@ -965,14 +976,14 @@ impl WorkspaceTab {
     }
     /// The designer right pane (Toolbox|Properties tabs)
     /// shows only on designer tabs; a `.class`/file tab is
-    /// full-width code with no right pane (Erin,
+    /// full-width code with no right pane (
     /// 2026-12-17: "under code the toolbox goes away").
     pub fn toolbox_visible(&self) -> bool {
         self.is_designer()
     }
 }
 
-/// Which tab the designer right pane shows (Erin,
+/// Which tab the designer right pane shows (
 /// 2026-12-17, Gambas photo): Toolbox and Properties live
 /// in the SAME pane, tabs on the right side only — canvas
 /// centre, nothing designer-related on the left of it.
@@ -995,7 +1006,7 @@ impl RightPaneTab {
     }
 }
 
-/// What the designer "+" menu creates (Erin, 2026-12-13):
+/// What the designer "+" menu creates (2026-12-13):
 /// another window form or a dialog form. The form model has
 /// no kind field — a dialog is name + smaller size only, no
 /// schema change.
@@ -1024,7 +1035,7 @@ impl NewFormKind {
     }
 }
 
-/// What the code-tab "+" menu creates (Erin, 2026-12-13): a
+/// What the code-tab "+" menu creates (2026-12-13): a
 /// Rust file or a plain text file, `untitled.rs` /
 /// `untitled.txt`, first unnumbered then 2, 3, …
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1084,10 +1095,10 @@ pub enum Sidebar {
     Database,
     /// Icon editor (backlog round 9): pixel canvas + tools,
     /// export set for the package builder, AI generation with
-    /// Joel's own API key. Whole centre, like Git/Database —
+    /// the user's own API key. Whole centre, like Git/Database —
     /// the canvas needs the width.
     Icon,
-    /// AI coding assistant (Joel: "add in a hook to ai to
+    /// AI coding assistant ("add in a hook to ai to
     /// help with coding", MCP-compatible both ways): chat
     /// with visible context, proposed-edit diffs, MCP client
     /// connectors. Whole centre, like Git/Database/Icon.
@@ -1949,6 +1960,10 @@ fn valid_form_stem(stem: &str) -> bool {
         && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Every event the UI can raise: header/rail/tab actions,
+/// editor and designer gestures, dialog input, and
+/// completions from background workers. `App::update` is the
+/// only consumer, which keeps state changes in one place.
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // legacy window messages kept reusable
 pub enum Message {
@@ -2049,7 +2064,7 @@ pub enum Message {
     /// Gutter click (1-based line): jump the cursor to
     /// the line. Breakpoint/bookmark toggles are F9 /
     /// Ctrl+F2 and Code > Toggle Bookmark — the
-    /// circles column is gone (Erin, 2026-12-15).
+    /// circles column is gone (2026-12-15).
     GutterJump(usize),
     LspDefinition,
     LspHover,
@@ -2067,14 +2082,14 @@ pub enum Message {
     ViewZoomOut,
     ViewZoomReset,
     ViewToggleMaximize,
-    // Help menu (Joel, 2026-12-15): offline key-points
+    // Help menu (2026-12-15): offline key-points
     // reader, online full help, About.
     HelpOpen,
     HelpOnlineOpen,
     AboutOpen,
     HelpClose,
     HelpQueryChanged(String),
-    /// Run/Stop single toggle button (Joel): idle -> run,
+    /// Run/Stop single toggle button : idle -> run,
     /// running/debugging/profiling -> stop. F5 same path.
     RunStopToggle,
     Build,
@@ -2165,11 +2180,11 @@ pub enum Message {
     ProjectEnvAdd,
     ProjectEnvRemove(usize),
     ProjectStartupFormSelected(Option<String>),
-    /// GUI toolkit picker (Erin, 2026-12-16): GTK/Qt/COSMIC
+    /// GUI toolkit picker (2026-12-16): GTK/Qt/COSMIC
     /// for the designer form + Toolbox filtering.
     ProjectToolkitSelected(Toolkit),
     BottomTabSelected(BottomTab),
-    // Designer window (Erin, 2026-12-15): separate window
+    // Designer window (2026-12-15): separate window
     // at launch, no dock/redock. `OpenDesigner` is the
     // header Designer button / Design rail icon / View >
     // Open Designer: it relaunches the designer window if
@@ -2180,7 +2195,7 @@ pub enum Message {
     DesignerWindowClosed(window::Id),
     /// Designer title-bar tab pick (form tab or Flex tab).
     DesignerTabSelected(DesignerActive),
-    /// Title-bar tab overflow arrows (Firefox-style, Erin
+    /// Title-bar tab overflow arrows (Firefox-style,
     /// 2026-12-15): scroll the tab row by this many tabs.
     /// No scrollbar in either title bar.
     MainTabScroll(i32),
@@ -2193,7 +2208,7 @@ pub enum Message {
     /// menu item); closes the menu.
     DesignerNewForm(NewFormKind),
     /// Designer title bar controls (client-decorated window,
-    /// Erin 2026-12-13): drag moves the window,
+    /// 2026-12-13): drag moves the window,
     /// maximise/minimise act on it, close closes the designer
     /// window — never docks, never quits the IDE; it can be
     /// relaunched from the main window (2026-12-15).
@@ -2201,7 +2216,7 @@ pub enum Message {
     DesignerWindowToggleMaximize,
     DesignerWindowMinimize,
     DesignerWindowCloseRequested,
-    // All Tools window (Erin, 2026-12-16): the big
+    // All Tools window (2026-12-16): the big
     // scrollable every-control window behind the side
     // Toolbox's "All Tools…" button. Separate window like
     // the designer: relaunch/raise, never duplicates,
@@ -2209,7 +2224,7 @@ pub enum Message {
     // placement in the designer and closes this window.
     OpenAllTools,
     /// Switch the designer right pane's Toolbox|Properties
-    /// tab (Erin, 2026-12-17).
+    /// tab (2026-12-17).
     RightPaneTabSelected(RightPaneTab),
     /// Links tab handler row: jump to the handler in
     /// `.class`, creating its stub first when unlinked.
@@ -2463,12 +2478,12 @@ pub enum Message {
     // Designer.
     ToolboxSelected(ControlKind),
     /// Pointer entered/left a toolbox icon: the status
-    /// line names the hovered tool (icon-only grid, Erin
+    /// line names the hovered tool (icon-only grid,
     /// 2026-12-17 — tooltip + status, never icon alone).
     ToolboxHovered(Option<ControlKind>),
     /// Press on a toolbox icon: begin a real drag —
     /// drag onto the canvas and release to drop the
-    /// control there (Joel, 2026-12-23). Releasing over
+    /// control there (2026-12-23). Releasing over
     /// the toolbox instead is the plain click-arm.
     ToolboxDragBegin(ControlKind),
     /// Release over the toolbox cell: drag ended where
@@ -2671,7 +2686,7 @@ pub enum Message {
     /// Image Browse: xdg-portal chooser, same pattern as
     /// the icon editor's Browse.
     PropImageBrowse,
-    /// Helpers (Erin, 2026-12-17): URL open-test, path
+    /// Helpers (2026-12-17): URL open-test, path
     /// browse for FileChooser/FileView/DirView, and the
     /// rename-to-code helper (preview in Properties,
     /// apply whole-word, undo reverses).
@@ -4907,7 +4922,7 @@ fn paint_form_control(
     // No name tag here: the wireframe overlay pass in
     // `draw_form_canvas` draws every visible control's
     // outline + name chip on top of all control paint
-    // (Joel, 2026-12-23), so containers cannot cover a
+    // (2026-12-23), so containers cannot cover a
     // child's tag and vice versa.
 }
 
@@ -5399,7 +5414,7 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
         // Directional resize cursors over the selected
         // control's handles (libcosmic/iced supports them:
         // ew/ns/nesw/nwse); Move over a control (drag moves
-        // it — never not-allowed, Erin 2026-12-15);
+        // it — never not-allowed, 2026-12-15);
         // crosshair on empty canvas / while placing.
         if self.pending.is_none() {
             if let Some(pos) = cursor.position_in(bounds) {
@@ -5433,7 +5448,7 @@ impl Program<Message, cosmic::Theme, cosmic::Renderer> for FormCanvasData {
 /// the pinned wgpu geometry `paste` extends meshes and text
 /// unclipped, so after un-maximising the dot grid and title
 /// strip painted over Properties and the bottom rows
-/// (Erin photo, 2026-12-15). `t` is the zoom/pan transform;
+/// (reference photo, 2026-12-15). `t` is the zoom/pan transform;
 /// title strip, grid and guides stay glued to the form when
 /// it extends past the canvas at zoom > Fit, but never
 /// paint outside the bounds.
@@ -5458,7 +5473,7 @@ fn draw_form_canvas(
         );
     }
     // Form background from the theme palette (Pluto Dark:
-    // Joel's #2E2E2E base; Pluto Light: near-white with
+    // the Pluto #2E2E2E base; Pluto Light: near-white with
     // dark grid/name tags, never white-on-off-white).
     frame.fill(
         &Path::rectangle(Point::new(fx, fy), Size::new(fw, fh)),
@@ -5618,7 +5633,7 @@ fn draw_form_canvas(
             },
         );
     }
-    // Wireframe overlay (Joel, 2026-12-23, Gambas
+    // Wireframe overlay (2026-12-23, Gambas
     // screenshot): EVERY visible control/container gets
     // a visible outline + name chip, designer-only
     // chrome painted over all control paint so an
@@ -6041,7 +6056,7 @@ fn draw_form_canvas(
             }
         }
     }
-    // Toolbox drag ghost (Joel, 2026-12-23): default-size
+    // Toolbox drag ghost (2026-12-23): default-size
     // accent outline + label following the cursor while a
     // toolbox kind is dragged over the canvas; release
     // drops it with its top-left at the cursor.
@@ -6054,7 +6069,7 @@ fn draw_form_canvas(
             // Lifted look: offset shadow, stronger fill,
             // thick accent outline, label chip — the
             // ghost has to read at a glance while moving
-            // (Joel's eyesight rule, 2026-12-24).
+            // (the accessibility rule, 2026-12-24).
             canvas_fill_rect(
                 frame,
                 x + 4.0,
@@ -6510,29 +6525,32 @@ impl PartialEq for WakeEvents {
 }
 impl Eq for WakeEvents {}
 
+/// Whole-window state: open project and tabs, editor and
+/// designer state, bottom-panel state, dialog flags, and the
+/// worker channels whose events arrive as `Message`s.
 pub struct App {
     core: Core,
     wake: Wake,
     project: Option<Project>,
     tree: Vec<PathBuf>,
     bottom_tab: BottomTab,
-    // Designer window (Erin, 2026-12-15): its own separate
+    // Designer window (2026-12-15): its own separate
     // window from launch; `None` only after the user closes
     // it, until relaunched from the main window. Closing it
     // never quits the IDE and never docks it.
     designer_window: Option<window::Id>,
     designer_focused: bool,
-    // All Tools window (Erin, 2026-12-16): `None` while
+    // All Tools window (2026-12-16): `None` while
     // closed; the search text lives here so the filter
     // survives view rebuilds (cleared on fresh open/close).
     all_tools_window: Option<window::Id>,
     all_tools_search: String,
     /// All Tools "Show unsupported" toggle (default off:
-    /// just the project toolkit's tools, Erin 2026-12-16).
+    /// just the project toolkit's tools, 2026-12-16).
     all_tools_show_unsupported: bool,
     designer_form_tabs: Vec<PathBuf>,
     active_tab: WorkspaceTab,
-    /// Designer right-pane tab (Toolbox|Properties, Erin
+    /// Designer right-pane tab (Toolbox|Properties,
     /// 2026-12-17). Selection never changes it; F4/F6 and
     /// the tab buttons do.
     right_pane_tab: RightPaneTab,
@@ -6542,7 +6560,7 @@ pub struct App {
     /// dialog form) is open. One bool, whichever host shows
     /// the designer title bar's tab bar.
     designer_add_menu_open: bool,
-    /// Title-bar tab overflow (Erin, 2026-12-15): first
+    /// Title-bar tab overflow (2026-12-15): first
     /// visible tab index in each window's tab row, and the
     /// last known window widths (resize events) the fit
     /// estimate budgets against. Arrows scroll by one tab;
@@ -6865,7 +6883,7 @@ pub struct App {
     settings_overwrite_armed: bool,
     /// Last save result shown inside the dialog.
     settings_notice: Option<String>,
-    /// Window state (Erin, 2026-12-17): saved geometry
+    /// Window state (2026-12-17): saved geometry
     /// restored once on the main window's Opened event;
     /// resize/move/maximize changes mark it dirty and
     /// Poll persists after a quiet 600 ms (never a file
@@ -6982,7 +7000,7 @@ pub struct App {
     explorer_delete_confirm: Option<PathBuf>,
     /// Project Properties dialog draft; `Some` = open.
     project_dialog: Option<ProjectDialogState>,
-    /// Help dialog (Joel, 2026-12-15): `Some` = open,
+    /// Help dialog (2026-12-15): `Some` = open,
     /// key-points reader or About. Offline reader carries
     /// key points only; full help is online.
     help_dialog: Option<crate::help::HelpDialog>,
@@ -8000,7 +8018,7 @@ impl App {
     }
 
     /// Restore saved window state on the main window's
-    /// first Opened event (Erin, 2026-12-17): maximized
+    /// first Opened event (2026-12-17): maximized
     /// first time / when closed maximized; otherwise the
     /// remembered size + position. Position is
     /// best-effort: Wayland compositors ignore client
@@ -8920,7 +8938,7 @@ impl App {
     }
 
     /// Show the labelled sample login form. Only the source
-    /// when no project `.form.ron` exists (or Erin peeks);
+    /// when no project `.form.ron` exists (or a preview is requested);
     /// edits stay in memory until saved as a project form.
     fn flex_show_sample(&mut self) {
         self.flex_schema = login_demo_schema();
@@ -9917,7 +9935,7 @@ impl App {
     /// the main pane. Those panels replace the middle row and
     /// bottom panel; the code pane returns when the panel is
     /// collapsed from the rail. The designer is never in the
-    /// main window (Erin, 2026-12-15) — it has its own window.
+    /// main window (2026-12-15) — it has its own window.
     fn whole_centre_active(&self) -> bool {
         self.sidebar != Sidebar::Explorer && !self.explorer_collapsed
     }
@@ -10071,7 +10089,7 @@ impl App {
         }
     }
 
-    /// Tab fit budgets (Erin, 2026-12-15): estimated room
+    /// Tab fit budgets (2026-12-15): estimated room
     /// for the tab pill row. Designer: its title-bar width
     /// minus fixed header neighbours. Main code tabs: the
     /// strip across the coding window — window width minus
@@ -10132,7 +10150,7 @@ impl App {
     }
 
     /// Settings for the designer window: client-decorated
-    /// (`decorations: false`, Erin 2026-12-13) so our
+    /// (`decorations: false`, 2026-12-13) so our
     /// `widget::header_bar()` IS its title bar — "Designer" +
     /// form tabs + "+" in the title bar row itself, window
     /// controls appended by the header bar. Big enough for
@@ -10140,7 +10158,7 @@ impl App {
     /// `exit_on_close_request` is false: closing the designer
     /// must never quit the IDE (the main window keeps the
     /// default, which exits on close); it can be relaunched
-    /// from the main window (Erin, 2026-12-15).
+    /// from the main window (2026-12-15).
     #[allow(dead_code)] // reusable if windows return; one-window since 2026-12-17
     fn designer_window_settings() -> window::Settings {
         window::Settings {
@@ -10153,14 +10171,14 @@ impl App {
     }
 
     /// Open the designer window, or raise it if it is already
-    /// open (Erin, 2026-12-15): separate window at launch, no
+    /// open (2026-12-15): separate window at launch, no
     /// dock/redock, no duplicate designer windows. The id is
     /// set once, here, synchronously — `DesignerWindowOpened`
     /// only confirms it and sets the title. Relaunching after
     /// an accidental close reopens with the same form/state,
     /// which lives in `self`, not in the window.
     fn ensure_designer_window(&mut self) -> Task<Message> {
-        // One window (Erin, 2026-12-17): Designer button
+        // One window (2026-12-17): Designer button
         // opens/raises the .form tab; no separate window.
         self.designer_add_menu_open = false;
         self.open_designer_tab();
@@ -10193,7 +10211,7 @@ impl App {
     }
 
     /// Open the All Tools window, or raise it if already
-    /// open (Erin, 2026-12-16) — same no-duplicates rule as
+    /// open (2026-12-16) — same no-duplicates rule as
     /// the designer. A fresh open clears the search so the
     /// full grouped list shows; raising keeps the filter
     /// the user was typing. The search box takes focus.
@@ -10217,7 +10235,7 @@ impl App {
     }
 
     /// The designer form's toolkit, automatic from the
-    /// project (Erin, 2026-12-16, Gambas-style): a GTK
+    /// project (2026-12-16, Gambas-style): a GTK
     /// project's form is a GTK form, Qt project's is Qt,
     /// everything else COSMIC. No project = COSMIC sample.
     /// Derived live, so switching toolkit in Project
@@ -11257,7 +11275,7 @@ impl App {
         }
         match project_config::save_project_config(&root, &config) {
             Ok(()) => {
-                // GUI toolkit switch (Erin, 2026-12-16):
+                // GUI toolkit switch (2026-12-16):
                 // applies immediately — designer badge,
                 // Toolbox/All Tools filter and Generate/Run
                 // all derive from project kind live. Honest
@@ -11420,7 +11438,7 @@ impl App {
         modifiers: keyboard::Modifiers,
     ) -> Task<Message> {
         // Designer shortcuts fire only in the designer
-        // window (separate window, Erin 2026-12-15), routed
+        // window (separate window, 2026-12-15), routed
         // by window id — typing in the main window can never
         // delete a control or undo a form edit.
         let _ = id;
@@ -11437,7 +11455,7 @@ impl App {
             || self.explorer_delete_confirm.is_some()
             || self.help_dialog.is_some();
         match key {
-            // All Tools window (Erin, 2026-12-16): Esc
+            // All Tools window (2026-12-16): Esc
             // closes it, wherever focus sits inside it.
             // Only Ignored events reach here, so Esc while
             // typing in its search box still lands here
@@ -11446,7 +11464,7 @@ impl App {
                 return self.update(Message::AllToolsCloseRequested);
             }
             // Designer shortcuts: F4 Properties tab, F6
-            // Toolbox tab of the right pane (Erin,
+            // Toolbox tab of the right pane (
             // 2026-12-17 — switch tabs, never hide the pane
             // from under the user), F12 form <-> code.
             keyboard::Key::Named(keyboard::key::Named::F4) if in_designer => {
@@ -11497,7 +11515,7 @@ impl App {
                     Message::BookmarkNext
                 });
             }
-            // F5 toggles Run/Stop like the button (Joel),
+            // F5 toggles Run/Stop like the button ,
             // except paused at a breakpoint, where F5 is
             // Continue (debugger convention, kept).
             keyboard::Key::Named(keyboard::key::Named::F5) => {
@@ -14557,7 +14575,7 @@ impl App {
         self.open_stub(stub, fn_name);
     }
 
-    /// Rename helper apply/undo (Erin, 2026-12-17):
+    /// Rename helper apply/undo (2026-12-17):
     /// rewrite handler names in the `.class` file (and
     /// `src/main.rs` for old projects), whole-word only,
     /// editor buffer winning when open. Preview was shown
@@ -14969,7 +14987,7 @@ impl App {
                 self.project.is_some(),
             ),
             menu::Item::Divider,
-            // Settings also on the rail gear (Joel,
+            // Settings also on the rail gear (
             // 2026-12-15: "settings either under file or
             // under help" — File, conventional, near Quit).
             entry("Settings…", MenuAction::Settings, true),
@@ -15019,7 +15037,7 @@ impl App {
             entry("Next Bookmark (F2)", MenuAction::NextBookmark, editor),
         ];
 
-        // Code menu (Erin, 2026-12-15): the editor actions
+        // Code menu (2026-12-15): the editor actions
         // that used to sit as buttons on the editor status
         // row live in the top menus instead. Same
         // MenuActions/handlers and shortcut labels; enabled
@@ -15067,7 +15085,7 @@ impl App {
             check("Icon Editor", panel(Sidebar::Icon), MenuAction::ViewIcon),
             check("AI Assistant", panel(Sidebar::Ai), MenuAction::ViewAi),
             menu::Item::Divider,
-            // Relaunch/raise, never a dock toggle (Erin,
+            // Relaunch/raise, never a dock toggle (
             // 2026-12-15): always enabled — closed relaunches
             // it, open raises it.
             entry("Open Designer", MenuAction::ViewDesigner, true),
@@ -15141,7 +15159,7 @@ impl App {
             entry("Toggle Maximize", MenuAction::ToggleMaximize, true),
         ];
 
-        // Help menu (Joel, 2026-12-15), last in line:
+        // Help menu (2026-12-15), last in line:
         // offline key points, full help online, About.
         let help_items = vec![
             entry("Help", MenuAction::HelpKeyPoints, true),
@@ -15176,7 +15194,7 @@ impl App {
         self.running.is_some() || self.dap_status.is_active() || self.profile_running
     }
 
-    /// The one Run/Stop toggle button (Joel): idle it reads
+    /// The one Run/Stop toggle button : idle it reads
     /// "▶ Run" and hovers green; while anything runs the same
     /// button is red and reads "■ Stop". No separate Stop
     /// button exists anywhere in the header, rail, or tabs.
@@ -15197,7 +15215,7 @@ impl App {
             }
         };
         // Idle: accent fill (mockup Run), green on hover/press
-        // (Joel). Active: red fill in every state.
+        // . Active: red fill in every state.
         let (idle_bg, idle_text) = (palette.accent, palette.on_accent);
         widget::button::custom(widget::text(label))
             .class(cosmic::theme::Button::Custom {
@@ -15217,7 +15235,7 @@ impl App {
             .into()
     }
 
-    /// Help dialog (Joel, 2026-12-15): offline key-points
+    /// Help dialog (2026-12-15): offline key-points
     /// reader (searchable, scrollable — key points only,
     /// full help is online) or About RustyIDE with credits.
     fn help_dialog_view(&self) -> Element<'_, Message> {
@@ -15486,7 +15504,7 @@ impl App {
                 }
             }),
             hovered: Box::new(move |_focused, _theme| {
-                // Erin state rule: hover is the vibrant
+                // the state rule: hover is the vibrant
                 // colour; active/selected stays softer;
                 // non-active is a greyed outline.
                 let hover_accent = if kind == ProjectKind::TokUi {
@@ -15517,12 +15535,12 @@ impl App {
     }
 
     /// New Project wizard. First screen is Gambas's "Select a
-    /// project" (Erin, 2026-12-13, gambaswiki screenshot):
+    /// project" (2026-12-13, gambaswiki screenshot):
     /// name field at top, 2-column grid of project-type
     /// cards, location row, Create / Cancel bottom-right —
     /// in Pluto colours. Create makes the project straight
     /// away with the current options; "Options…" keeps
-    /// Joel's project-space / toolchain / summary steps
+    /// the project-space / toolchain / summary steps
     /// (git, README, license, toolchain pin, first check),
     /// every choice still changing what Create writes.
     fn wizard_dialog(&self) -> Element<'_, Message> {
@@ -16240,7 +16258,7 @@ impl Application for App {
             app.log("No project open. Use New Project or Open Folder.");
             Task::none()
         };
-        // Two windows at launch (Erin, 2026-12-15): main
+        // Two windows at launch (2026-12-15): main
         // window plus the designer in its own separate
         // window — no docked designer, no redock. The old
         // `open_designer_on_startup` settings field is kept
@@ -16260,6 +16278,9 @@ impl Application for App {
         (app, Task::batch(tasks))
     }
 
+    /// Event sources feeding `update`: keyboard and window
+    /// events, plus wake-ups from background workers (cargo,
+    /// LSP, DAP) so their results render without polling.
     fn subscription(&self) -> Subscription<Self::Message> {
         // Event-driven: worker events wake via Wake; the
         // 100 ms timer is armed only while timer_poll_needed,
@@ -16340,7 +16361,7 @@ impl Application for App {
         // then the single Run/Stop toggle. libcosmic appends
         // window controls after these.
         // Designer relaunches/raises the designer window
-        // (Erin, 2026-12-15 — no redock): pressed (standard)
+        // (2026-12-15 — no redock): pressed (standard)
         // while that window is open, plain text while it is
         // closed, same pressed language as the code tabs.
         let designer_showing = self.active_tab.is_designer();
@@ -16359,7 +16380,7 @@ impl Application for App {
         items
     }
 
-    /// No code tabs in the main title bar (Erin,
+    /// No code tabs in the main title bar (
     /// 2026-12-15, annotated photo): tabs from opening code
     /// live in a strip across the top of the coding window
     /// (`code_tabs_strip`), where the breadcrumb row was.
@@ -16407,6 +16428,10 @@ impl Application for App {
         None
     }
 
+    /// Single state-transition entry point: applies one
+    /// `Message` to `App` state and returns any follow-up
+    /// task (worker spawn, focus change, window action).
+    /// Rendering never mutates state; it reads what this set.
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         // Designer keyboard focus: designer interactions
         // (form tabs, Toolbox, canvas, Properties, flex
@@ -16734,7 +16759,7 @@ impl Application for App {
                 // designer_view) — tracked width only feeds
                 // tab-fit budgets, so a stale/missing Resized
                 // after un-maximise cannot corrupt layout.
-                // Window state (Erin, 2026-12-17): restore
+                // Window state (2026-12-17): restore
                 // once on Opened, remember un-maximized
                 // size/position on Resized/Moved, persist
                 // immediately on close (Poll debounce is
@@ -17501,7 +17526,7 @@ impl Application for App {
                 None => Task::none(),
             },
             Message::RunStopToggle => {
-                // One button, both functions (Joel): red Stop
+                // One button, both functions : red Stop
                 // while anything runs — plain run, debug
                 // session, or profiling — green-hover Run idle.
                 // Paused at a breakpoint, F5 continues (see the
@@ -17901,7 +17926,7 @@ impl Application for App {
             }
             Message::OpenDesigner => {
                 // Header Designer button / Design rail icon /
-                // View > Open Designer (Erin, 2026-12-15):
+                // View > Open Designer (2026-12-15):
                 // relaunch the designer window if closed,
                 // raise it if already open. Never docks,
                 // never duplicates, never closes it.
@@ -18014,7 +18039,7 @@ impl Application for App {
                     None => Task::none(),
                 }
             }
-            // All Tools window (Erin, 2026-12-16): open /
+            // All Tools window (2026-12-16): open /
             // raise from the side Toolbox button, live
             // search, pick-to-arm, close. Never duplicates,
             // never quits the IDE.
@@ -18339,7 +18364,7 @@ impl Application for App {
                 Task::none()
             }
             Message::HelpOnlineOpen => {
-                // Full help online (Joel, 2026-12-15): open
+                // Full help online (2026-12-15): open
                 // the wiki in the browser; URL + result are
                 // logged visibly either way.
                 let url = crate::help::ONLINE_HELP_URL;
@@ -21537,8 +21562,13 @@ impl Application for App {
         }
     }
 
+    /// Render the main window from current state: header
+    /// bar, icon rail, Explorer/Outline, tab strip with the
+    /// active editor or designer pane, bottom panel and
+    /// status bar. Pure projection of `App`; user gestures
+    /// come back as `Message`s through `update`.
     fn view(&self) -> Element<'_, Self::Message> {
-        // Main window (Erin, 2026-12-15): Explorer + code
+        // Main window (2026-12-15): Explorer + code
         // beside the rail; the designer is always its own
         // separate window (`view_window`), never docked here
         // and never redocked. Whole-centre panels
@@ -21550,7 +21580,7 @@ impl Application for App {
 
         // --- Icon rail: Files / Source Control / Database /
         // Icon / AI / Design / Run, with the Settings gear
-        // pinned at the bottom (VS Code placement, Joel's
+        // pinned at the bottom (VS Code placement, the requested
         // ask). Real buttons only: search and extensions are
         // not built, so the rail shows no dead icons for
         // them. Icons are bundled SVGs (Pluto's pattern),
@@ -21617,7 +21647,7 @@ impl Application for App {
 
         // --- Code pane: Explorer tree + Outline
         // (collapsible) beside the code tab strip (across
-        // the top of the coding window, Erin 2026-12-15)
+        // the top of the coding window, 2026-12-15)
         // + editor, filling the content area. The designer
         // is in its own window, never here.
         if !self.explorer_collapsed {
@@ -21677,7 +21707,7 @@ impl Application for App {
     /// would render transparent (same trap as rv64-emu-gui's
     /// display window).
     fn view_window(&self, _id: window::Id) -> Element<'_, Self::Message> {
-        // One window (Erin, 2026-12-17): no designer/All
+        // One window (2026-12-17): no designer/All
         // Tools windows are ever spawned.
         widget::text("Unknown window").into()
     }
@@ -21994,7 +22024,7 @@ impl App {
         items.push(widget::text("Arguments").into());
         items.push(
             widget::text_input(
-                "-y @modelcontextprotocol/server-filesystem /home/joel",
+                "-y @modelcontextprotocol/server-filesystem /home/user",
                 self.settings_mcp_args.as_str(),
             )
             .on_input(Message::SettingsMcpArgsChanged)
@@ -22214,7 +22244,7 @@ impl App {
                 .into(),
             );
         }
-        // Paired .form/.class entries (Erin, 2026-12-17):
+        // Paired .form/.class entries (2026-12-17):
         // FMain.form opens designer pane, FMain.class code.
         let form_paths: Vec<PathBuf> = self
             .tree
@@ -22600,7 +22630,7 @@ impl App {
             );
         }
 
-        // GUI toolkit (Erin, 2026-12-16): automatic from
+        // GUI toolkit (2026-12-16): automatic from
         // the project, Gambas-style — the form and Toolbox
         // follow it. Picking another + Save refilters the
         // Toolbox immediately (deps note in the log).
@@ -22796,7 +22826,7 @@ impl App {
     }
 
     // --- Mockup resemblance helpers (Git Manager + interface
-    // mockups, Joel 2026-12-13). The mockups separate regions
+    // mockups, 2026-12-13). The mockups separate regions
     // with panel surfaces, 1px borders, caps section heads,
     // pills/chips and underline tabs; these build those from
     // the active theme palette so every theme follows.
@@ -22845,27 +22875,27 @@ impl App {
     }
 
     /// Bottom-panel tab: label only as wide as its text
-    /// (Erin, 2026-12-15); the selected tab gets a blue
+    /// (2026-12-15); the selected tab gets a blue
     /// (#3E88FF accent) outline around the whole tab — no
-    /// blue line/bar (Erin, 2026-12-15). Unselected tabs
+    /// blue line/bar (2026-12-15). Unselected tabs
     /// carry a transparent outline so nothing jumps.
     fn underline_tab(&self, label: String, active: bool, msg: Message) -> Element<'_, Message> {
         self.bottom_menu_item_inner(label, active, Some(msg), false)
     }
 
     /// Bottom-row menu item, shared by BOTH windows
-    /// (Erin, 2026-12-15): main bottom-panel tabs
+    /// (2026-12-15): main bottom-panel tabs
     /// (Terminal/Tasks/Breakpoints/…) and designer
     /// under-canvas rows (Delete/…/Generate, Z-order,
     /// Grid snap/Undo/Redo/Fit) — compact, squarer
-    /// corners (4px radius, Erin 2026-12-17: no pill/
+    /// corners (4px radius, 2026-12-17: no pill/
     /// capsule look), menu-like, not big round
     /// pills. Active/toggled gets raised fill + blue
     /// outline; `None` message renders disabled
     /// (Undo/Redo with empty history).
     /// Designer-window bottom item: same square menu
     /// style, plus a thin greyed-out outline when
-    /// unselected (Erin mockup, 2026-12-15). Designer
+    /// unselected (reference mockup, 2026-12-15). Designer
     /// window ONLY — the main window bottom row keeps
     /// its existing style (transparent unselected).
     fn designer_menu_item(
@@ -22927,7 +22957,7 @@ impl App {
         .into()
     }
 
-    /// Pill tab (Erin, 2026-12-13): the one tab style for
+    /// Pill tab (2026-12-13): the one tab style for
     /// BOTH tab rows — designer title-bar form tabs and
     /// the code tab strip across the coding window, mockup `.dtabs`/`.tabs`. Selected: raised
     /// `hover` fill (#434343 Pluto — the flat #2E2E2E
@@ -22935,7 +22965,7 @@ impl App {
     /// background-filled selected tab invisible inside the
     /// pill container) + a blue (#3E88FF accent) outline
     /// around the whole tab pill — no blue top line/bar
-    /// (Erin, 2026-12-15). Unselected: transparent, muted
+    /// (2026-12-15). Unselected: transparent, muted
     /// text, no blue outline, `hover` fill and full text
     /// colour on hover.
     /// `trailing` is an optional sibling button inside the
@@ -23015,11 +23045,11 @@ impl App {
     /// "+" add button — the "+" is immediately after the
     /// last tab when all tabs fit, and stays reachable at
     /// the end of the visible row when they overflow.
-    /// Shrink width (Erin, 2026-12-15): the bar hugs its
+    /// Shrink width (2026-12-15): the bar hugs its
     /// tabs and never stretches to fill the title bar;
     /// leftover space stays empty outside it.
     /// `overflow` is Some((can_left, can_right, scroll_msg))
-    /// when tabs no longer fit (Firefox-style, Erin
+    /// when tabs no longer fit (Firefox-style,
     /// 2026-12-15): ‹ › arrows on either side scroll the
     /// row by one tab (disabled, visibly muted, at the
     /// scroll ends), and a gradient fade overlays each edge
@@ -23657,7 +23687,7 @@ impl App {
         .into()
     }
 
-    /// The dedicated Git view (full Git manager round, Joel's
+    /// The dedicated Git view (full Git manager round, the approved
     /// approved mockup): action bar + repo strip on top, tab
     /// body in the middle (Changes = lists left, diff centre,
     /// branches/history/stashes/remotes right), Git Output
@@ -23674,7 +23704,7 @@ impl App {
     /// pixel canvas centre, previews + open/save/export + AI
     /// generation right. Raster only — SVG editing is not this
     /// round, and the view says so. AI generation is an API
-    /// call with Joel's own key (a local image model cannot
+    /// call with the user's own key (a local image model cannot
     /// run on his Haswell box); with no key the Generate area
     /// says exactly what is missing.
     fn icon_editor_view(&self) -> Element<'_, Message> {
@@ -23932,7 +23962,7 @@ impl App {
                 .into(),
         );
         // AI options live in Settings now (gear button) —
-        // one home, as Joel asked. This is a pointer, not a
+        // one home, as requested. This is a pointer, not a
         // second copy of the form.
         right.push(
             widget::button::standard("AI options are in Settings (gear)…")
@@ -24982,7 +25012,7 @@ impl App {
             .into()
     }
 
-    /// The dedicated Git view, rebuilt to Joel's approved
+    /// The dedicated Git view, rebuilt to the approved
     /// mockup (2026-12-13 resemblance round): action bar
     /// (Clone/Fetch/Pull/Push primary/Sync, right-aligned),
     /// repo strip (name, slug, branch pill, ahead/behind
@@ -26505,7 +26535,7 @@ impl App {
     }
 
     /// Code tab strip across the top of the coding window
-    /// (Erin, 2026-12-15, annotated photo — moved out of
+    /// (2026-12-15, annotated photo — moved out of
     /// the main title bar into the old breadcrumb row):
     /// the same pill tabs as the designer title bar — ext
     /// chip, name, dirty dot, selected with a blue outline
@@ -26523,7 +26553,7 @@ impl App {
     /// (Settings toggle), not as its own row. The Explorer
     /// always lists every file too.
     fn code_tabs_strip(&self) -> Element<'_, Message> {
-        // Unified typed tabs (Erin, 2026-12-17): FMain.form,
+        // Unified typed tabs (2026-12-17): FMain.form,
         // FMain.class, Flex, plain files — content-sized,
         // Firefox overflow, blue outline selected (pill_tab).
         let palette = self.palette();
@@ -26712,7 +26742,7 @@ impl App {
     /// line. When the function cannot be derived (file does
     /// not parse, cursor outside any fn), the path alone is
     /// shown, honestly. It no longer gets its own row:
-    /// Erin moved the code tabs into that row (2026-12-15).
+    /// The code tabs moved into that row (2026-12-15).
     fn breadcrumb_label(&self) -> String {
         let mut crumbs: Vec<String> = Vec::new();
         if let Some(path) = &self.editor_path {
@@ -26847,7 +26877,7 @@ impl App {
             // could push the row wider than the centre column after
             // a resize, overlapping the right panel.
             // Button rows centred in the blank space
-            // underneath the canvas (Erin, 2026-12-15),
+            // underneath the canvas (2026-12-15),
             // not left-aligned.
             let locked = self.selected_control().is_some_and(|c| c.locked);
             let lock_label = if locked { "Unlock" } else { "Lock" };
@@ -26998,7 +27028,7 @@ impl App {
         };
         // Content-sized tabs; Firefox-style overflow arrows
         // + edge fade when they no longer fit, no scrollbar
-        // (Erin, 2026-12-15) — same as the main title bar.
+        // (2026-12-15) — same as the main title bar.
         let widths = self.designer_tab_widths();
         let budget = self.designer_tab_budget() - 40.0;
         let overflow = widths.iter().sum::<f32>() > budget;
@@ -27060,7 +27090,7 @@ impl App {
         )
     }
 
-    /// The designer window's title bar (Erin, 2026-12-13;
+    /// The designer window's title bar (2026-12-13;
     /// separate window always, no redock, 2026-12-15): the
     /// window is client-decorated, so this
     /// `widget::header_bar()` IS the title bar — the form
@@ -27075,7 +27105,7 @@ impl App {
     #[allow(dead_code)] // reusable if windows return; one-window since 2026-12-17
     fn designer_header(&self) -> Element<'_, Message> {
         let palette = self.palette();
-        // Toolkit badge (Erin, 2026-12-16): the form's
+        // Toolkit badge (2026-12-16): the form's
         // toolkit is automatic from the project — GTK
         // project, GTK form, GTK tools only.
         let toolkit = self.designer_toolkit();
@@ -27119,7 +27149,7 @@ impl App {
     }
 
     /// Designer body row [canvas centre | right pane]
-    /// (Erin, 2026-12-17, Gambas photo): Toolbox and
+    /// (2026-12-17, Gambas photo): Toolbox and
     /// Properties are tabs in the SAME pane, on the right
     /// side only — nothing designer-related left of the
     /// canvas (Explorer is the main window's, unchanged).
@@ -27308,7 +27338,7 @@ impl App {
         }
         // Third under-canvas row (Grid snap / Undo / Redo /
         // zoom / Fit), centred within the canvas column
-        // like the two rows above it (Erin, 2026-12-15) —
+        // like the two rows above it (2026-12-15) —
         // not centred in the whole window, which the old
         // Fill spacers either side did (count and sync
         // labels of different widths also threw it off).
@@ -27359,7 +27389,7 @@ impl App {
             widget::row(items).spacing(16)
         });
         // Status bar matching the body columns above it
-        // (Erin, 2026-12-17 right-pane shape): group
+        // (2026-12-17 right-pane shape): group
         // centred under the canvas, sync under the right
         // pane, count overlaid at the canvas's left edge
         // so it cannot throw the group's centre off.
@@ -27410,7 +27440,7 @@ impl App {
         // the desktop shows through (same trap as
         // rv64-emu-gui's display window). The header is the
         // title bar itself — no in-content tab row, divider
-        // or second heading under it (Erin, 2026-12-13).
+        // or second heading under it (2026-12-13).
         let mut column_items: Vec<Element<'_, Message>> = vec![body];
         if self.settings.show_status_bar {
             column_items.push(status.into());
@@ -27514,13 +27544,13 @@ impl App {
         .into()
     }
 
-    /// Integrated toolbox (Erin, 2026-12-17: "Damn near
+    /// Integrated toolbox (2026-12-17: "Damn near
     /// use the way gambas looks"): category section
     /// headers, icon-only grid (no text labels —
     /// tooltip = name + description, status line names
     /// the hovered/armed tool), raised icon buttons,
     /// sunken when armed, in the right pane. Pane widened
-    /// to 380px (Joel, 2026-12-23) so the description
+    /// to 380px (2026-12-23) so the description
     /// fits ONE line — tooltip and status are nowrap and
     /// the status strip is fixed-height, so hovering
     /// never wraps or resizes the grid below. Pluto
@@ -27596,7 +27626,7 @@ impl App {
             .into(),
         );
         // Status line: always present, fixed height,
-        // single line (nowrap — Joel, 2026-12-23: no
+        // single line (nowrap — 2026-12-23: no
         // glitchy wrap/resize on hover), names hovered
         // tool, else armed tool, else hint.
         items.push(
@@ -27678,10 +27708,10 @@ impl App {
                         // Raised idle (grey outline), vibrant
                         // accent border on hover, sunken +
                         // softer secondary outline when armed
-                        // (Erin state rule). Mid-drag the cell
+                        // (the state rule). Mid-drag the cell
                         // itself lights accent so the drag is
                         // visible before the cursor reaches
-                        // the canvas ghost (Joel, 2026-12-24:
+                        // the canvas ghost (2026-12-24:
                         // "visual drag and drop isnt visual
                         // anymore, back clicking not drag").
                         let (idle_bg, idle_border, idle_w) = if dragging {
@@ -27825,7 +27855,7 @@ impl App {
         .into()
     }
 
-    /// All Tools window (Erin, 2026-12-16): every control
+    /// All Tools window (2026-12-16): every control
     /// in one big scrollable window, grouped Gambas-style
     /// (Basic / Input / Choice / Containers / Menus &
     /// bars / Non-visual), search at the top filtering
@@ -27839,7 +27869,7 @@ impl App {
     #[allow(dead_code)] // reusable if windows return; one-window since 2026-12-17
     fn all_tools_view(&self) -> Element<'_, Message> {
         let palette = self.palette();
-        // Toolkit-filtered (Erin, 2026-12-16): just the
+        // Toolkit-filtered (2026-12-16): just the
         // project toolkit's tools by default; unsupported
         // kinds only via the toggle, greyed + reason, not
         // placeable. Search applies within the filter.
@@ -27985,7 +28015,7 @@ impl App {
     }
 
     /// The editor gutter: line numbers only, INSIDE the
-    /// coding window (Erin, 2026-12-15: "The line number
+    /// coding window (2026-12-15: "The line number
     /// column can't be inside the coding window or can
     /// it?" — it can: one shared editor border/background
     /// in `code_view`, gutter at its left edge behind a
@@ -28181,7 +28211,7 @@ impl App {
             // drain (take_all_named) stores both under one
             // name, the inner node is left State::None, and
             // layout panics "Downcast on stateless state" on
-            // the second frame (Joel's startup panic,
+            // the second frame (the 2026-12-13 startup panic,
             // 2026-12-13). With the menu off the wrapper
             // delegates tag/state/children to the inner
             // editor — one node, one id. Trade-off: no
@@ -28218,7 +28248,7 @@ impl App {
             // Transparent, borderless: the shared
             // coding-window container below paints the
             // one border/background for gutter + editor
-            // together (Erin, 2026-12-15), instead of the
+            // together (2026-12-15), instead of the
             // editor and gutter each drawing their own box.
             .style(move |_theme, _status| cosmic::widget::text_editor::Style {
                 background: cosmic::iced::Background::Color(Color::TRANSPARENT),
@@ -28377,7 +28407,7 @@ impl App {
                     .into(),
             );
         }
-        // Status only, single line at the left (Erin,
+        // Status only, single line at the left (
         // 2026-12-15): Definition/Hover/Rename/Format/
         // Bookmark/Breakpoint buttons removed from this
         // row — they live in the top Code menu now.
@@ -28410,7 +28440,7 @@ impl App {
 
     /// Header-end buttons before the Run/Stop toggle. There
     /// is deliberately no Stop entry: the toggle button is
-    /// the only Run/Stop control (Joel, menu round).
+    /// the only Run/Stop control (menu round).
     fn header_end_items() -> [(&'static str, Message); 4] {
         [
             ("Build", Message::Build),
@@ -29423,7 +29453,7 @@ impl App {
         out
     }
 
-    /// Links tab (Erin, 2026-12-17): control -> event ->
+    /// Links tab (2026-12-17): control -> event ->
     /// handler graph/list derived from the form model +
     /// `.class` scan (`rustide_core::links`), no stored
     /// format. Click a control node to select it; click a
@@ -29562,7 +29592,7 @@ impl App {
     fn properties_view(&self, width: f32) -> Element<'_, Message> {
         let palette = self.palette();
         // No "Properties" heading: the right-pane tab
-        // labels it (Erin, 2026-12-17).
+        // labels it (2026-12-17).
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         // Invalid-input reason (Tier 2): always visible at
         // the top of Properties, never a silent nothing.
@@ -29570,7 +29600,7 @@ impl App {
             items.push(widget::text(format!("⚠ {notice}")).into());
         }
         // Existing controls the project toolkit cannot map
-        // (Erin, 2026-12-16): visible warning, never
+        // (2026-12-16): visible warning, never
         // silently removed from the form.
         if let Some(form) = &self.form {
             for warning in toolkit::form_unsupported_warnings(form, self.designer_toolkit()) {
@@ -29674,7 +29704,7 @@ impl App {
                     c.name.clone(),
                     Message::PropNameChanged,
                 ));
-                // Rename helper preview (Erin, 2026-12-17):
+                // Rename helper preview (2026-12-17):
                 // handler renames this name change implies,
                 // counted in .class, applied only on click.
                 if let Some((origin_id, old_name)) = &self.rename_origin {
@@ -30606,8 +30636,8 @@ impl App {
         let tab = |label: String, t: BottomTab| {
             self.underline_tab(label, self.bottom_tab == t, Message::BottomTabSelected(t))
         };
-        // Tab row (2026-12-14, placement exactly as Erin
-        // affirmed it; tabs content-width only, never
+        // Tab row (2026-12-14, placement exactly as
+        // affirmed in review; tabs content-width only, never
         // stretched to fill the bar, 2026-12-15): the tabs
         // keep their order on
         // the left inside a horizontal scroll area that takes
@@ -30925,7 +30955,7 @@ impl App {
                             .into(),
                         // No Stop button here: the header
                         // Run/Stop toggle (red while debugging)
-                        // ends the session (Joel, menu round).
+                        // ends the session (menu round).
                         widget::text(if active {
                             "■ Stop in the header ends the session"
                         } else {
@@ -31036,7 +31066,7 @@ impl App {
                             .into(),
                         // No separate Stop: the header Run/Stop
                         // toggle (red while profiling) stops and
-                        // shows the results (Joel, menu round).
+                        // shows the results (menu round).
                         widget::text(if self.profile_running {
                             "■ Stop in the header ends it & shows results"
                         } else {
@@ -31579,7 +31609,7 @@ fn form_tab_label(path: &std::path::Path) -> String {
 /// ~7px/char, icon/ext chip, padding, optional ×). Only
 /// used to decide title-bar overflow (arrows + edge fade);
 /// the tabs themselves size to content in layout.
-/// Line-number cell marker (Erin, 2026-12-15): no
+/// Line-number cell marker (2026-12-15): no
 /// circles column — breakpoint/bookmark state shows in
 /// the number itself. Red number = breakpoint, purple
 /// number + ⚑ = bookmark (both: red + ⚑), accent =
@@ -31616,7 +31646,7 @@ fn gutter_number(
     (label, colour)
 }
 
-/// Pair toolbox items two-across within a group (Erin,
+/// Pair toolbox items two-across within a group (
 /// 2026-12-15): consecutive pairs, odd last item alone.
 /// Estimated width of one designer bottom menu item:
 /// [6, 6] padding + outline + ~8px per character at the
@@ -31641,7 +31671,7 @@ fn centred_row_fits(est_width: f32, available: f32) -> bool {
 }
 
 /// A row centred horizontally in the space under the
-/// canvas (Erin, 2026-12-15): "Should still be centered
+/// canvas (2026-12-15): "Should still be centered
 /// to fit under or on the canvas at the bottom."
 ///
 /// The previous version wrapped a full-width centred
@@ -31649,7 +31679,7 @@ fn centred_row_fits(est_width: f32, available: f32) -> bool {
 /// horizontal scrollable lays its content out with
 /// unbounded width, so the container collapsed to the
 /// row's own width, centring had no space to work in,
-/// and the rows sat left-aligned (Erin photo,
+/// and the rows sat left-aligned (reference photo,
 /// 2026-12-15). Now the available column width decides:
 /// fits → centred container spanning the column;
 /// genuine overflow → horizontal scroll (thin bar)
@@ -31663,7 +31693,7 @@ fn centred_row<'a>(
     // claimed an equal share of the designer column's
     // height — canvas shrunk to a third, rows floating
     // far apart in empty space, form tiny at Fit zoom
-    // (Erin photo, 2026-12-15). Shrink height keeps the
+    // (reference photo, 2026-12-15). Shrink height keeps the
     // row compact directly under the canvas, which
     // keeps the Fill height.
     widget::responsive(move |size| {
@@ -31686,7 +31716,7 @@ fn centred_row<'a>(
     .into()
 }
 
-/// Icon-only toolbox tooltip (Erin, 2026-12-17): name +
+/// Icon-only toolbox tooltip (2026-12-17): name +
 /// description; unsupported kinds also name the toolkit
 /// and the reason, since the grid shows no text at all.
 fn toolbox_tooltip_text(kind: ControlKind, unsupported: Option<(&str, &str)>) -> String {
@@ -31729,7 +31759,7 @@ fn est_tab_width(label_chars: usize, icon_chars: usize, close: bool) -> f32 {
     26.0 + label_chars as f32 * 7.0 + icon_chars as f32 * 7.0 + if close { 22.0 } else { 0.0 }
 }
 
-/// Firefox-style title-bar tab overflow (Erin, 2026-12-15):
+/// Firefox-style title-bar tab overflow (2026-12-15):
 /// which tabs render given estimated widths, the bar
 /// budget and the scroll offset (first visible index).
 /// Returns (start, end, can_scroll_left, can_scroll_right).
@@ -32052,7 +32082,7 @@ mod tests {
 
     #[test]
     fn pluto_dark_cosmic_theme_is_custom_pluto_not_stock() {
-        // Stage 4 (Erin, 2026-12-13): Pluto Dark must not be
+        // Stage 4 (2026-12-13): Pluto Dark must not be
         // libcosmic's stock dark theme — header/window chrome
         // is Pluto #2E2E2E with #434343 button hover.
         let theme = cosmic_theme_for(ThemeId::PlutoDark);
@@ -32082,7 +32112,7 @@ mod tests {
                 "{} hover",
                 id.label()
             );
-            // No pill/capsule (Erin, 2026-12-17): ~4px.
+            // No pill/capsule (2026-12-17): ~4px.
             let radii = theme.cosmic().corner_radii;
             assert_eq!(radii.radius_xs, [2.0; 4], "{} xs", id.label());
             assert_eq!(radii.radius_s, [4.0; 4], "{} s", id.label());
@@ -32100,7 +32130,7 @@ mod tests {
 
     #[test]
     fn tok_mono_is_theme_font_everywhere_by_default() {
-        // Erin, 2026-12-16: use our font everywhere.
+        // 2026-12-16: use our font everywhere.
         let theme = cosmic_theme_for_font(ThemeId::PlutoDark, FontChoice::TokMono);
         assert_eq!(theme.cosmic().font.family, "Tok Mono");
         assert_eq!(theme.cosmic().mono_font.family, "Tok Mono");
@@ -32146,7 +32176,7 @@ mod tests {
 
     #[test]
     fn header_tabs_overflow_window() {
-        // Firefox-style overflow (Erin, 2026-12-15): all fit
+        // Firefox-style overflow (2026-12-15): all fit
         // -> everything, no arrows.
         assert_eq!(tab_window(&[100.0, 100.0], 300.0, 0), (0, 2, false, false));
         assert_eq!(tab_window(&[], 300.0, 0), (0, 0, false, false));
@@ -32169,7 +32199,7 @@ mod tests {
 
     #[test]
     fn tabs_are_content_width_never_stretched() {
-        // Erin, 2026-12-15: tabs in BOTH windows (code tab
+        // 2026-12-15: tabs in BOTH windows (code tab
         // strip, designer title-bar form tabs)
         // and the bottom panel are only as wide as their
         // text + icon (+ ×) — Shrink width, never Fill, so
@@ -32197,7 +32227,7 @@ mod tests {
         );
         assert_eq!(underline.as_widget().size().width, Length::Shrink);
         // Designer title-bar tab bar shrinks too. Main code
-        // tabs are NOT in the title bar any more (Erin,
+        // tabs are NOT in the title bar any more (
         // 2026-12-15): header_center is empty and the strip
         // across the coding window spans its pane (Fill)
         // while the tabs inside it stay content-sized.
@@ -32211,7 +32241,7 @@ mod tests {
 
     #[test]
     fn code_tabs_live_in_strip_not_title_bar() {
-        // Erin, 2026-12-15 (annotated photo): code tabs
+        // 2026-12-15 (annotated photo): code tabs
         // across the top of the coding window, none in the
         // main title bar; designer form tabs stay in the
         // designer title bar.
@@ -32228,7 +32258,7 @@ mod tests {
 
     #[test]
     fn gutter_number_carries_breakpoint_and_bookmark() {
-        // Erin, 2026-12-15: circles column removed; state
+        // 2026-12-15: circles column removed; state
         // visible in the line number itself.
         assert_eq!(
             gutter_number(7, false, false, false),
@@ -32253,7 +32283,7 @@ mod tests {
 
     #[test]
     fn toolbox_items_pair_two_across() {
-        // Erin, 2026-12-15: two items side by side down
+        // 2026-12-15: two items side by side down
         // the Toolbox, paired within each group.
         assert_eq!(
             toolbox_pairs(&[1, 2, 3, 4]),
@@ -32273,7 +32303,7 @@ mod tests {
             widget::row(vec![widget::text("Delete").into()])
         });
         assert_eq!(row.as_widget().size().width, Length::Fill);
-        // Regression guard (Erin photo, 2026-12-15):
+        // Regression guard (reference photo, 2026-12-15):
         // Responsive defaults Fill x Fill — a Fill-height
         // centred row steals an equal share of the
         // designer column, shrinking the canvas and
@@ -32285,7 +32315,7 @@ mod tests {
 
     #[test]
     fn icon_toolbox_tooltip_and_status_name_the_tool() {
-        // Erin, 2026-12-17: icon-only grid, Gambas-style;
+        // 2026-12-17: icon-only grid, Gambas-style;
         // name lives in tooltip + status line.
         assert_eq!(
             toolbox_tooltip_text(ControlKind::GridView, None),
@@ -32315,7 +32345,7 @@ mod tests {
 
     #[test]
     fn wireframe_tag_fits_truncates_or_waits_for_zoom() {
-        // Joel, 2026-12-23: every control's name label
+        // 2026-12-23: every control's name label
         // visible on the wireframed canvas, never
         // spilling past its own frame.
         assert_eq!(wireframe_tag("txtURL", 200.0).as_deref(), Some("txtURL"));
@@ -32328,7 +32358,7 @@ mod tests {
 
     #[test]
     fn canvas_mock_caption_and_chip_visibility() {
-        // Joel, 2026-12-23: buttons look like buttons —
+        // 2026-12-23: buttons look like buttons —
         // a cleared caption still mocks the kind, entries
         // mock a caret instead, and the name chip stops
         // covering short face-labelled controls.
@@ -32351,7 +32381,7 @@ mod tests {
 
     #[test]
     fn toolbox_drag_drop_places_and_release_keeps_arm() {
-        // Joel, 2026-12-23: actual drag and drop —
+        // 2026-12-23: actual drag and drop —
         // press on the toolbox icon, drag onto the
         // canvas, release drops it there.
         let mut app = test_app();
@@ -32376,7 +32406,7 @@ mod tests {
 
     #[test]
     fn toolbox_drag_ghost_tracks_canvas_and_release_drops() {
-        // Joel, 2026-12-24: drag was dead in the real UI
+        // 2026-12-24: drag was dead in the real UI
         // (button captured the press before the outer
         // mouse_area saw it — fixed by nesting the
         // mouse_area inside the button). Canvas half:
@@ -32425,7 +32455,7 @@ mod tests {
 
     #[test]
     fn helpers_rename_preview_url_and_path_pick() {
-        // Erin, 2026-12-17: helpers too.
+        // 2026-12-17: helpers too.
         let mut app = test_app();
         let mut form = Form::new("FMain", 640, 480);
         let id = form.add_control(ControlKind::Button, 0, 0).id.clone();
@@ -32466,7 +32496,7 @@ mod tests {
 
     #[test]
     fn centred_rows_centre_when_they_fit_scroll_on_overflow() {
-        // Erin, 2026-12-15: rows centred under the canvas;
+        // 2026-12-15: rows centred under the canvas;
         // the scroll wrapper must only take over on
         // genuine overflow (it broke centring when it
         // wrapped the centred container unconditionally).
@@ -32606,7 +32636,7 @@ mod tests {
     // --- v3 drag-offset regression (2026-12-08) ---
     //
     // The canvas sits at a non-zero origin in the window
-    // (bounds (260, 110), 520x390 — Joel's layout: left panel +
+    // (bounds (260, 110), 520x390 — the reference layout: left panel +
     // padding, header). A press at window (360, 210) and a drag
     // move to window (380, 220) must map to the same form points
     // as the canvas-relative points (100, 100) and (120, 110).
@@ -32983,7 +33013,7 @@ mod tests {
 
     #[test]
     fn toolkit_filtered_toolbox_badge_toggle_and_switch() {
-        // Erin, 2026-12-16: GTK project -> GTK form badge,
+        // 2026-12-16: GTK project -> GTK form badge,
         // just GTK tools; unsupported greyed via toggle,
         // not placeable; Project Properties switch
         // refilters immediately.
@@ -33050,7 +33080,7 @@ mod tests {
 
     #[test]
     fn one_window_form_class_panes() {
-        // Erin, 2026-12-17: one window, FMain.form designer
+        // 2026-12-17: one window, FMain.form designer
         // pane (toolbox visible), FMain.class code pane
         // (toolbox hidden), no separate windows spawned.
         let dir =
@@ -33106,7 +33136,7 @@ fn main() {}
 
     #[test]
     fn right_pane_tabs_toolbox_properties_right_side_only() {
-        // Erin, 2026-12-17 (Gambas photo): Toolbox and
+        // 2026-12-17 (Gambas photo): Toolbox and
         // Properties in the same pane, tabs on the right
         // side only; code pane hides the pane entirely;
         // selecting a control keeps the current tab.
@@ -33161,7 +33191,7 @@ fn main() {}
 
     #[test]
     fn window_state_restore_and_remember() {
-        // Erin, 2026-12-17: maximized first open, then
+        // 2026-12-17: maximized first open, then
         // remember position+size; closed maximized
         // reopens maximized.
         let mut app = test_app();
@@ -34078,20 +34108,20 @@ fn main() {}
         assert_eq!(app.db_mgr.page.as_ref().unwrap().total, 0);
 
         // Insert via the edit strip (empty id auto-assigns).
-        let _ = app.update(Message::DbEditFieldChanged(1, "Joel".to_string()));
+        let _ = app.update(Message::DbEditFieldChanged(1, "Alex".to_string()));
         let _ = app.update(Message::DbInsertRow);
         let page = app.db_mgr.page.as_ref().unwrap();
         assert_eq!(page.total, 1);
-        assert_eq!(page.rows[0][1], DbValue::Text("Joel".to_string()));
+        assert_eq!(page.rows[0][1], DbValue::Text("Alex".to_string()));
 
         // Select, edit, save.
         let _ = app.update(Message::DbSelectRow(0));
-        assert_eq!(app.db_mgr.edit_fields[1].text, "Joel");
-        let _ = app.update(Message::DbEditFieldChanged(1, "Joel H".to_string()));
+        assert_eq!(app.db_mgr.edit_fields[1].text, "Alex");
+        let _ = app.update(Message::DbEditFieldChanged(1, "Alex H".to_string()));
         let _ = app.update(Message::DbSaveRow);
         assert_eq!(
             app.db_mgr.page.as_ref().unwrap().rows[0][1],
-            DbValue::Text("Joel H".to_string())
+            DbValue::Text("Alex H".to_string())
         );
 
         // Delete needs the confirm banner; No keeps the row.
@@ -34105,7 +34135,7 @@ fn main() {}
 
         // SQL box: write + read back, error plain.
         app.db_mgr.sql_editor =
-            EditorContent::with_text("INSERT INTO people (name) VALUES ('Erin')");
+            EditorContent::with_text("INSERT INTO people (name) VALUES ('Blair')");
         let _ = app.update(Message::DbRunSql);
         assert!(matches!(
             app.db_mgr.query_result,
@@ -34735,7 +34765,7 @@ fn main() {}
         app.editor_path = Some(PathBuf::from("/tmp/src/f_main.rs"));
         let id = window::Id::unique();
         let none = keyboard::Modifiers::empty();
-        // F4/F6 switch right-pane tabs (Erin, 2026-12-17),
+        // F4/F6 switch right-pane tabs (2026-12-17),
         // never hide the pane.
         assert_eq!(app.right_pane_tab, RightPaneTab::Toolbox);
         let _ = app.handle_key(id, keyboard::Key::Named(keyboard::key::Named::F4), none);
@@ -35209,7 +35239,7 @@ fn main() {}
     /// iced_winit does it (drain named states, diff, clear),
     /// then walk the tree: a node with a stateful tag but
     /// `State::None` is exactly what panics in layout with
-    /// "Downcast on stateless state" (Joel, 2026-12-13).
+    /// "Downcast on stateless state" (2026-12-13).
     fn build_frame(tree: &mut cosmic::iced::core::widget::Tree, mut element: Element<'_, Message>) {
         use cosmic::iced::core::widget::tree::{State, Tag, NAMED};
         NAMED.with(|named| {
@@ -35249,7 +35279,7 @@ fn main() {}
         ));
         assert!(matches!(MenuAction::Quit.message(), Message::Quit));
         assert!(matches!(MenuAction::Find.message(), Message::FindOpen));
-        // Code menu (Erin, 2026-12-15): the six former
+        // Code menu (2026-12-15): the six former
         // editor-status-row buttons, same handlers.
         assert!(matches!(
             MenuAction::GoToDefinition.message(),
@@ -35272,7 +35302,7 @@ fn main() {}
             MenuAction::ToggleBreakpoint.message(),
             Message::AddBreakpoint
         ));
-        // Help menu last (Joel, 2026-12-15).
+        // Help menu last (2026-12-15).
         assert!(matches!(
             MenuAction::HelpKeyPoints.message(),
             Message::HelpOpen
@@ -35639,7 +35669,7 @@ fn main() {}
         // Step 2 slice 1: widget::lazy rebuilds only when
         // the dep hash changes, so every rendered input
         // must move the hash — a field that didn't would
-        // be a stale pane on Joel's screen.
+        // be a stale pane on the test machine's screen.
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         fn hash<T: Hash>(v: &T) -> u64 {
@@ -35773,7 +35803,7 @@ fn main() {}
                 .expect("view_frames body panicked");
             return;
         }
-        // Regression test for Joel's 2026-12-13 startup panic
+        // Regression test for the 2026-12-13 startup panic
         // ("Downcast on stateless state" in TextEditor layout):
         // cosmic's TextEditor wrapper duplicated CODE_EDITOR_ID
         // onto wrapper + inner nodes. Also covers the sibling
@@ -35886,7 +35916,7 @@ fn main() {}
         app.git_mgr.confirm = None;
         build_frame(&mut tree, app.view());
         // Header regions: start / centre (empty — code tabs
-        // moved to the strip, Erin 2026-12-15) / end, plus
+        // moved to the strip, 2026-12-15) / end, plus
         // the code tab strip with many open files (overflow).
         app.sidebar = Sidebar::Explorer;
         for i in 0..7 {
@@ -35954,7 +35984,7 @@ fn main() {}
         build_frame(&mut designer_tree, app.designer_pane_view());
         build_frame(&mut designer_tree, app.designer_pane_view());
         // Right-pane Toolbox|Properties tab switches
-        // (Erin, 2026-12-17) on the same tree.
+        // (2026-12-17) on the same tree.
         for tab in [
             RightPaneTab::Properties,
             RightPaneTab::Toolbox,
@@ -35966,7 +35996,7 @@ fn main() {}
         }
         app.right_pane_tab = RightPaneTab::Toolbox;
         // Main-window frames across designer open/close/
-        // relaunch on one tree (Erin, 2026-12-15): the main
+        // relaunch on one tree (2026-12-15): the main
         // window is always the code window and the editor
         // (named id) must survive every swap.
         app.sidebar = Sidebar::Explorer;

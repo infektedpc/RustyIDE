@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Tok Mono font source + generator (Erin, 2026-12-16).
+"""Tok Mono font source + generator (2026-12-16).
 
 Tok Mono is the identity monospace for Tok / tok-ui /
 RustyIDE: designed to stay readable in photos of a screen
-(the way Erin actually shares Joel's box) and at small
+(how the test machine is shared in practice) and at small
 sizes. Every glyph is stroke data on a 10x20 cell
 (advance 10, baseline y=15, cap top y=4, x-height top
 y=7.5, descender y=19; y grows downward). This script is
@@ -204,7 +204,7 @@ def rust_char(c):
 def emit_rust():
     lines = [
         "//! Tok Mono: the identity monospace for Tok /",
-        "//! tok-ui / RustyIDE (Erin, 2026-12-16: a font",
+        "//! tok-ui / RustyIDE (2026-12-16: a font",
         "//! easier to read, designed for photos of a",
         "//! screen and small sizes). Stroke data on a",
         "//! 10x20 cell; coordinates are half-units",

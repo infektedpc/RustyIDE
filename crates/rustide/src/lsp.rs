@@ -1192,7 +1192,7 @@ mod tests {
 
     #[test]
     fn uri_round_trip_with_spaces() {
-        let path = PathBuf::from("/home/joel/my app/src/main.rs");
+        let path = PathBuf::from("/home/user/my app/src/main.rs");
         let uri = file_uri(&path);
         assert_eq!(uri_to_path(&uri), Some(path));
         assert_eq!(

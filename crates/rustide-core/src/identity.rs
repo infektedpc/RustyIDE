@@ -1,4 +1,4 @@
-//! tok-ui visual identity (Erin, 2026-12-16: RustyIDE
+//! tok-ui visual identity (2026-12-16: RustyIDE
 //! first, then identity; palette direction same day:
 //! "vibrant blues and purples for highlighted items,
 //! softer ones for accent color and greys to black for
@@ -19,7 +19,7 @@ pub const TOK_UI_WORDMARK: &str = "tok-ui";
 /// Designer-header badge (uppercase badge convention).
 pub const TOK_UI_BADGE: &str = "TOK-UI";
 
-/// State rule (Erin): non-active = greyed outline,
+/// State rule : non-active = greyed outline,
 /// active/selected = softer colour, hover = vibrant.
 /// Vibrant hover purple.
 pub const TOK_UI_HOVER_PURPLE: &str = "#B44DFF";
@@ -43,7 +43,7 @@ pub const TOK_UI_ON_HOVER: &str = "#161616";
 pub const TOK_UI_ON_PURPLE: &str = "#2E2E2E";
 
 /// Corner radius (px) for badges/cards/buttons/tabs.
-/// Erin, 2026-12-17: step away from the pill/capsule
+/// 2026-12-17: step away from the pill/capsule
 /// look — lessen corner roundness to ~4px.
 pub const TOK_UI_RADIUS: f32 = 4.0;
 /// Spacing scale (px): tight / base / roomy.
@@ -51,7 +51,7 @@ pub const TOK_UI_SPACE: [f32; 3] = [4.0, 8.0, 16.0];
 
 /// One mode's surface/text/accent tokens. Dark runs
 /// greys to black; light runs whites to dark greys
-/// (Erin). Vibrant highlights are shared across modes.
+/// . Vibrant highlights are shared across modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokUiMode {
     /// Deepest surface (dark: near-black; light: white).

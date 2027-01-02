@@ -1,4 +1,4 @@
-//! Help menu content (Joel, 2026-12-15): the offline Help
+//! Help menu content (2026-12-15): the offline Help
 //! reader carries ONLY the key points below — concise,
 //! searchable, no network. The full help lives online
 //! (`docs/HELP.md` in the repo, the source for the GitHub
@@ -30,12 +30,8 @@ pub const ABOUT_YEAR: &str = "2026";
 /// As declared in the workspace `Cargo.toml`
 /// (`license = "GPL-3.0-or-later"`; see `LICENSE`).
 pub const ABOUT_LICENSE: &str = "GPL-3.0-or-later";
-pub const ABOUT_CREDITS: &[&str] = &[
-    "Joel — the IDE, the mockup, and the projects it serves",
-    "Erin — direction, design corrections, and on-box proof",
-    "Hello nurse — Erin's Muse",
-    "Dr Useful — Joel's Muse",
-];
+pub const ABOUT_CREDITS: &[&str] =
+    &["The RustyIDE contributors — IDE, interface mockup, design, and on-box proof"];
 
 /// One offline key-points section: heading + short lines.
 pub struct HelpSection {
@@ -193,7 +189,7 @@ mod tests {
         assert_eq!(ABOUT_YEAR, "2026");
         assert_eq!(ABOUT_LICENSE, "GPL-3.0-or-later");
         let credits = ABOUT_CREDITS.join("\n");
-        for who in ["Joel", "Erin", "Hello nurse", "Dr Useful"] {
+        for who in ["RustyIDE contributors"] {
             assert!(credits.contains(who), "credits missing {who}");
         }
         let (program, args) = rustide_core::platform::open_url_command(ONLINE_HELP_URL);

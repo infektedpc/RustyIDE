@@ -13,7 +13,7 @@ pub enum ControlKind {
     CheckBox,
     Slider,
     Panel,
-    // Toolbox expansion (Joel, 2026-12-12: "a lot more stuff in
+    // Toolbox expansion (2026-12-12: "a lot more stuff in
     // the toolbox" / "i want all of those").
     Dropdown,
     Toggler,
@@ -38,12 +38,12 @@ pub enum ControlKind {
     Toolbar,
     StatusBar,
     PasswordBox,
-    // Gap controls batch 1 (Erin chose Grid/Tree,
+    // Gap controls batch 1 (Grid/Tree chosen,
     // 2026-12-16): Gambas data/view controls.
     GridView,
     TreeView,
     ListView,
-    // Gap controls batch 2 (Erin chose more gap
+    // Gap controls batch 2 (more gap controls chosen,
     // controls, 2026-12-16): Gambas drawing/layout/
     // editable-input controls.
     DrawingArea,
@@ -55,7 +55,7 @@ pub enum ControlKind {
     ValueBox,
     MaskBox,
     TimeBox,
-    // Gap controls batch 3 (Erin: keep trucking,
+    // Gap controls batch 3 (keep trucking,
     // 2026-12-16): WebView flagship + file/chooser/
     // expander/icon/label/button-box controls.
     WebView,
@@ -248,7 +248,7 @@ impl ControlKind {
     ];
 
     /// The most-common controls shown on the designer side
-    /// Toolbox (Erin, 2026-12-16: only the most common on
+    /// Toolbox (2026-12-16: only the most common on
     /// the side panel, everything else in the big All Tools
     /// window). Twelve, paired two-across down the side;
     /// every kind here is also in [`ControlKind::ALL`] and
@@ -268,7 +268,7 @@ impl ControlKind {
         ControlKind::Tabs,
     ];
 
-    /// All Tools window groups (Erin, 2026-12-16): every
+    /// All Tools window groups (2026-12-16): every
     /// kind exactly once, grouped Gambas-style by family.
     /// Groups grow as gap controls land (GridView, TreeView,
     /// DrawingArea, WebView…); the side panel stays at the
@@ -489,7 +489,7 @@ impl ControlKind {
         }
     }
 
-    /// Toolbox icon glyph (Erin, 2026-12-17: Gambas-style
+    /// Toolbox icon glyph (2026-12-17: Gambas-style
     /// icon-only toolbox, name on hover). Every kind has
     /// its own glyph — pairwise distinct, test-asserted —
     /// so the dense grid scans by shape alone.
@@ -550,7 +550,7 @@ impl ControlKind {
 
     /// Hover tooltip for the icon-only toolbox: name +
     /// description, since the grid itself shows no text
-    /// labels (Erin, 2026-12-17).
+    /// labels (2026-12-17).
     pub fn toolbox_tooltip(self) -> String {
         format!("{} — {}", self.label(), self.description())
     }
@@ -1495,7 +1495,7 @@ impl Control {
     }
 }
 
-/// Default background per control kind (Joel's Pluto palette).
+/// Default background per control kind (the Pluto palette).
 pub fn default_bg(kind: ControlKind) -> String {
     match kind {
         ControlKind::Button => "#3E88FF".to_string(),
@@ -3588,12 +3588,16 @@ impl Form {
                         "{} has no URL — set Properties > URL or it opens nothing",
                         c.name
                     ));
-                } else if !(url.starts_with("https://")
-                    || url.starts_with("http://")
-                    || url.starts_with("about:"))
-                {
+                } else if !(crate::helpers::external_url_ok(url) || url.starts_with("about:")) {
+                    // Same predicate the generated seams
+                    // enforce at runtime (case-insensitive
+                    // scheme, real host, no whitespace or
+                    // backslashes) — the designer must not
+                    // bless a URL Go will refuse, or flag
+                    // one it opens. `about:` stays allowed
+                    // for the GTK live page only.
                     warnings.push(format!(
-                        "{} URL '{}' has no http(s) scheme — generated code keeps it and warns",
+                        "{} URL '{}' has no http(s) scheme with a host — generated code keeps it and warns",
                         c.name, c.url
                     ));
                 }
@@ -4041,7 +4045,7 @@ mod tests {
 
     #[test]
     fn toolbox_split_common_and_all_tools_groups() {
-        // Erin, 2026-12-16: side Toolbox shows only the
+        // 2026-12-16: side Toolbox shows only the
         // most common; All Tools shows everything grouped.
         assert_eq!(ControlKind::COMMON.len(), 12);
         for kind in ControlKind::COMMON {

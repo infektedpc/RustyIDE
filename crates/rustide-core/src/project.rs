@@ -10,7 +10,7 @@ use crate::form::Form;
 /// What kind of project the New Project dialog can create.
 /// Card order is Gambas's "Select a project" shape
 /// (command-line, database, graphical) with the toolkit
-/// variants Erin asked for (2026-12-13: "start a cosmic
+/// requested variants (2026-12-13: "start a cosmic
 /// application or a kde one or a gnome one") and Library
 /// last; Graphical (COSMIC) is the default selection, as
 /// Gambas highlights Graphical. Every card scaffolds a
@@ -25,7 +25,7 @@ pub enum ProjectKind {
     Database,
     Kde,
     Gnome,
-    /// Tok / tok-ui (Erin, 2026-12-16: bolt Tok + tok-ui
+    /// Tok / tok-ui (2026-12-16: bolt Tok + tok-ui
     /// into RustyIDE): designer form generates a tok-ui
     /// component (`.tui`) + tok-js handlers (`.js`), plus a
     /// `main.tok` Tok program. No Cargo project — `tokui.toml`

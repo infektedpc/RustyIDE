@@ -1,5 +1,5 @@
 //! Tok Mono: the identity monospace for Tok /
-//! tok-ui / RustyIDE (Erin, 2026-12-16: a font
+//! tok-ui / RustyIDE (2026-12-16: a font
 //! easier to read, designed for photos of a
 //! screen and small sizes). Stroke data on a
 //! 10x20 cell; coordinates are half-units

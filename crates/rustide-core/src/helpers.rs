@@ -1,4 +1,4 @@
-//! Property/code helpers (Erin, 2026-12-17: "helpers
+//! Property/code helpers (2026-12-17: "helpers
 //! too"): value pickers and validation where Properties
 //! was text-only, plus the form-to-code rename helper —
 //! renaming a control previews the handler renames it
@@ -23,39 +23,133 @@ pub const FONT_FAMILY_PRESETS: &[&str] = &[
 /// Font sizes (pt) offered as one-click presets.
 pub const FONT_SIZE_PRESETS: &[u32] = &[10, 12, 13, 14, 16, 20, 24];
 
+/// Host of an http(s) URL, or `None` when the scheme
+/// is not http(s) (scheme match is case-insensitive —
+/// `HTTPS://` is a real URL, browsers accept it), the
+/// authority carries no host (`https://`, or
+/// `https:///path`), or a present port is not a
+/// number in 0..=65535 (`https://example.com:abc` —
+/// browsers refuse it, so the seam must too, out loud,
+/// instead of spawning an opener that errors).
+/// Userinfo and port are stripped; an `[IPv6]` host
+/// keeps its brackets. An empty port (`example.com:`)
+/// is valid URL syntax and stays allowed.
+fn http_host(url: &str) -> Option<&str> {
+    let rest = url
+        .get(..8)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+        .or_else(|| {
+            url.get(..7)
+                .filter(|scheme| scheme.eq_ignore_ascii_case("http://"))
+                .map(|_| &url[7..])
+        })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let (host, port) = if let Some(end) = host_port.strip_prefix('[').and_then(|h| h.find(']')) {
+        let after = &host_port[end + 2..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
+        };
+        (&host_port[..end + 2], port)
+    } else {
+        match host_port.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (host_port, None),
+        }
+    };
+    if let Some(port) = port {
+        if !port.is_empty()
+            && !(port.bytes().all(|c| c.is_ascii_digit())
+                && port.parse::<u32>().is_ok_and(|p| p <= 65535))
+        {
+            return None;
+        }
+    }
+    (!host.is_empty() && host != "[]").then_some(host)
+}
+
+/// Whether an http(s) URL's authority carries a bad
+/// port (see [`http_host`]) — lets [`url_problem`]
+/// name the port, not the host, as the fault.
+fn http_port_bad(url: &str) -> bool {
+    let Some(rest) = url
+        .get(..8)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+        .or_else(|| {
+            url.get(..7)
+                .filter(|scheme| scheme.eq_ignore_ascii_case("http://"))
+                .map(|_| &url[7..])
+        })
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    // A host is present but http_host still refused:
+    // the port (or junk after an [IPv6] bracket) is why.
+    let has_host = !host_port.split(':').next().unwrap_or_default().is_empty();
+    has_host && http_host(url).is_none()
+}
+
+/// The one external-open rule every seam shares
+/// (designer warnings, generated COSMIC `open_url`,
+/// generated Qt QML `go()` — the generated copies are
+/// self-contained mirrors of this predicate): trimmed
+/// http(s) URL with a host and a valid port if one is
+/// present, no whitespace/control
+/// characters and no backslashes anywhere (browsers
+/// reinterpret `\` as `/`, so `https://a\@b` must not
+/// slip past the host check). A dotless host is fine
+/// here (localhost/intranet open for real); the dot
+/// is only a designer hint in [`url_problem`].
+pub fn external_url_ok(url: &str) -> bool {
+    let url = url.trim();
+    !url.is_empty()
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        && http_host(url).is_some()
+}
+
 /// Validate a WebView/URLLabel URL. `None` = fine (or
 /// empty — empty means unset, warned elsewhere);
 /// `Some(problem)` is shown in Properties, never a
 /// silent nothing. Only http(s) opens (same rule as the
-/// generated Go/link code).
+/// generated Go/link code, [`external_url_ok`]).
 pub fn url_problem(url: &str) -> Option<String> {
     let url = url.trim();
     if url.is_empty() {
         return None;
     }
-    if url.chars().any(char::is_whitespace) {
-        return Some("URL contains spaces — remove them or %-encode.".to_string());
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some(
+            "URL contains spaces or control characters — remove them or %-encode.".to_string(),
+        );
     }
-    let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    else {
-        return Some("URL must start with https:// or http:// to open.".to_string());
+    if url.contains('\\') {
+        return Some("URL contains backslashes — use / instead.".to_string());
+    }
+    let Some(host) = http_host(url) else {
+        // Name the actual fault: scheme vs missing host.
+        let has_scheme = url
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+            || url
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+        return Some(if http_port_bad(url) {
+            "URL port must be a number from 0 to 65535.".to_string()
+        } else if has_scheme {
+            "URL has no host after the scheme.".to_string()
+        } else {
+            "URL must start with https:// or http:// to open.".to_string()
+        });
     };
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .split('@')
-        .next_back()
-        .unwrap_or_default()
-        .split(':')
-        .next()
-        .unwrap_or_default();
-    if host.is_empty() {
-        return Some("URL has no host after the scheme.".to_string());
-    }
-    if host != "localhost" && !host.contains('.') {
+    if host != "localhost" && !host.starts_with('[') && !host.contains('.') {
         return Some(format!(
             "Host “{host}” has no dot — did you mean {host}.com or localhost?"
         ));
@@ -191,6 +285,64 @@ mod tests {
             .contains("spaces"));
         assert!(url_problem("https://example").unwrap().contains("no dot"));
         assert!(url_problem("ftp://example.com").is_some());
+        // Scheme case is not a fault (browsers accept it);
+        // backslashes and control characters are.
+        assert_eq!(url_problem("HTTPS://example.com"), None);
+        assert!(url_problem("https://example.com\\@evil.example")
+            .unwrap()
+            .contains("backslashes"));
+        assert!(url_problem("https://example.com/\u{7}").is_some());
+        assert_eq!(url_problem("http://[::1]:8080/x"), None);
+        // A bad port names the port, not the host.
+        assert!(url_problem("https://example.com:abc")
+            .unwrap()
+            .contains("port"));
+        assert!(url_problem("https://example.com:99999")
+            .unwrap()
+            .contains("port"));
+        assert_eq!(url_problem("https://example.com:65535"), None);
+    }
+
+    #[test]
+    fn external_url_ok_is_the_shared_seam_rule() {
+        for ok in [
+            "https://example.com",
+            "HTTPS://Example.COM/start?x=1",
+            " http://localhost:8080 ",
+            "http://intranet/wiki",
+            "https://user@example.com:8443/a#b",
+            "http://[::1]:8080/",
+            "https://example.com:65535",
+            "https://example.com:/path",
+        ] {
+            assert!(external_url_ok(ok), "{ok:?} should open");
+        }
+        for refused in [
+            "",
+            "example.com",
+            "ftp://example.com",
+            "javascript:alert(1)",
+            "https://",
+            "https:///path-only",
+            "https://?query-only",
+            "https://exa mple.com",
+            "https://example.com/\nnext",
+            // DEL and C1 controls are controls too — the
+            // Qt JS mirror must refuse these as well
+            // (its regex carries the explicit range).
+            "https://example.com/\u{7f}x",
+            "https://example.com/\u{85}x",
+            "https://example.com\\@evil.example",
+            "//example.com",
+            "https:example.com",
+            "https://example.com:abc",
+            "https://example.com:65536",
+            "https://example.com:80:90",
+            "http://[::1]:99999/",
+            "http://[::1]junk/",
+        ] {
+            assert!(!external_url_ok(refused), "{refused:?} must not open");
+        }
     }
 
     #[test]

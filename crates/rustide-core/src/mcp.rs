@@ -1,10 +1,10 @@
 //! MCP (Model Context Protocol) in both directions — the way
-//! AI assistants hook into connectors, which is what Joel
+//! AI assistants hook into connectors, which is what the user
 //! asked for ("make it compatable with the way these ai's hook
 //! in with the connectors stuff", then "both"):
 //!
 //! * **Client**: RustyIDE connects to MCP servers (filesystem,
-//!   git, database, docs — whatever Joel configures) over the
+//!   git, database, docs — whatever the user configures) over the
 //!   standard stdio transport, discovers their tools with
 //!   `tools/list`, and offers them to the chat model. Every
 //!   tool call is surfaced in the AI panel; nothing runs
@@ -55,7 +55,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 // project — see `settings::Settings`).
 // ---------------------------------------------------------------------
 
-/// One MCP server Joel configured: a display name plus the
+/// One user-configured MCP server: a display name plus the
 /// command that speaks MCP on stdio, exactly the shape MCP
 /// client configs use everywhere (`command` + `args`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -82,7 +82,7 @@ impl McpServerConfig {
     }
 }
 
-/// Split an arguments entry (`-y @modelcontextprotocol/server-filesystem /home/joel`)
+/// Split an arguments entry (`-y @modelcontextprotocol/server-filesystem /home/user`)
 /// into argv pieces. Whitespace separates; single/double
 /// quotes group. Deliberately not a shell: no expansion, no
 /// pipes — the command is exec'd directly.
@@ -152,7 +152,7 @@ pub struct McpCallResult {
 /// timeout — a hung or dead server is a plain error, never a
 /// frozen IDE.
 pub struct McpClient {
-    /// Joel's configured name for this server.
+    /// the user-configured name for this server.
     pub config_name: String,
     /// `serverInfo.name` from the handshake (may differ).
     pub server_name: String,
@@ -1101,11 +1101,11 @@ mod tests {
     #[test]
     fn split_args_quotes_and_plain() {
         assert_eq!(
-            split_command_args("-y @modelcontextprotocol/server-filesystem /home/joel"),
+            split_command_args("-y @modelcontextprotocol/server-filesystem /home/user"),
             vec![
                 "-y",
                 "@modelcontextprotocol/server-filesystem",
-                "/home/joel"
+                "/home/user"
             ]
         );
         assert_eq!(

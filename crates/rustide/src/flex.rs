@@ -41,7 +41,7 @@
 //! crate (`app.rs`): inspector edits go through `CommandHistory`
 //! and flush to disk 150 ms after the last edit.
 //!
-//! GIMP-style direction (Joel, 2026-12-09): RustyIDE will come
+//! GIMP-style direction (2026-12-09): RustyIDE will come
 //! apart into floating, dockable windows — toolbox, designer,
 //! code view, project tree each in its own window. That shell is
 //! a LATER milestone, not this one. What this file does for it:
@@ -239,7 +239,7 @@ where
         // callbacks are deliberately unwired (click selects,
         // never fires), so a text input/button/toggler reads
         // as disabled and iced reports NotAllowed — the red
-        // no-entry cursor over the Username field (Erin
+        // no-entry cursor over the Username field (reference
         // photo, 2026-12-15). Design affordance is
         // click-to-select: Pointer over the node, Idle off
         // it. Preview renders bare live widgets, so text /
@@ -994,7 +994,7 @@ pub fn login_demo_schema() -> FormSchema {
 /// The form picker lives in the left column (`app.rs`); this
 /// centre column's existing header row carries the Stage A
 /// controls — Design/Preview toggle + viewport presets — so no
-/// panel moves (Erin's layout lock). Design mode is the
+/// panel moves (the layout lock). Design mode is the
 /// click-to-select tree; preview mode is the live interpreter
 /// at the preset size, centred and scrollable both ways when
 /// the preset is larger than the pane. Undo/redo + debounced
@@ -1349,7 +1349,7 @@ mod tests {
 
     #[test]
     fn design_cursor_is_pointer_never_not_allowed() {
-        // Erin photo 2026-12-15: red no-entry cursor over
+        // Reference photo 2026-12-15: red no-entry cursor over
         // the Username field in Flex Design, because the
         // unwired inner text input reads as disabled.
         assert_eq!(design_cursor(true), mouse::Interaction::Pointer);
@@ -1440,7 +1440,7 @@ mod tests {
     #[test]
     fn render_new_kinds_headlessly() {
         // Every toolbox-expansion kind constructs a preview
-        // element without a compositor (pixels stay Joel's
+        // element without a compositor (pixels stay on the test machine's
         // on-box verdict).
         use rustide_core::ui_schema::TabPage;
         let leaf = |id: &str, kind: WidgetKind| WidgetNode {

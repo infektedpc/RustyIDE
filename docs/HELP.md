@@ -13,7 +13,7 @@ This is the full help. It is the source for the online wiki page
 
 ## Getting started
 
-- RustyIDE is **one window** (Erin, 2026-12-17, Gambas shape):
+- RustyIDE is **one window** (2026-12-17, Gambas shape):
   Explorer narrow left, typed tabs across the top — `FMain.form`
   designer pane (toolbox + canvas + Properties), `FMain.class`
   code pane full width (toolbox/Properties hidden). The **Designer**
@@ -272,5 +272,5 @@ This is the full help. It is the source for the online wiki page
 ## About
 
 RustyIDE — a Gambas-style visual Rust IDE.
-Credits: Joel, Erin, Hello nurse, and Dr Useful (Joel's Muse).
+Credits: the RustyIDE contributors.
 Licence: GPL-3.0-or-later (as declared in `Cargo.toml`; see `LICENSE`).

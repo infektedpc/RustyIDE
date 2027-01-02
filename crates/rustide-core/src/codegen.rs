@@ -1586,7 +1586,7 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
             ControlKind::URLLabel => {
                 if enabled {
                     (
-                        format!("open_url({:?}); {handler}();", g.control.url),
+                        format!("if open_url({:?}) {{ {handler}(); }}", g.control.url),
                         false,
                     )
                 } else {
@@ -1599,8 +1599,8 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
                         format!(
                             "/* Pluto embed seam: no embedded page yet — Go opens \
                              externally (xdg-open) and fires Load. */ \
-                             self.{field} = value; open_url(&self.{field}); \
-                             {handler}(&self.{field});"
+                             self.{field} = value; \
+                             if open_url(&self.{field}) {{ {handler}(&self.{field}); }}"
                         ),
                         false,
                     )
@@ -2083,18 +2083,70 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
     if has_open_url {
         // Online Help pattern: xdg-open, result printed
         // either way — a failed open is never silent.
-        // Only http(s) opens externally; anything else is
-        // refused out loud (property_warnings flags it
-        // in the designer too).
+        // Only http(s) with a host opens externally
+        // (helpers::external_url_ok, mirrored here so
+        // the generated program stays self-contained);
+        // anything else is refused out loud and the
+        // Load/Click handler does not fire for a page
+        // that never opened.
         out.push_str(
             "\n/// Open a URL in the system browser (WebView Go /\n\
              /// URLLabel Click). Embedded browsing is the Pluto\n\
              /// seam, not available yet — this is the honest\n\
              /// external path, and failures print the URL.\n\
-             fn open_url(url: &str) {\n    \
-             if !(url.starts_with(\"https://\") || url.starts_with(\"http://\")) {\n        \
-             eprintln!(\"not opening {url:?}: only http(s) URLs open externally\");\n        \
-             return;\n    \
+             /// Returns whether the opener spawned, so the\n\
+             /// handler only fires for a URL that opened.\n\
+             fn open_url(url: &str) -> bool {\n    \
+             let url = url.trim();\n    \
+             let rest = url\n        \
+             .get(..8)\n        \
+             .filter(|s| s.eq_ignore_ascii_case(\"https://\"))\n        \
+             .map(|_| &url[8..])\n        \
+             .or_else(|| {\n            \
+             url.get(..7)\n                \
+             .filter(|s| s.eq_ignore_ascii_case(\"http://\"))\n                \
+             .map(|_| &url[7..])\n        \
+             });\n    \
+",
+        );
+        out.push_str(
+            r#"    let host = rest.and_then(|rest| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host_port = authority.rsplit('@').next().unwrap_or_default();
+        let (host, port) = if let Some(end) =
+            host_port.strip_prefix('[').and_then(|h| h.find(']'))
+        {
+            let after = &host_port[end + 2..];
+            let port = if after.is_empty() {
+                None
+            } else {
+                Some(after.strip_prefix(':')?)
+            };
+            (&host_port[..end + 2], port)
+        } else {
+            match host_port.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (host_port, None),
+            }
+        };
+        if let Some(port) = port {
+            if !port.is_empty()
+                && !(port.bytes().all(|c| c.is_ascii_digit())
+                    && port.parse::<u32>().is_ok_and(|p| p <= 65535))
+            {
+                return None;
+            }
+        }
+        Some(host)
+    });
+    if url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        || !matches!(host, Some(h) if !h.is_empty() && h != "[]")
+    {
+        "#,
+        );
+        out.push_str("
+             eprintln!(\"not opening {url:?}: only http(s) URLs with a host open externally\");\n        \
+             return false;\n    \
              }\n    \
              #[cfg(target_os = \"windows\")]\n    \
              let spawned = std::process::Command::new(\"cmd\")\n        \
@@ -2104,8 +2156,12 @@ fn generate_form_program(form: &Form, mode: ProgramMode) -> String {
              let spawned = std::process::Command::new(\"open\").arg(url).spawn();\n    \
              #[cfg(not(any(target_os = \"windows\", target_os = \"macos\")))]\n    \
              let spawned = std::process::Command::new(\"xdg-open\").arg(url).spawn();\n    \
-             if let Err(err) = spawned {\n        \
-             eprintln!(\"could not open browser ({err}); open this URL yourself: {url}\");\n    \
+             match spawned {\n        \
+             Ok(_) => true,\n        \
+             Err(err) => {\n            \
+             eprintln!(\"could not open browser ({err}); open this URL yourself: {url}\");\n            \
+             false\n        \
+             }\n    \
              }\n\
              }\n",
         );
@@ -6911,7 +6967,13 @@ mod ui_codegen_tests {
             // WebView seam honesty + external open.
             "Pluto embed seam",
             "does not render the page",
-            "fn open_url(url: &str)",
+            "fn open_url(url: &str) -> bool",
+            "only http(s) URLs with a host open externally",
+            "eq_ignore_ascii_case(\"https://\")",
+            // Bad ports refuse too (helpers mirror).
+            "port.parse::<u32>().is_ok_and(|p| p <= 65535)",
+            // Load fires only when the opener spawned.
+            "if open_url(&self.web_view1) { web_view1_load(&self.web_view1); }",
             "xdg-open",
             "https://example.com",
             // Chooser / view wiring.

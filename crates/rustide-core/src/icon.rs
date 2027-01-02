@@ -1,11 +1,11 @@
 //! Icon editor model (backlog round 9): a square RGBA pixel
 //! canvas with drawing tools, PNG open/save, the standard-size
 //! export set the package builder picks up, and the AI image
-//! generation hookup Joel asked for ("can we hook it to an
+//! requested generation hookup ("can we hook it to an
 //! ai").
 //!
 //! The AI leg is an OpenAI-compatible images endpoint
-//! (`POST {base_url}/images/generations`) with Joel's own API
+//! (`POST {base_url}/images/generations`) with the user's own API
 //! key from the IDE settings file. A local image model is not
 //! possible on his 2014 Haswell box, so generation is API-only
 //! and the UI says so. No key configured = a plain refusal

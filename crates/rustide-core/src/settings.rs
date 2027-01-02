@@ -52,7 +52,7 @@ fn default_editor_font_size() -> u16 {
     EDITOR_FONT_SIZE_DEFAULT
 }
 
-/// Which font the whole IDE renders in (Erin,
+/// Which font the whole IDE renders in (
 /// 2026-12-16: "We should use our font
 /// everywhere"). Tok Mono is the default; System
 /// restores the libcosmic theme fonts.
@@ -77,7 +77,7 @@ fn default_tab_width() -> u16 {
     TAB_WIDTH_DEFAULT
 }
 
-/// Main-window state remembered between opens (Erin,
+/// Main-window state remembered between opens (
 /// 2026-12-17): open maximized the first time, then
 /// remember position + size; closed maximized reopens
 /// maximized. Position is best-effort — Wayland
@@ -183,7 +183,7 @@ pub struct Settings {
     /// Breadcrumb line above the code editor.
     #[serde(default = "default_true")]
     pub show_breadcrumbs: bool,
-    /// Retired (Erin, 2026-12-15): the designer always
+    /// Retired (2026-12-15): the designer always
     /// launches in its own separate window — two windows at
     /// launch, no dock/redock — whatever this says. Kept in
     /// the struct so existing
@@ -192,8 +192,8 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub open_designer_on_startup: bool,
     /// Snap designer placement/dragging to the 20-unit
-    /// dotted grid. Off by default — the free drag Joel
-    /// confirmed perfect stays the default.
+    /// dotted grid. Off by default — the free drag confirmed
+    /// perfect on the test machine stays the default.
     #[serde(default)]
     pub designer_grid_snap: bool,
     /// Designer window Toolbox column (View menu round).
@@ -203,7 +203,7 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub show_properties: bool,
 
-    /// Main-window position/size/maximized (Erin,
+    /// Main-window position/size/maximized (
     /// 2026-12-17). Default: maximized first open.
     #[serde(default)]
     pub window: WindowState,

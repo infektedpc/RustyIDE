@@ -3,7 +3,7 @@
 //! [`crate::tok_font`] — no binary asset in the
 //! repo (snapshot pushes don't carry binaries
 //! well), the TTF is built from data at runtime /
-//! export time. Erin, 2026-12-16: "We should use
+//! export time. 2026-12-16: "We should use
 //! our font everywhere."
 //!
 //! Outline construction: every stroke segment

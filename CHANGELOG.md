@@ -5,6 +5,63 @@ shape/feature set, patch for fixes.
 
 ## Unreleased
 
+- **Qt URLLabel external-open guard** (2027-01-01):
+  the generated Qt URLLabel opened any authored href
+  unguarded and fired Click before opening; it now runs
+  the same shared rule as the Qt WebView `go()` — one
+  JS snippet (`QML_EXTERNAL_URL_CHECK_JS` in
+  toolkit.rs) now feeds both Qt seams so they cannot
+  drift, Click fires only when
+  `Qt.openUrlExternally` returns true, and refusals
+  log out loud. The shared regex also gained the
+  DEL/C1 range (`\u007f`–`\u009f`) the Rust rule
+  already refused via `char::is_control` (JS `\s`
+  misses U+0085). Core 393 → 394 (+1 test, 12 ignored
+  unchanged), fmt/clippy clean on rustide-core.
+  Generated QML compile/run proof still owed on
+  the test machine. Known remaining gap, next round: the
+  generated GTK URLLabel is a raw `LinkButton`, which
+  opens any URI with Click unconditional.
+- **External-open port validation** (2026-12-31):
+  continuation of the seam hardening — a present port
+  must now be a number in 0..=65535 in all three
+  mirrors (`helpers::external_url_ok`/`url_problem`,
+  generated COSMIC `open_url`, generated Qt QML
+  `go()`), so `https://example.com:abc` and `:99999`
+  are refused out loud instead of spawning an opener
+  the browser then rejects; the designer warning names
+  the port, not the host. Empty port (`example.com:`)
+  stays allowed (valid URL syntax); junk after an
+  `[IPv6]` bracket refuses too. Assertions added
+  inside existing tests, count unchanged. Generated
+  Qt/COSMIC compile proof still owed on the test machine.
+- **GTK Button Shortcut wired** (2026-12-30): the last
+  warned-not-wired GTK property now fires — Generate emits
+  one window-wide `EventControllerKey` dispatching each
+  enabled Button's Shortcut to its Click handler (COSMIC/Qt
+  parity), modifiers matched exactly with caps/num-lock
+  state masked out, single characters case-insensitive,
+  named keys via gdk keysym constants (Enter also accepts
+  KP_Enter). Claim order mirrors `property_warnings`:
+  enabled menu items first, then Buttons in form order —
+  duplicates, disabled, and hidden buttons never wire, and
+  the not-wired warning is gone. No shortcut on the form,
+  no controller emitted. Generated-code compile proof still
+  owed on a box with system GTK 4 dev libraries.
+- **External-open seam hardening** (2026-12-30): one
+  shared rule (`helpers::external_url_ok`) now governs
+  every WebView/URLLabel external open — designer
+  property warnings, generated COSMIC `open_url`, and
+  generated Qt QML `go()` (self-contained mirrors).
+  Scheme match is case-insensitive (`HTTPS://` opens),
+  a real host is required (`https://` alone is
+  refused), and whitespace/control characters or
+  backslashes anywhere refuse the URL out loud.
+  Load/Click handlers fire only when the opener
+  actually spawned / `Qt.openUrlExternally` returned
+  true, never for a refused URL. Qt stays 49/50, GTK
+  50/50; on-box Qt/COSMIC compile proof still owed on the test machine.
+
 - **Qt WebView seam panel** (2026-12-29): Qt mapping
   stays an honest 49/50 — WebView is still not a live
   page (QtWebEngine is not in the KDE template and
@@ -17,7 +74,7 @@ shape/feature set, patch for fixes.
   refused out loud; disabled shows the authored URL
   unwired). Generation still warns; no QtWebEngine
   import, so WebView forms load without it. Generated
-  QML compile/run proof still owed on Joel's box.
+  QML compile/run proof still owed on the test machine.
 
 - **Qt DateBox + GTK authored date** (2026-12-29): Qt
   mapping 48/50 → 49/50 — DateBox is a Button + Popup
@@ -76,7 +133,7 @@ shape/feature set, patch for fixes.
   placeholders. Timer Properties hint corrected: runtime
   start/stop exists (2026-12-26), hint said it did not.
 
-- **Icon-only toolbox + wireframe** (Joel, 2026-12-23): integrated
+- **Icon-only toolbox + wireframe** (2026-12-23): integrated
   Gambas-style icon-only toolbox in the widened 380px right pane
   (category headers, icon grid, single-line tooltip/status names
   the tool with no wrap/resize on hover, search+chips); canvas
@@ -111,7 +168,7 @@ shape/feature set, patch for fixes.
 
 ## 0.2.0 — 2026-12-17
 
-- **One window, Gambas shape** (Erin): typed tabs across the top —
+- **One window, Gambas shape** : typed tabs across the top —
   `FMain.form` designer pane (canvas centre; right pane only,
   Toolbox|Properties|Links tabs — Links derives control -> event -> handler -> touched controls from the form + .class scan (⚠ unlinked, click creates stub); integrated toolbox with categories,
   search, two-across grid, tooltips), `FMain.class`

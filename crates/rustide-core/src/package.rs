@@ -959,14 +959,14 @@ mod tests {
             "hello-world",
             "0.2.1",
             "amd64",
-            "Joel <joel@example.com>",
+            "Alex <alex@example.com>",
             "Says hello\n\nLonger text here.",
             42,
         );
         assert!(control.contains("Package: hello-world\n"));
         assert!(control.contains("Version: 0.2.1\n"));
         assert!(control.contains("Architecture: amd64\n"));
-        assert!(control.contains("Maintainer: Joel <joel@example.com>\n"));
+        assert!(control.contains("Maintainer: Alex <alex@example.com>\n"));
         assert!(control.contains("Installed-Size: 42\n"));
         assert!(control.contains("Description: Says hello\n .\n Longer text here.\n"));
 
@@ -986,10 +986,10 @@ mod tests {
     #[test]
     fn maintainer_falls_back_to_editable_default() {
         assert_eq!(
-            maintainer_from(Some("Joel"), Some("joel@example.com")),
-            "Joel <joel@example.com>"
+            maintainer_from(Some("Alex"), Some("alex@example.com")),
+            "Alex <alex@example.com>"
         );
-        assert_eq!(maintainer_from(Some("Joel"), None), DEFAULT_MAINTAINER);
+        assert_eq!(maintainer_from(Some("Alex"), None), DEFAULT_MAINTAINER);
         assert_eq!(maintainer_from(None, None), DEFAULT_MAINTAINER);
     }
 

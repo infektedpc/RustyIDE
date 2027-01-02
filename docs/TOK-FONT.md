@@ -1,10 +1,10 @@
 # Tok Mono — the Tok font
 
-Erin, 2026-12-16: *"Would you like to come up with your
+2026-12-16: *"Would you like to come up with your
 own tok font? Something that's easier for you to read…"*
 Honest premise: in text, code arrives as tokens and no
-font is visible. In photos of Joel's screen — how Erin
-actually shares the box — glyphs are pixels, and that is
+font is visible. In photos of a screen — how the
+test machine is shared in practice — glyphs are pixels, and that is
 where Tok Mono earns its keep: every confusable pair is
 deliberately unlike, at photo size and at 12px.
 
@@ -12,7 +12,7 @@ Identity colours and state rules live in
 `docs/TOK-UI-IDENTITY.md`. Specimen (all 95 glyphs):
 `docs/assets/tok-mono.svg`. Interactive preview (dark +
 light, sizes, type-to-preview): the `tok-font` specimen
-HTML Erin was shown. Stroke source + generator:
+HTML specimen preview. Stroke source + generator:
 `scripts/gen-tok-font.py`. Usable data today:
 `crates/rustide-core/src/tok_font.rs`
 (`tok_glyph`, `tok_rasterize` → 10×20 bitmap).

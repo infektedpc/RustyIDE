@@ -3,7 +3,7 @@
 //! actions (explain / fix / generate), proposed-edit diffs.
 //!
 //! Same provider shape as icon generation (`icon.rs`): one
-//! blocking HTTPS POST on a worker thread, Joel's own API key
+//! blocking HTTPS POST on a worker thread, the user's own API key
 //! from the IDE settings file, provider errors surfaced
 //! plainly, no key = a plain refusal naming what is missing.
 //! Whole-response, not streaming: ureq reads the reply in one
@@ -161,7 +161,7 @@ pub struct ContextPiece {
 
 /// The system prompt: who the assistant is, and the contract
 /// for proposed edits (complete file in one fenced block,
-/// which the IDE turns into a diff Joel approves).
+/// which the IDE turns into a diff the user approves).
 pub const SYSTEM_PROMPT: &str = "You are the coding assistant inside RustyIDE, a Rust IDE. \
 Answer concisely and concretely. When asked to fix or generate code for the open file, \
 reply with a brief explanation followed by exactly one fenced code block containing the \

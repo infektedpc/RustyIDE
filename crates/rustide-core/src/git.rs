@@ -2180,7 +2180,7 @@ mod tests {
             remote_slug("https://github.com/infektedpc/rustide.git"),
             "github.com/infektedpc/rustide"
         );
-        assert_eq!(remote_slug("/home/joel/repo"), "/home/joel/repo");
+        assert_eq!(remote_slug("/home/user/repo"), "/home/user/repo");
     }
 
     #[test]
@@ -2419,7 +2419,7 @@ Binary files a/logo.png and b/logo.png differ
         assert!(branches[2].remote);
         assert_eq!(parse_tags("v2\nv1\n\n"), vec!["v2", "v1"]);
         let log = parse_log(
-            "abc123full\u{1f}abc123\u{1f}fix it\u{1f}Joel\u{1f}2026-12-12\u{1f}HEAD -> main, origin/main\u{1e}\ndef456full\u{1f}def456\u{1f}older\u{1f}Erin\u{1f}2026-12-11\u{1f}\u{1e}",
+            "abc123full\u{1f}abc123\u{1f}fix it\u{1f}Alex\u{1f}2026-12-12\u{1f}HEAD -> main, origin/main\u{1e}\ndef456full\u{1f}def456\u{1f}older\u{1f}Blair\u{1f}2026-12-11\u{1f}\u{1e}",
         );
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].subject, "fix it");
@@ -2434,10 +2434,10 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(remotes[0].push_url, "https://example.com/r.git");
         assert_eq!(remotes[1].push_url, "git@example.com:r.git");
         let blame = parse_blame(
-            "abc1234567890abc1234567890abc1234567890a 1 1 1\nauthor Joel\nauthor-time 1\nfilename src/main.rs\n\tfn main() {}\n",
+            "abc1234567890abc1234567890abc1234567890a 1 1 1\nauthor Alex\nauthor-time 1\nfilename src/main.rs\n\tfn main() {}\n",
         );
         assert_eq!(blame.len(), 1);
-        assert_eq!(blame[0].author, "Joel");
+        assert_eq!(blame[0].author, "Alex");
         assert_eq!(blame[0].text, "fn main() {}");
         assert_eq!(blame[0].line_no, 1);
     }
